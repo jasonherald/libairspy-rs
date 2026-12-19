@@ -423,24 +423,21 @@ fn run(config: &Config) -> i32 {
     drop(device);
 
     let output_ok = finalize_output(config, &shared, wav_sample_per_sec);
-    // Check after joining the consumer so the last write is accounted
-    // for. The WAV size cap alone is not a request for a fixed count.
-    let remaining = lock_shared(&shared)
-        .remaining
-        .filter(|_| config.limit_num_samples);
+    // Check after joining the consumer so the final write is accounted for.
+    let remaining = lock_shared(&shared).remaining;
     let status = capture_status(output_ok, remaining, exit_requested);
     eprintln!("done");
     status
 }
 
-/// A valid output file can still be short if the USB reader stopped
-/// before the effective `-n` budget ran out. Preserve intentional stops.
+/// Normal stops are a signal, the `-n` limit or the WAV size cap.
+/// An open-ended capture has no byte limit and should run until signalled.
 fn capture_status(output_ok: bool, remaining: Option<u64>, exit_requested: bool) -> i32 {
     if !output_ok {
         return 1;
     }
-    if !exit_requested && let Some(bytes @ 1..) = remaining {
-        eprintln!("Capture incomplete: stream stopped with {bytes} bytes remaining");
+    if !exit_requested && remaining != Some(0) {
+        eprintln!("Capture incomplete: RX stopped unexpectedly");
         return 1;
     }
     0
@@ -503,14 +500,20 @@ mod tests {
     use super::capture_status;
 
     #[test]
-    fn unexpected_stop_fails_only_an_unfinished_count() {
+    fn unexpected_stop_fails_continuous_and_unfinished_captures() {
+        assert_eq!(capture_status(true, None, false), 1);
         assert_eq!(capture_status(true, Some(1), false), 1);
+    }
+
+    #[test]
+    fn reaching_sample_count_or_wav_cap_is_successful() {
         assert_eq!(capture_status(true, Some(0), false), 0);
-        assert_eq!(capture_status(true, None, false), 0);
+        assert_eq!(capture_status(true, Some(0), true), 0);
     }
 
     #[test]
     fn cancellation_allows_partial_capture_but_never_masks_output_failure() {
+        assert_eq!(capture_status(true, None, true), 0);
         assert_eq!(capture_status(true, Some(8192), true), 0);
         assert_eq!(capture_status(false, Some(8192), true), 1);
         assert_eq!(capture_status(false, Some(0), false), 1);
