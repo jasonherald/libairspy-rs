@@ -6,14 +6,16 @@
 //! closes the handle. The Android `airspy_open_fd` path is out of
 //! scope (see the design spec).
 
-use nusb::MaybeFuture as _;
+mod discovery;
 
 use std::sync::Arc;
 
 use crate::commands::{Command, SampleType};
 use crate::error::{Error, Result};
 use crate::stream::StreamWorkers;
-use crate::transport::{NusbTransport, UsbTransport};
+use crate::transport::UsbTransport;
+
+pub use discovery::list_devices;
 
 /// USB vendor id (`airspy_usb_vid` in airspy.c).
 pub const AIRSPY_USB_VID: u16 = 0x1d50;
@@ -30,13 +32,6 @@ const SERIAL_EXPECTED_LEN: usize = 26;
 /// 0 as "no filter" and opens the first device found.
 const SERIAL_NUMBER_UNUSED: u64 = 0;
 
-/// Timeout for the serial string-descriptor reads. libusb's
-/// `libusb_get_string_descriptor_ascii` hardcodes 1000 ms; match it.
-const DESCRIPTOR_TIMEOUT: core::time::Duration = core::time::Duration::from_secs(1);
-
-/// USB configuration selected on open (`libusb_set_configuration(dev_handle, 1)`
-/// in `airspy_open_device`).
-const USB_CONFIGURATION: u8 = 1;
 /// USB interface claimed on open and released on close
 /// (`libusb_claim_interface(dev_handle, 0)` in `airspy_open_device`,
 /// `libusb_release_interface(usb_device, 0)` in `airspy_open_exit`).
@@ -173,71 +168,6 @@ fn strtoull_16(s: &str) -> Option<u64> {
     })
 }
 
-/// An opened candidate, before any interface is claimed. Listing and
-/// selecting by serial must never configure an unrelated radio.
-trait Candidate {
-    fn serial(&self) -> Option<u64>;
-    fn claim(self) -> Result<Arc<dyn UsbTransport>>;
-}
-
-/// Enumeration errors apply to the whole scan. Open each matching device
-/// lazily so a failed open only affects that candidate and the scan can
-/// stop as soon as a device is claimed.
-fn airspy_devices() -> Result<impl Iterator<Item = Result<nusb::Device>>> {
-    // Keep even accidental calls in library unit tests off the host USB
-    // bus. The ignored integration tests link the regular library.
-    if cfg!(test) {
-        return Err(Error::Unsupported);
-    }
-    Ok(nusb::list_devices()
-        .wait()?
-        .filter(|info| info.vendor_id() == AIRSPY_USB_VID && info.product_id() == AIRSPY_USB_PID)
-        .map(|info| info.open().wait().map_err(Error::from)))
-}
-
-/// Read and parse an Airspy's serial the way the C library does
-/// (`airspy_list_devices` / `airspy_open_sn`): open the device and read
-/// its serial *string descriptor*, rather than trusting nusb's
-/// enumeration-time [`DeviceInfo::serial_number`], which can be `None`
-/// even for a present device — dropping a supported Airspy and making
-/// `open_serial` return `NotFound` (issue #75, finding #1).
-///
-/// Returns `None` when the device has no serial descriptor index, the
-/// descriptor read fails, or the string doesn't parse (mirroring C's
-/// "skip and keep scanning" on each of those).
-fn read_serial(device: &nusb::Device) -> Option<u64> {
-    // C only reads when iSerialNumber > 0.
-    let index = device.device_descriptor().serial_number_string_index()?;
-    // libusb_get_string_descriptor_ascii reads the language-ID table and
-    // uses the first entry; fall back to US English (the Airspy firmware's
-    // language) if that query fails or is empty.
-    let language_id = device
-        .get_string_descriptor_supported_languages(DESCRIPTOR_TIMEOUT)
-        .wait()
-        .ok()
-        .and_then(|mut langs| langs.next())
-        .unwrap_or(nusb::descriptors::language_id::US_ENGLISH);
-    let descriptor = device
-        .get_string_descriptor(index, language_id, DESCRIPTOR_TIMEOUT)
-        .wait()
-        .ok()?;
-    parse_serial(&descriptor)
-}
-
-/// List the serial numbers of all connected Airspy devices, mirroring
-/// `airspy_list_devices` (devices whose serial cannot be read or
-/// parsed are skipped, as in C).
-pub fn list_devices() -> Result<Vec<u64>> {
-    Ok(list_serials(airspy_devices()?))
-}
-
-fn list_serials<C: Candidate>(candidates: impl IntoIterator<Item = Result<C>>) -> Vec<u64> {
-    candidates
-        .into_iter()
-        .filter_map(|candidate| candidate.ok()?.serial())
-        .collect()
-}
-
 /// An open Airspy device with interface 0 claimed.
 ///
 /// Dropping the device releases the interface and closes the USB
@@ -267,44 +197,6 @@ impl core::fmt::Debug for Device {
 }
 
 impl Device {
-    /// Open the first Airspy found (`airspy_open`).
-    ///
-    /// Opening restores unpacked ADC data, including after a previous
-    /// process used packing. If configuration fails, [`Device::start_rx`]
-    /// retries it before enabling RX.
-    pub fn open() -> Result<Self> {
-        Self::open_matching(airspy_devices()?, None)
-    }
-
-    /// Open the Airspy with the given serial number (`airspy_open_sn`).
-    /// This uses the same unpacked default as [`Device::open`].
-    ///
-    /// Serial `0` is `SERIAL_NUMBER_UNUSED` in the C library: it opens
-    /// the first device found instead of matching a literal zero
-    /// serial, and this port preserves that contract.
-    pub fn open_serial(serial_number: u64) -> Result<Self> {
-        Self::open_matching(airspy_devices()?, serial_filter(serial_number))
-    }
-
-    fn open_matching<C: Candidate>(
-        candidates: impl IntoIterator<Item = Result<C>>,
-        serial_number: Option<u64>,
-    ) -> Result<Self> {
-        // Like airspy_open_device, keep scanning on open or claim failure.
-        for candidate in candidates {
-            let Ok(device) = candidate else { continue };
-            if let Some(wanted) = serial_number
-                && device.serial() != Some(wanted)
-            {
-                continue;
-            }
-            if let Ok(handle) = device.claim() {
-                return Ok(Self::from_transport(handle));
-            }
-        }
-        Err(Error::NotFound)
-    }
-
     /// The supported sample rates for the currently selected sample
     /// type (`airspy_get_samplerates`; the C length/count two-call
     /// protocol collapses into a Vec).
@@ -441,30 +333,6 @@ impl Device {
     }
 }
 
-impl Candidate for nusb::Device {
-    fn serial(&self) -> Option<u64> {
-        read_serial(self)
-    }
-
-    /// Kernel-driver detach + `set_configuration(1)` +
-    /// `claim_interface(0)`, exactly as `airspy_open_device` does.
-    ///
-    /// nusb's `detach_and_claim_interface` performs the Linux-only
-    /// kernel-driver detach; the configuration is (re)set only when it
-    /// isn't already active, mirroring rusb's `set_active_configuration`
-    /// and avoiding a needless device reset.
-    fn claim(self) -> Result<Arc<dyn UsbTransport>> {
-        let active = self
-            .active_configuration()
-            .map_or(0, |config| config.configuration_value());
-        if active != USB_CONFIGURATION {
-            self.set_configuration(USB_CONFIGURATION).wait()?;
-        }
-        let interface = self.detach_and_claim_interface(USB_INTERFACE).wait()?;
-        Ok(Arc::new(NusbTransport::new(interface)))
-    }
-}
-
 impl Drop for Device {
     fn drop(&mut self) {
         // airspy_close stops streaming before airspy_open_exit releases
@@ -479,8 +347,6 @@ impl Drop for Device {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::transport::mock::{MockTransport, wire};
-    use std::cell::Cell;
 
     #[test]
     fn only_known_pre_packing_releases_can_skip_confirmation() {
@@ -640,119 +506,6 @@ mod tests {
         // opens the first device instead of matching serial 0.
         assert_eq!(serial_filter(0), None);
         assert_eq!(serial_filter(0x6440_64DC), Some(0x6440_64DC));
-    }
-
-    // Physical discovery belongs in tests/device.rs. Record descriptor
-    // reads and claim attempts separately from the transport's USB traffic.
-    #[derive(Default)]
-    struct MockCandidate {
-        serial: Option<u64>,
-        busy: bool,
-        reads: Cell<usize>,
-        claims: Cell<usize>,
-        transport: Arc<MockTransport>,
-    }
-
-    impl MockCandidate {
-        fn with_serial(serial: u64) -> Self {
-            Self {
-                serial: Some(serial),
-                ..Self::default()
-            }
-        }
-    }
-
-    impl Candidate for &MockCandidate {
-        fn serial(&self) -> Option<u64> {
-            self.reads.set(self.reads.get() + 1);
-            self.serial
-        }
-
-        fn claim(self) -> Result<Arc<dyn UsbTransport>> {
-            self.claims.set(self.claims.get() + 1);
-            if self.busy {
-                return Err(Error::Busy);
-            }
-            self.transport.script_reads(vec![
-                Ok(1_u32.to_le_bytes().to_vec()),
-                Ok(6_000_000_u32.to_le_bytes().to_vec()),
-                Ok(vec![1]),
-            ]);
-            Ok(self.transport.clone())
-        }
-    }
-
-    #[test]
-    fn empty_scan_has_no_serials_or_device() {
-        let empty: [Result<&MockCandidate>; 0] = [];
-        assert_eq!(list_serials(empty), []);
-        assert!(matches!(
-            Device::open_matching::<&MockCandidate>([], None),
-            Err(Error::NotFound)
-        ));
-    }
-
-    #[test]
-    fn listing_skips_failed_opens_and_missing_serials_without_claiming() {
-        let first = MockCandidate::with_serial(42);
-        let unreadable = MockCandidate::default();
-        let last = MockCandidate::with_serial(7);
-        let scan = [Ok(&first), Err(Error::Busy), Ok(&unreadable), Ok(&last)];
-        assert_eq!(list_serials(scan), [42, 7]);
-        for candidate in [&first, &unreadable, &last] {
-            assert_eq!(candidate.reads.get(), 1);
-            assert_eq!(candidate.claims.get(), 0);
-        }
-    }
-
-    #[test]
-    fn unfiltered_open_skips_failures_without_reading_serials() {
-        let busy = MockCandidate {
-            busy: true,
-            ..MockCandidate::default()
-        };
-        let available = MockCandidate::default();
-        let scan = [Err(Error::Other), Ok(&busy), Ok(&available)];
-        let device = Device::open_matching(scan, None).expect("first available radio");
-        for candidate in [&busy, &available] {
-            assert_eq!(candidate.reads.get(), 0);
-            assert_eq!(candidate.claims.get(), 1);
-        }
-        assert_eq!(device.packing_enabled, Some(false));
-    }
-
-    #[test]
-    fn serial_open_claims_only_the_first_match_and_stops_scanning() {
-        let unreadable = MockCandidate::default();
-        let other = MockCandidate::with_serial(7);
-        let wanted = MockCandidate::with_serial(42);
-        let mut scan = [Ok(&unreadable), Ok(&other), Ok(&wanted), Err(Error::Other)].into_iter();
-        let device = Device::open_matching(&mut scan, Some(42)).expect("matching radio");
-        assert_eq!(scan.len(), 1);
-        assert_eq!(unreadable.claims.get(), 0);
-        assert_eq!(other.claims.get(), 0);
-        assert_eq!(wanted.claims.get(), 1);
-        let calls = wanted.transport.take_recorded();
-        assert_eq!(device.samplerates(), [6_000_000]);
-        assert_eq!(calls.len(), 3);
-        assert_eq!(calls[0].request, wire::GET_SAMPLERATES);
-        assert_eq!(calls[1].request, wire::GET_SAMPLERATES);
-        assert_eq!(calls[2].request, wire::SET_PACKING);
-        drop(device);
-        let calls = wanted.transport.take_recorded();
-        assert_eq!(calls.len(), 1);
-        assert_eq!(calls[0].request, wire::RECEIVER_MODE);
-        assert_eq!(calls[0].value, wire::RECEIVER_MODE_OFF);
-    }
-
-    #[test]
-    fn unknown_serial_never_claims_a_radio() {
-        let other = MockCandidate::with_serial(7);
-        assert!(matches!(
-            Device::open_matching([Ok(&other)], Some(42)),
-            Err(Error::NotFound)
-        ));
-        assert_eq!(other.claims.get(), 0);
     }
 
     #[test]
