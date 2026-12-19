@@ -1,7 +1,10 @@
 //! Shared logic for the `airspy_spiflash` binary, ported from
 //! `airspy-tools/src/airspy_spiflash.c`: the flash-size bound, the
-//! 256-byte transfer chunking, and the range validation. The binary
-//! holds the C print formats and the device/file wiring.
+//! 256-byte transfer chunking and range validation. The firmware
+//! writer has a narrower range than the flash reader.
+
+mod firmware;
+pub use firmware::write_firmware;
 
 /// `MAX_LENGTH` in `airspy_spiflash.c` — "8 Mbit flash" (1 MiB).
 pub const MAX_LENGTH: u32 = 0x0010_0000;
@@ -23,7 +26,7 @@ pub enum FlashRangeError {
     ExceedsFlash,
 }
 
-/// The pre-transfer validation from C `main()`, address-inclusive.
+/// Validate a read anywhere in flash. Writes require a firmware plan.
 pub fn validate_range(address: u32, length: u32) -> Result<(), FlashRangeError> {
     if length == 0 {
         return Err(FlashRangeError::ZeroLength);
@@ -94,6 +97,23 @@ mod tests {
         assert_eq!(
             validate_range(u32::MAX, u32::MAX),
             Err(FlashRangeError::ExceedsFlash)
+        );
+    }
+
+    #[test]
+    fn firmware_requires_confirmation_and_uses_the_whole_input_file() {
+        for args in [
+            vec!["t"],
+            vec!["t", "-w", "fw.bin"],
+            vec!["t", "-w", "fw.bin", "--force", "-r", "backup.bin"],
+            vec!["t", "-w", "fw.bin", "--force", "-l", "256"],
+        ] {
+            assert!(flash_command().try_get_matches_from(args).is_err());
+        }
+        assert!(
+            flash_command()
+                .try_get_matches_from(["t", "-a", "0", "-w", "fw.bin", "--force"])
+                .is_ok()
         );
     }
 
