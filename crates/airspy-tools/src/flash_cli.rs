@@ -101,6 +101,52 @@ mod tests {
     }
 
     #[test]
+    fn flash_tools_accept_the_same_serial_selectors() {
+        for (flag, input, value) in [
+            ("-s", "42", 42),
+            ("--serial", "0x123456789ABCDEF0", 0x1234_5678_9abc_def0),
+            ("-s", "0B101010", 42),
+            ("-s", "18446744073709551615", u64::MAX),
+        ] {
+            let read = crate::calib_args::calib_command()
+                .try_get_matches_from(["t", "-r", flag, input])
+                .expect("calibration selector");
+            let write = flash_command()
+                .try_get_matches_from(["t", "-w", "fw", "--force", flag, input])
+                .expect("firmware selector");
+            for matches in [read, write] {
+                assert_eq!(matches.get_one::<u64>("serial"), Some(&value));
+            }
+        }
+    }
+
+    #[test]
+    fn flash_selectors_reject_wildcards_partial_parses_and_overflow() {
+        for value in [
+            "0",
+            "0x0",
+            "0b0",
+            "0x",
+            "-1",
+            "0x+1",
+            " 1",
+            "42bad",
+            "0x0x12",
+            "18446744073709551616",
+            "0x10000000000000000",
+        ] {
+            for command in [crate::calib_args::calib_command(), flash_command()] {
+                assert!(
+                    command
+                        .try_get_matches_from(["t", "-w", "1", "--force", "-s", value])
+                        .is_err(),
+                    "accepted serial {value}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn firmware_requires_confirmation_and_uses_the_whole_input_file() {
         for args in [
             vec!["t"],

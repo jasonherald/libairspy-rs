@@ -125,9 +125,8 @@ pub fn reset_sigpipe() {
     }
 }
 
-/// The shared `-s serial_number_64bits` argument every tool's C
-/// getopt table carries; callers needing a long form (only
-/// `airspy_si5351c.c` lists `--serial`) add it.
+/// The shared `-s serial_number_64bits` argument. Callers can add a
+/// long form and stricter validation for destructive commands.
 pub fn serial_arg() -> clap::Arg {
     clap::Arg::new("serial")
         .short('s')

@@ -35,7 +35,7 @@ mod transport;
 
 pub use board::PartIdSerial;
 pub use conversion::Samples;
-pub use device::{Device, list_devices};
+pub use device::{Device, SelectionError, list_devices};
 pub use error::{Error, Result};
 
 /// Library version, mirroring `airspy_lib_version` /

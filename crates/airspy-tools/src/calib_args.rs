@@ -3,14 +3,19 @@
 //! `.short('r')`) has nothing meaningful to swallow after it.
 
 /// The `airspy_calibrate` clap command — C's `getopt(argc, argv,
-/// "rw:")`. This is the only tool without a serial option; kept
-/// faithful. `--force` is the calibration-write confirmation
-/// deviation, and `-w` parses strictly (deviation: C's `atoi`
-/// silently turned garbage into 0 before writing it to flash).
+/// "rw:")`. Adds the same serial selector and confirmation gate
+/// as the firmware tool. Parse the correction strictly because
+/// C's `atoi` silently turned garbage into 0 before writing to flash.
 pub fn calib_command() -> clap::Command {
     clap::Command::new("airspy_calibrate")
         .about("Read or write the Airspy calibration record")
         .disable_help_flag(true)
+        .group(
+            clap::ArgGroup::new("operation")
+                .args(["read", "write"])
+                .required(true),
+        )
+        .arg(crate::flash_args::flash_serial_arg())
         .arg(
             clap::Arg::new("help")
                 .long("help")
@@ -26,11 +31,12 @@ pub fn calib_command() -> clap::Command {
         .arg(
             clap::Arg::new("write")
                 .short('w')
+                .requires("force")
                 .value_name("calibration in ppb")
                 // getopt takes a negative optarg (-w -1500) natively.
                 .allow_negative_numbers(true)
                 .value_parser(clap::value_parser!(i32))
-                .help("Erase and Write calibration in ppb"),
+                .help("Replace calibration in ppb (requires --force)"),
         )
         .arg(
             clap::Arg::new("force")

@@ -3,19 +3,16 @@
 //! Output streams and formats track the C tool so the two are
 //! diffable.
 
+use std::io::Write;
+use std::process::ExitCode;
+
 use airspy_tools::calib_args::calib_command;
 use airspy_tools::calib_cli::{
     CALIB_HEADER, CALIB_LEN, CALIB_OFFSET, CALIB_SECTOR, Calib, format_calib_time,
 };
+use airspy_tools::gpio_cli::open_from_matches;
 use jiff::{Timestamp, tz::TimeZone};
-use libairspy_rs::Device;
-
-/// The C tool's `usage()` (stdout).
-fn usage() {
-    println!("Usage:");
-    println!("\t-r: Read and display calibration data.");
-    println!("\t-w <calibration in ppb>: Erase and Write calibration in ppb.");
-}
+use libairspy_rs::{Device, SelectionError};
 
 /// The shared timestamp + ppb print of the C read and write paths.
 fn print_calib(calib: &Calib) {
@@ -51,15 +48,30 @@ fn read_calibration(device: &Device) -> Result<(), ()> {
     Ok(())
 }
 
-/// The `-w` path: erase sector 2, then write the fresh record —
-/// printing what will be written first, as C does.
-fn write_calibration(device: &Device, correction_ppb: i32) -> Result<(), ()> {
-    println!("Erasing sector 2 (calibration) in SPI flash.");
-    if let Err(_err) = device.spiflash_erase_sector(CALIB_SECTOR) {
-        eprintln!("Failed to erase sector 2.");
-        return Err(());
-    }
+fn program(device: &Device, calib: &Calib) -> Result<(), String> {
+    device
+        .spiflash_erase_sector(CALIB_SECTOR)
+        .map_err(|e| format!("failed to erase sector {CALIB_SECTOR}: {e}"))?;
+    device
+        .spiflash_write(CALIB_OFFSET, &calib.to_le_bytes())
+        .map_err(|e| format!("failed to write calibration at 0x{CALIB_OFFSET:06x}: {e}"))
+}
 
+/// Finish target identification and all pre-write output before erase.
+fn write_calibration<T>(
+    matches: &clap::ArgMatches,
+    open: impl FnOnce(Option<u64>) -> Result<(T, u64), SelectionError>,
+    program: impl FnOnce(&T, &Calib) -> Result<(), String>,
+    output: &mut impl Write,
+) -> Result<Calib, String> {
+    let correction_ppb = *matches
+        .get_one::<i32>("write")
+        .ok_or("missing calibration")?;
+    if !matches.get_flag("force") {
+        return Err("calibration replacement requires --force".into());
+    }
+    let requested = matches.get_one::<u64>("serial").copied();
+    let (device, serial) = open(requested).map_err(|e| format!("cannot verify target: {e}"))?;
     // C: calib.timestamp = (uint32_t)time(NULL).
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     let calib = Calib {
@@ -67,62 +79,130 @@ fn write_calibration(device: &Device, correction_ppb: i32) -> Result<(), ()> {
         timestamp: Timestamp::now().as_second() as u32,
         correction_ppb,
     };
-    println!("Writing calibration {CALIB_LEN} bytes at 0x{CALIB_OFFSET:06x}.");
-    print_calib(&calib);
-    if let Err(_err) = device.spiflash_write(CALIB_OFFSET, &calib.to_le_bytes()) {
-        eprintln!("Failed to write calibration data.");
-        return Err(());
-    }
-    Ok(())
+    writeln!(
+        output,
+        "Target Airspy serial 0x{serial:016X}\n\
+         Erase sector {CALIB_SECTOR} and write {CALIB_LEN} calibration bytes \
+         at 0x{CALIB_OFFSET:06x} ({correction_ppb} ppb)."
+    )
+    .and_then(|()| output.flush())
+    .map_err(|e| format!("cannot display the calibration plan: {e}"))?;
+    program(&device, &calib)?;
+    Ok(calib)
 }
 
-fn main() {
+fn main() -> ExitCode {
     airspy_tools::reset_sigpipe();
     let matches = calib_command().get_matches();
-    let read = matches.get_flag("read");
-    let write = matches.get_one::<i32>("write").copied();
+    if matches.get_flag("read") {
+        let Some(device) = open_from_matches(&matches) else {
+            return ExitCode::FAILURE;
+        };
+        return match read_calibration(&device) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(()) => ExitCode::FAILURE,
+        };
+    }
+    match write_calibration(
+        &matches,
+        Device::open_verified,
+        program,
+        &mut std::io::stdout(),
+    ) {
+        Ok(calib) => {
+            print_calib(&calib);
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            eprintln!("Calibration failed: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
 
-    // C: `if (write == read)` — both or neither.
-    match (read, write) {
-        (true, Some(_)) => {
-            eprintln!("Read and write options are mutually exclusive.");
-            usage();
-            std::process::exit(1);
-        }
-        (false, None) => {
-            eprintln!("Specify either read or write option.");
-            usage();
-            std::process::exit(1);
-        }
-        _ => {}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn serial_and_signed_correction_reach_the_selected_board() {
+        let matches = calib_command()
+            .try_get_matches_from(["t", "-w", "-1500", "--force", "-s", "0x1234"])
+            .expect("parse calibration");
+        let mut output = Vec::new();
+        let mut programmed = false;
+        write_calibration(
+            &matches,
+            |requested| {
+                assert_eq!(requested, Some(0x1234));
+                Ok(("selected", 0x1234))
+            },
+            |device, record| {
+                assert_eq!(*device, "selected");
+                assert_eq!(record.correction_ppb, -1500);
+                programmed = true;
+                Ok(())
+            },
+            &mut output,
+        )
+        .expect("calibration");
+        assert!(programmed);
+        let message = String::from_utf8(output).expect("plan");
+        assert!(message.contains("0x0000000000001234"));
+        assert!(message.contains("Erase sector 2"));
+        assert!(message.contains("-1500 ppb"));
     }
 
-    // Deviation: a calibration write erases sector 2 and rewrites
-    // the record, so it requires explicit confirmation (checked
-    // before the device opens; reads are untouched).
-    if write.is_some() && !matches.get_flag("force") {
-        eprintln!(
-            "error: -w erases the calibration sector and rewrites it; re-run with --force to confirm"
+    #[test]
+    fn failed_identity_output_stops_before_calibration_erase() {
+        let matches = calib_command()
+            .try_get_matches_from(["t", "-w", "42", "--force"])
+            .expect("parse calibration");
+        let mut attempted = false;
+        let result = write_calibration(
+            &matches,
+            |_| Ok(((), 42)),
+            |(), _| {
+                attempted = true;
+                Ok(())
+            },
+            &mut std::io::Cursor::new([0_u8; 0]),
         );
-        usage();
-        std::process::exit(1);
+        assert!(result.is_err());
+        assert!(!attempted);
     }
 
-    // C: this tool opens without a serial option and prints its own
-    // failure message.
-    let device = match Device::open() {
-        Ok(device) => device,
-        Err(_err) => {
-            eprintln!("Failed to open airspy device.");
-            std::process::exit(1);
+    #[test]
+    fn selection_failures_never_start_calibration_programming() {
+        let matches = calib_command()
+            .try_get_matches_from(["t", "-w", "210", "--force"])
+            .expect("parse calibration");
+        for error in [
+            SelectionError::Ambiguous,
+            SelectionError::Unidentified,
+            SelectionError::Device(libairspy_rs::Error::Busy),
+            SelectionError::Mismatch {
+                descriptor: 1,
+                board: 2,
+            },
+        ] {
+            let mut attempted = false;
+            let mut output = Vec::new();
+            let result = write_calibration::<()>(
+                &matches,
+                |requested| {
+                    assert_eq!(requested, None);
+                    Err(error)
+                },
+                |(), _| {
+                    attempted = true;
+                    Ok(())
+                },
+                &mut output,
+            );
+            assert!(result.is_err());
+            assert!(!attempted);
+            assert_eq!(output, []);
         }
-    };
-
-    let result = match write {
-        Some(correction_ppb) => write_calibration(&device, correction_ppb),
-        None => read_calibration(&device),
-    };
-    if result.is_err() {
-        std::process::exit(1);
     }
 }

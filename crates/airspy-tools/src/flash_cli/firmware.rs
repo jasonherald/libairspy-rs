@@ -5,7 +5,7 @@ use std::fs::File;
 use std::io::{Read, Write};
 
 use super::XFER_CHUNK;
-use crate::gpio_cli::open_from_matches;
+use libairspy_rs::{Device, SelectionError};
 
 // Airspy v1.0.0-rc10-6, airspy_m0/airspy_usb_req.c,
 // usb_vendor_request_erase_spiflash: the first 64 KiB sector.
@@ -29,16 +29,12 @@ const THUMB_BIT: u32 = 1;
 /// [`flash_command`](crate::flash_args::flash_command). This erases the
 /// first 64 KiB even when the replacement image is shorter.
 pub fn write_firmware(matches: &clap::ArgMatches) -> Result<(), String> {
-    write_from_args(
-        matches,
-        || open_from_matches(matches),
-        &mut std::io::stdout(),
-    )
+    write_from_args(matches, Device::open_verified, &mut std::io::stdout())
 }
 
 fn write_from_args<T: Flash>(
     matches: &clap::ArgMatches,
-    open: impl FnOnce() -> Option<T>,
+    open: impl FnOnce(Option<u64>) -> Result<(T, u64), SelectionError>,
     output: &mut impl Write,
 ) -> Result<(), String> {
     let path = matches
@@ -60,17 +56,11 @@ fn write_from_args<T: Flash>(
 }
 
 trait Flash {
-    fn serial(&self) -> libairspy_rs::Result<u64>;
     fn erase(&mut self) -> libairspy_rs::Result<()>;
     fn program(&mut self, address: u32, page: &[u8]) -> libairspy_rs::Result<()>;
 }
 
-impl Flash for libairspy_rs::Device {
-    fn serial(&self) -> libairspy_rs::Result<u64> {
-        let [_, _, high, low] = self.partid_serialno()?.serial_no;
-        Ok((u64::from(high) << 32) | u64::from(low))
-    }
-
+impl Flash for Device {
     fn erase(&mut self) -> libairspy_rs::Result<()> {
         self.spiflash_erase()
     }
@@ -85,22 +75,11 @@ fn update<T: Flash>(
     size: u64,
     input: impl Read,
     requested: Option<u64>,
-    open: impl FnOnce() -> Option<T>,
+    open: impl FnOnce(Option<u64>) -> Result<(T, u64), SelectionError>,
     output: &mut impl Write,
 ) -> Result<(), String> {
     let plan = WritePlan::stage(address, size, input)?;
-    if requested == Some(0) {
-        return Err("serial zero is a wildcard, specify the board serial".into());
-    }
-    let mut device = open().ok_or("cannot open the target radio")?;
-    let serial = device
-        .serial()
-        .map_err(|e| format!("cannot identify the target radio: {e}"))?;
-    if serial == 0 || requested.is_some_and(|s| s != serial) {
-        return Err(format!(
-            "unexpected board serial 0x{serial:016X}, refusing to erase"
-        ));
-    }
+    let (mut device, serial) = open(requested).map_err(|e| format!("cannot verify target: {e}"))?;
     plan.describe(serial, output)
         .map_err(|e| format!("cannot display the write plan: {e}"))?;
     plan.execute(&mut device)

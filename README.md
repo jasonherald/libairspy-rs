@@ -85,6 +85,22 @@ cargo test -p libairspy-rs --test device --release -- --ignored --test-threads=1
 cargo test -p airspy-tools --bin airspy_rx --release -- --ignored --test-threads=1
 ```
 
+## Selecting a radio for firmware or calibration
+
+Both `airspy_spiflash` and `airspy_calibrate` accept `-s` or `--serial`.
+Use the serial shown by `airspy_info`, including the `0x` prefix for
+hexadecimal. For example, `airspy_calibrate -r -s <serial>` reads the
+selected board's calibration. Both tools reject zero and values outside
+the unsigned 64-bit range.
+
+Writes require `--force`. You can omit the serial only with one connected
+Airspy. If several are connected, specify a serial that matches exactly
+one board. Every connected Airspy must have a readable, valid USB serial.
+If a radio cannot be identified, disconnect the other radios and check USB
+permissions. A busy target stops the write. The tools compare the selected
+USB serial with the opened board's identity and print the verified serial
+before erasing. Reads without a serial still use the first available board.
+
 ## Backing up and updating firmware
 
 **A failed or interrupted update can leave the radio unable to boot.**
