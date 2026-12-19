@@ -7,7 +7,23 @@ use std::io::{Read, Write};
 use super::XFER_CHUNK;
 use crate::gpio_cli::open_from_matches;
 
+// Airspy v1.0.0-rc10-6, airspy_m0/airspy_usb_req.c,
+// usb_vendor_request_erase_spiflash: the first 64 KiB sector.
 const SECTOR_SIZE: u32 = 64 * 1024;
+
+// common/LPC4370_M4_rom_to_ram.ld, MEMORY: rom and ram_local2.
+// common/lpc43xx_rom_to_ram.ld places .vectors at the start of rom
+// and __StackTop near the top of ram_local2.
+const ROM_ORIGIN: usize = 0x0000_0000;
+const RAM_ORIGIN: u32 = 0x1008_0000;
+const RAM_END: u32 = RAM_ORIGIN + 72 * 1024;
+// AAPCS32, "Stack constraints at a public interface".
+const STACK_ALIGNMENT: u32 = 8;
+// Armv7-M Architecture Reference Manual, "The vector table": the
+// initial stack word and system exception slots through SysTick,
+// followed by external interrupts. Handler bit zero selects Thumb.
+const CORE_VECTOR_BYTES: usize = 16 * size_of::<u32>();
+const THUMB_BIT: u32 = 1;
 
 /// Replace the firmware using the confirmed arguments from
 /// [`flash_command`](crate::flash_args::flash_command). This erases the
@@ -165,12 +181,12 @@ impl WritePlan {
 /// `common/{LPC4370_M4_rom_to_ram,lpc43xx_rom_to_ram}.ld`. These checks
 /// catch obvious wrong files, but cannot authenticate or verify an image.
 fn check_vectors(image: &[u8]) -> Result<(), String> {
-    let [stack, reset, ..] = image.as_chunks::<4>().0 else {
+    let [stack, reset, ..] = image.as_chunks::<{ size_of::<u32>() }>().0 else {
         return Err("missing firmware vector table".into());
     };
     // The stack grows down from the top of ram_local2 (72 KiB).
     let sp = u32::from_le_bytes(*stack);
-    if !(0x1008_0001..=0x1009_2000).contains(&sp) || !sp.is_multiple_of(8) {
+    if !(RAM_ORIGIN + 1..=RAM_END).contains(&sp) || !sp.is_multiple_of(STACK_ALIGNMENT) {
         return Err("invalid Airspy firmware stack pointer".into());
     }
     check_reset_vector(u32::from_le_bytes(*reset), image.len())
@@ -181,12 +197,11 @@ fn check_vectors(image: &[u8]) -> Result<(), String> {
 /// shadow. The physical `rom_flash` address 0x80000000 and the local
 /// RAM address 0x10000000 are copy addresses, invalid as reset PCs.
 fn check_reset_vector(entry: u32, image_len: usize) -> Result<(), String> {
-    const ROM_ORIGIN: usize = 0x0000_0000;
-    const CODE_START: usize = ROM_ORIGIN + 16 * 4; // skip the core exception vectors
+    const CODE_START: usize = ROM_ORIGIN + CORE_VECTOR_BYTES;
     // Clear the Thumb bit and require a complete first halfword.
-    let handler = (entry & !1) as usize;
-    let last_start = ROM_ORIGIN + image_len.saturating_sub(2);
-    if entry & 1 == 0 || !(CODE_START..=last_start).contains(&handler) {
+    let handler = (entry & !THUMB_BIT) as usize;
+    let last_start = ROM_ORIGIN + image_len.saturating_sub(size_of::<u16>());
+    if entry & THUMB_BIT == 0 || !(CODE_START..=last_start).contains(&handler) {
         return Err("invalid or missing firmware reset handler".into());
     }
     Ok(())

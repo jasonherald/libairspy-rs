@@ -176,6 +176,11 @@ fn reject_changed_length_or_read_failure_before_open() {
 fn reject_missing_or_implausible_vectors_before_open() {
     assert_rejected(0, 1, &[0xff][..]);
     assert_rejected(0, 512, &[0xff; 512][..]);
+    for stack in [0x1008_0000_u32, 0x1009_1fe4, 0x1009_2008] {
+        let mut data = image(512);
+        data[..4].copy_from_slice(&stack.to_le_bytes());
+        assert_rejected(0, 512, data.as_slice());
+    }
     let mut data = image(512);
     for reset in [0x80_u32, 0x1, 0x201, u32::MAX] {
         data[4..8].copy_from_slice(&reset.to_le_bytes());
