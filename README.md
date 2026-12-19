@@ -104,8 +104,8 @@ displaying a record or opening a backup file. Reads without a serial
 still use the first available board.
 
 The calibration writer prints the planned timestamp and correction
-before erasing. Check its exit status and read the calibration back to
-confirm the stored values.
+before erasing sector 2. It reads back all 12 bytes and compares the
+header, timestamp and correction. Check the exit status for success.
 
 ## Backing up and updating firmware
 
@@ -131,9 +131,15 @@ and a `0x` prefix for hexadecimal values.
    of the entire first 64 KiB, including any bytes beyond the image.
    The tool prints the opened board's serial and both ranges before
    erasing. There is no second prompt.
-4. Keep power and USB connected throughout. Before reconnecting the
-   radio, read the programmed range into a new file and compare it with
-   the image. The tool does not yet verify writes automatically.
+4. Keep power and USB connected throughout. After programming, the tool
+   reads back the exact image length and compares every byte with the
+   staged image. Wait for exit status zero before reconnecting the radio.
+   This comparison cannot tell you whether the image will boot.
+
+Both writers stop on a transfer error or a mismatch. They report the
+flash address and never retry an erase automatically. If a firmware
+update fails, keep the radio powered and check the image and backup
+before attempting recovery.
 
 ## Contributing
 

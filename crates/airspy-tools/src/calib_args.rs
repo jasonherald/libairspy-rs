@@ -36,7 +36,7 @@ pub fn calib_command() -> clap::Command {
                 // getopt takes a negative optarg (-w -1500) natively.
                 .allow_negative_numbers(true)
                 .value_parser(clap::value_parser!(i32))
-                .help("Replace calibration in ppb (requires --force)"),
+                .help("Write and verify calibration in ppb (requires --force)"),
         )
         .arg(
             clap::Arg::new("force")

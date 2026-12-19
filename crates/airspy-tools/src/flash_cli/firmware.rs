@@ -4,12 +4,8 @@
 use std::fs::File;
 use std::io::{Read, Write};
 
-use super::XFER_CHUNK;
+use super::program::{Flash, SECTOR_SIZE, Target, replace};
 use libairspy_rs::{Device, SelectionError};
-
-// Airspy v1.0.0-rc10-6, airspy_m0/airspy_usb_req.c,
-// usb_vendor_request_erase_spiflash: the first 64 KiB sector.
-const SECTOR_SIZE: u32 = 64 * 1024;
 
 // common/LPC4370_M4_rom_to_ram.ld, MEMORY: rom and ram_local2.
 // common/lpc43xx_rom_to_ram.ld places .vectors at the start of rom
@@ -25,7 +21,7 @@ const STACK_ALIGNMENT: u32 = 8;
 const CORE_VECTOR_BYTES: usize = 16 * size_of::<u32>();
 const THUMB_BIT: u32 = 1;
 
-/// Replace the firmware using the confirmed arguments from
+/// Replace and verify the firmware using the confirmed arguments from
 /// [`flash_command`](crate::flash_args::flash_command). This erases the
 /// first 64 KiB even when the replacement image is shorter.
 pub fn write_firmware(matches: &clap::ArgMatches) -> Result<(), String> {
@@ -55,21 +51,6 @@ fn write_from_args<T: Flash>(
     update(address, metadata.len(), file, serial, open, output)
 }
 
-trait Flash {
-    fn erase(&mut self) -> libairspy_rs::Result<()>;
-    fn program(&mut self, address: u32, page: &[u8]) -> libairspy_rs::Result<()>;
-}
-
-impl Flash for Device {
-    fn erase(&mut self) -> libairspy_rs::Result<()> {
-        self.spiflash_erase()
-    }
-
-    fn program(&mut self, address: u32, page: &[u8]) -> libairspy_rs::Result<()> {
-        self.spiflash_write(address, page)
-    }
-}
-
 fn update<T: Flash>(
     address: u32,
     size: u64,
@@ -79,10 +60,10 @@ fn update<T: Flash>(
     output: &mut impl Write,
 ) -> Result<(), String> {
     let plan = WritePlan::stage(address, size, input)?;
-    let (mut device, serial) = open(requested).map_err(|e| format!("cannot verify target: {e}"))?;
+    let (device, serial) = open(requested).map_err(|e| format!("cannot verify target: {e}"))?;
     plan.describe(serial, output)
         .map_err(|e| format!("cannot display the write plan: {e}"))?;
-    plan.execute(&mut device)
+    replace(device, Target::Firmware, &plan.image)
 }
 
 /// Both ranges start at zero. The erase always spans `SECTOR_SIZE`,
@@ -139,20 +120,6 @@ impl WritePlan {
             )?;
         }
         output.flush()
-    }
-
-    fn execute(self, device: &mut impl Flash) -> Result<(), String> {
-        // No file or progress output between erase and the last page.
-        device
-            .erase()
-            .map_err(|e| format!("sector 0 erase failed: {e}. Keep the radio powered."))?;
-        let addresses = (0..SECTOR_SIZE).step_by(XFER_CHUNK as usize);
-        for (address, page) in addresses.zip(self.image.chunks(XFER_CHUNK as usize)) {
-            device.program(address, page).map_err(|e| {
-                format!("write failed at 0x{address:06X}: {e}. Firmware may be incomplete. Keep the radio powered.")
-            })?;
-        }
-        Ok(())
     }
 }
 

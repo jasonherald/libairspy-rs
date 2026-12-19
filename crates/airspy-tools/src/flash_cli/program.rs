@@ -1,0 +1,106 @@
+//! Shared erase, program and readback sequence. This code never writes
+//! progress output and never retries an erase.
+
+use libairspy_rs::Device;
+
+use super::XFER_CHUNK;
+use crate::calib_cli::{CALIB_LEN, CALIB_OFFSET, CALIB_SECTOR};
+
+// Airspy v1.0.0-rc10-6, airspy_m0/airspy_usb_req.c,
+// usb_vendor_request_erase_spiflash: the first 64 KiB sector.
+pub(super) const SECTOR_SIZE: u32 = 64 * 1024;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Target {
+    Firmware,
+    Calibration,
+}
+
+impl Target {
+    fn address(self) -> u32 {
+        match self {
+            Self::Firmware => 0,
+            Self::Calibration => CALIB_OFFSET,
+        }
+    }
+
+    fn recovery(self) -> &'static str {
+        match self {
+            Self::Firmware => {
+                "Firmware may be incomplete. Keep the radio powered. Check the image and backup before retrying."
+            }
+            Self::Calibration => {
+                "Calibration may be incomplete. Check the record against your backup before retrying."
+            }
+        }
+    }
+}
+
+pub(super) trait Flash {
+    fn erase(&mut self, target: Target) -> libairspy_rs::Result<()>;
+    fn program(&mut self, address: u32, page: &[u8]) -> libairspy_rs::Result<()>;
+    fn read(&mut self, address: u32, page: &mut [u8]) -> libairspy_rs::Result<()>;
+}
+
+impl Flash for Device {
+    fn erase(&mut self, target: Target) -> libairspy_rs::Result<()> {
+        match target {
+            Target::Firmware => self.spiflash_erase(),
+            Target::Calibration => self.spiflash_erase_sector(CALIB_SECTOR),
+        }
+    }
+
+    fn program(&mut self, address: u32, page: &[u8]) -> libairspy_rs::Result<()> {
+        self.spiflash_write(address, page)
+    }
+
+    fn read(&mut self, address: u32, page: &mut [u8]) -> libairspy_rs::Result<()> {
+        // The driver rejects short reads with TransferLengthMismatch.
+        self.spiflash_read(address, page)
+    }
+}
+
+/// Both supported regions start on a page boundary. Finish all writes
+/// before comparing any page, so a later write cannot invalidate a check.
+pub(super) fn replace(mut device: impl Flash, target: Target, data: &[u8]) -> Result<(), String> {
+    let valid = match target {
+        Target::Firmware => (1..=SECTOR_SIZE as usize).contains(&data.len()),
+        Target::Calibration => data.len() == CALIB_LEN,
+    };
+    if !valid {
+        return Err("invalid flash replacement length".into());
+    }
+    let start = target.address();
+    let pages = || {
+        (start..)
+            .step_by(XFER_CHUNK as usize)
+            .zip(data.chunks(XFER_CHUNK as usize))
+    };
+    let recovery = target.recovery();
+    device
+        .erase(target)
+        .map_err(|e| format!("erase failed at 0x{start:06X}: {e}. {recovery}"))?;
+    for (address, page) in pages() {
+        device
+            .program(address, page)
+            .map_err(|e| format!("write failed at 0x{address:06X}: {e}. {recovery}"))?;
+    }
+    let mut buffer = [0; XFER_CHUNK as usize];
+    for (address, page) in pages() {
+        let actual = &mut buffer[..page.len()];
+        device
+            .read(address, actual)
+            .map_err(|e| format!("verification read failed at 0x{address:06X}: {e}. {recovery}"))?;
+        if let Some(index) = actual.iter().zip(page).position(|(a, b)| a != b) {
+            let offset = address as usize + index;
+            return Err(format!(
+                "verification mismatch at 0x{offset:06X}: expected 0x{:02X}, read 0x{:02X}. {recovery}",
+                page[index], actual[index]
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests;

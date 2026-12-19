@@ -1,9 +1,14 @@
-//! Shared logic for the `airspy_spiflash` binary, ported from
-//! `airspy-tools/src/airspy_spiflash.c`: the flash-size bound, the
-//! 256-byte transfer chunking and range validation. The firmware
-//! writer has a narrower range than the flash reader.
+//! Shared flash access for `airspy_spiflash` and `airspy_calibrate`.
+//! Reads can span the whole flash. Firmware and calibration each
+//! have a fixed start address and a bounded replacement size.
 
+mod calibration;
+#[cfg(test)]
+mod fake;
 mod firmware;
+mod program;
+
+pub use calibration::write_calibration;
 pub use firmware::write_firmware;
 use libairspy_rs::{Device, SelectionError};
 

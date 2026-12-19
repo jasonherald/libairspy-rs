@@ -1,59 +1,8 @@
 use super::*;
+use crate::flash_cli::fake::{FakeFlash, Fault, SECTOR, image};
 use libairspy_rs::Error;
 
 const SERIAL: u64 = 0x1234_5678_90AB_CDEF;
-const SECTOR: usize = 65_536;
-
-struct FakeFlash {
-    erases: usize,
-    writes: Vec<(u32, usize)>,
-    memory: Vec<u8>,
-    fail_erase: bool,
-    fail_at: Option<u32>,
-}
-
-impl FakeFlash {
-    fn new() -> Self {
-        Self {
-            erases: 0,
-            writes: Vec::new(),
-            memory: vec![0x55; 2 * SECTOR],
-            fail_erase: false,
-            fail_at: None,
-        }
-    }
-}
-
-impl Flash for &mut FakeFlash {
-    fn erase(&mut self) -> libairspy_rs::Result<()> {
-        self.erases += 1;
-        if self.fail_erase {
-            return Err(Error::Other);
-        }
-        self.memory[..SECTOR].fill(0xff);
-        Ok(())
-    }
-
-    fn program(&mut self, address: u32, page: &[u8]) -> libairspy_rs::Result<()> {
-        assert_eq!(self.erases, 1);
-        assert_eq!(address % 256, 0);
-        assert!((1..=256).contains(&page.len()));
-        self.writes.push((address, page.len()));
-        if self.fail_at == Some(address) {
-            return Err(Error::Other);
-        }
-        let start = address as usize;
-        self.memory[start..start + page.len()].copy_from_slice(page);
-        Ok(())
-    }
-}
-
-fn image(len: usize) -> Vec<u8> {
-    let mut data = vec![0xa5; len];
-    data[..4].copy_from_slice(&0x1009_1fe0_u32.to_le_bytes());
-    data[4..8].copy_from_slice(&0x81_u32.to_le_bytes());
-    data
-}
 
 fn assert_rejected(address: u32, size: u64, input: impl Read) {
     let mut flash = FakeFlash::new();
@@ -279,6 +228,7 @@ fn release_sized_image_programs_exact_pages_and_leaves_erased_tail() {
     assert_eq!(flash.erases, 1);
     assert_eq!(flash.writes.len(), 85);
     assert_eq!(flash.writes.last(), Some(&(21_504, 52)));
+    assert_eq!(flash.reads, flash.writes);
     assert_eq!(&flash.memory[..data.len()], data.as_slice());
     assert!(flash.memory[data.len()..SECTOR].iter().all(|&b| b == 0xff));
     assert!(flash.memory[SECTOR..].iter().all(|&b| b == 0x55));
@@ -301,6 +251,7 @@ fn sector_sized_image_ends_at_last_byte_of_sector_zero() {
     assert_eq!(flash.erases, 1);
     assert_eq!(flash.writes.len(), 256);
     assert_eq!(flash.writes.last(), Some(&(0xff00, 256)));
+    assert_eq!(flash.reads, flash.writes);
     assert_eq!(&flash.memory[..SECTOR], data.as_slice());
     assert!(flash.memory[SECTOR..].iter().all(|&b| b == 0x55));
     assert!(
@@ -313,7 +264,7 @@ fn sector_sized_image_ends_at_last_byte_of_sector_zero() {
 #[test]
 fn erase_failure_blocks_programming_and_failed_page_stops_the_update() {
     let mut flash = FakeFlash::new();
-    flash.fail_erase = true;
+    flash.fault = Some(Fault::Erase);
     let data = image(768);
     assert!(
         update(
@@ -330,7 +281,7 @@ fn erase_failure_blocks_programming_and_failed_page_stops_the_update() {
     assert_eq!(flash.writes, []);
 
     let mut flash = FakeFlash::new();
-    flash.fail_at = Some(256);
+    flash.fault = Some(Fault::Write(256));
     let error = update(
         0,
         768,

@@ -88,7 +88,7 @@ fn range_args() -> Vec<clap::Arg> {
             .long("write")
             .value_name("filename")
             .requires("force")
-            .help("Replace firmware with a complete raw Airspy image (up to 64 KiB, requires --force)"),
+            .help("Write and verify a complete raw Airspy firmware image (up to 64 KiB, requires --force)"),
     ]
 }
 

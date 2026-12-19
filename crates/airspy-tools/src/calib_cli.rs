@@ -1,8 +1,6 @@
 //! Shared logic for the `airspy_calibrate` binary, ported from
 //! `airspy-tools/src/airspy_calibrate.c`: the flash calibration
-//! record layout, its (de)serialization, and the timestamp
-//! formatting. The binary holds the C print formats and the
-//! device wiring.
+//! record layout, serialization, and display formatting.
 
 use jiff::{Timestamp, tz::TimeZone};
 
@@ -60,6 +58,15 @@ impl Calib {
     pub fn header_valid(&self) -> bool {
         self.header == CALIB_HEADER
     }
+}
+
+/// The timestamp and correction fields shared by reads and write plans.
+pub fn format_calib(calib: &Calib) -> String {
+    format!(
+        "Calibration timestamp: {}\nCalibration correction in ppb: {}",
+        format_calib_time(calib.timestamp, TimeZone::system()),
+        calib.correction_ppb
+    )
 }
 
 /// Format the flash record's Unix seconds in the local time zone, matching
