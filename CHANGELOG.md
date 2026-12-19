@@ -43,12 +43,12 @@ assumptions about the number of samples per transfer.
   bytes per transfer, yielding 174,762 scalar samples (87,381 IQ pairs).
   Unpacked transfers remain at 262,144 bytes. No driver API changes.
 
-### Validated
+### Airspy R2 verification
 
-- All 10 device tests passed on an Airspy R2 with both rc10-0 and rc10-6
-  firmware. Three-second captures sustained 9.970–9.975 MSPS with zero
-  reported drops. A separate 190-second capture on rc10-6 delivered all
-  1.9 billion requested Float32 IQ pairs.
+All 10 device tests passed on both rc10-0 and rc10-6 firmware.
+Three-second captures sustained 9.970–9.975 MSPS with zero reported
+drops. A separate 190-second capture on rc10-6 delivered all 1.9 billion
+requested Float32 IQ pairs. See the [test results in PR #84](https://github.com/jasonherald/libairspy-rs/pull/84).
 
 ## [0.2.1] - 2026-09-20
 
