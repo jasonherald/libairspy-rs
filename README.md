@@ -7,13 +7,12 @@
 
 Pure-Rust port of [airspyone_host](https://github.com/airspy/airspyone_host) —
 USB driver and CLI tools for the Airspy R2 / Mini software-defined radio
-receivers, with no C library dependency (USB access via [`rusb`]).
+receivers. The driver uses [`nusb`] for USB access and needs no C library.
 
-The port covers all implemented upstream functionality — the full
-`libairspy` control/streaming surface and all eight CLI tools — and is
-**validated against real hardware**: on an Airspy R2, the device test
-suite passes 8/8 with 9.965 MSPS sustained and zero dropped samples,
-and every tool's read output is byte-identical to C `airspy 1.0.10`.
+The port covers the `libairspy` control and streaming APIs and all eight
+CLI tools. All 10 device tests passed on an Airspy R2 with both rc10-0
+and rc10-6 firmware. Three-second captures sustained 9.970–9.975 MSPS
+with zero reported drops.
 See [CHANGELOG.md](CHANGELOG.md) for the release history.
 
 ## Workspace layout
@@ -43,13 +42,22 @@ all-MIT upstream revision, hence `AND MIT`), airspy-tools are GPL. See
   pairs, `Result` instead of int codes, typed enums instead of raw
   bytes.
 - **Sync first-class, async opt-in.** Callback and `Iterator` sample
-  delivery with no default dependencies; `tokio` and `smol` feature
+  delivery works without an async runtime. The `tokio` and `smol` feature
   flags add `Stream` adapters (same pattern as [`librtlsdr-rs`]).
 - **No `unsafe` in the library.** `unsafe_code = "deny"`
   workspace-wide; the tools crate carries a single documented
   exception (`signal(SIGPIPE, SIG_DFL)` for C-parity pipe behavior).
 
+## Using the driver
+
+```toml
+[dependencies]
+libairspy-rs = "0.3"
+```
+
 ## Building
+
+Use Rust 1.95 or newer.
 
 ```sh
 cargo build            # default features (sync only)
@@ -57,10 +65,7 @@ cargo build --all-features
 cargo test
 ```
 
-Requires `libusb-1.0` development headers (`libusb-1.0-0-dev` on
-Debian/Ubuntu) for `rusb`.
-
-With an Airspy attached, the device-gated integration tests run via:
+With an Airspy attached, run the device tests one at a time.
 
 ```sh
 cargo test -p libairspy-rs --test device --release -- --ignored --test-threads=1
@@ -77,6 +82,6 @@ clippy (`-D warnings`), tests, cargo-deny, cargo-audit, and CodeQL.
 - `libairspy-rs` crate: [BSD-3-Clause AND MIT](crates/libairspy/LICENSE)
 - `airspy-tools` crate: [GPL-2.0-or-later](crates/airspy-tools/LICENSE)
 
-[`rusb`]: https://crates.io/crates/rusb
+[`nusb`]: https://crates.io/crates/nusb
 [`libairspy-rs`]: https://crates.io/crates/libairspy-rs
 [`librtlsdr-rs`]: https://github.com/jasonherald/librtlsdr-rs

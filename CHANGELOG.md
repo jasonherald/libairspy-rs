@@ -9,6 +9,12 @@ by crates.io publishes of `libairspy-rs`.
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-19
+
+To upgrade from 0.2.x, set `libairspy-rs = "0.3"` in `Cargo.toml`.
+The public API is unchanged. If you use packed samples, check any
+assumptions about the number of samples per transfer.
+
 ### Changed
 
 - The CLI tools now use Jiff in place of the unmaintained `chrono` crate.
@@ -36,6 +42,13 @@ by crates.io publishes of `libairspy-rs`.
   samples (49,152 IQ pairs). Previously, packed captures used 262,144
   bytes per transfer, yielding 174,762 scalar samples (87,381 IQ pairs).
   Unpacked transfers remain at 262,144 bytes. No driver API changes.
+
+### Validated
+
+- All 10 device tests passed on an Airspy R2 with both rc10-0 and rc10-6
+  firmware. Three-second captures sustained 9.970–9.975 MSPS with zero
+  reported drops. A separate 190-second capture on rc10-6 delivered all
+  1.9 billion requested Float32 IQ pairs.
 
 ## [0.2.1] - 2026-09-20
 
