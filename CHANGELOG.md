@@ -11,14 +11,11 @@ by crates.io publishes of `libairspy-rs`.
 
 ### Fixed
 
-- **Packed (`-p 1`) captures now use the C transfer geometry.** The
-  streaming engine derives the bulk buffer size from the latched packing
-  flag — 262144 bytes unpacked, `6144 * 24` (147456) packed — and threads
-  it through the transfer pool, converter scratch, and delivered sample
-  counts, instead of hardcoding the unpacked geometry. Previously a
-  packed stream silently issued 262144-byte transfers yielding 174762
-  samples where the C library issues 147456-byte transfers yielding
-  98304. No API changes.
+- **Packed (`-p 1`) captures now match the C library's transfer size.**
+  Each packed USB transfer carries 147,456 bytes, yielding 98,304 scalar
+  samples (49,152 IQ pairs). Previously, packed captures used 262,144
+  bytes per transfer, yielding 174,762 scalar samples (87,381 IQ pairs).
+  Unpacked transfers remain at 262,144 bytes. No API changes.
 
 ## [0.2.1] - 2026-09-20
 
