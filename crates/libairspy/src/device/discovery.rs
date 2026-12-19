@@ -2,6 +2,8 @@
 //! The scan operates on opened candidates so it can run against
 //! test doubles without accessing the host USB bus.
 
+mod verified;
+
 use std::sync::Arc;
 
 use nusb::MaybeFuture as _;
@@ -9,6 +11,8 @@ use nusb::MaybeFuture as _;
 use super::{AIRSPY_USB_PID, AIRSPY_USB_VID, Device, USB_INTERFACE, parse_serial, serial_filter};
 use crate::error::{Error, Result};
 use crate::transport::{NusbTransport, UsbTransport};
+
+pub use verified::SelectionError;
 
 /// Timeout for the serial string-descriptor reads. libusb's
 /// `libusb_get_string_descriptor_ascii` hardcodes 1000 ms; match it.
@@ -21,8 +25,13 @@ const USB_CONFIGURATION: u8 = 1;
 /// An opened candidate, before any interface is claimed. Listing and
 /// selecting by serial must never configure an unrelated radio.
 trait Candidate {
-    fn serial(&self) -> Option<u64>;
+    fn serial_descriptor(&self) -> Option<String>;
     fn claim(self) -> Result<Arc<dyn UsbTransport>>;
+
+    // Ordinary enumeration preserves the C library's permissive parser.
+    fn serial(&self) -> Option<u64> {
+        parse_serial(&self.serial_descriptor()?)
+    }
 }
 
 /// Enumeration errors apply to the whole scan. Open each matching device
@@ -40,7 +49,7 @@ fn airspy_devices() -> Result<impl Iterator<Item = Result<nusb::Device>>> {
         .map(|info| info.open().wait().map_err(Error::from)))
 }
 
-/// Read and parse an Airspy's serial the way the C library does
+/// Read an Airspy's serial the way the C library does
 /// (`airspy_list_devices` / `airspy_open_sn`): open the device and read
 /// its serial *string descriptor*, rather than trusting nusb's
 /// enumeration-time [`nusb::DeviceInfo::serial_number`], which can be `None`
@@ -48,9 +57,8 @@ fn airspy_devices() -> Result<impl Iterator<Item = Result<nusb::Device>>> {
 /// `open_serial` return `NotFound` (issue #75, finding #1).
 ///
 /// Returns `None` when the device has no serial descriptor index, the
-/// descriptor read fails, or the string doesn't parse (mirroring C's
-/// "skip and keep scanning" on each of those).
-fn read_serial(device: &nusb::Device) -> Option<u64> {
+/// descriptor read fails or the string is unavailable.
+fn read_serial_descriptor(device: &nusb::Device) -> Option<String> {
     // C only reads when iSerialNumber > 0.
     let index = device.device_descriptor().serial_number_string_index()?;
     // libusb_get_string_descriptor_ascii reads the language-ID table and
@@ -62,16 +70,15 @@ fn read_serial(device: &nusb::Device) -> Option<u64> {
         .ok()
         .and_then(|mut langs| langs.next())
         .unwrap_or(nusb::descriptors::language_id::US_ENGLISH);
-    let descriptor = device
+    device
         .get_string_descriptor(index, language_id, DESCRIPTOR_TIMEOUT)
         .wait()
-        .ok()?;
-    parse_serial(&descriptor)
+        .ok()
 }
 
 impl Candidate for nusb::Device {
-    fn serial(&self) -> Option<u64> {
-        read_serial(self)
+    fn serial_descriptor(&self) -> Option<String> {
+        read_serial_descriptor(self)
     }
 
     /// Kernel-driver detach + `set_configuration(1)` +
@@ -149,6 +156,8 @@ impl Device {
 
 #[cfg(test)]
 mod tests {
+    mod selection;
+
     use super::*;
     use crate::transport::mock::{MockTransport, wire};
     use std::cell::Cell;
@@ -164,7 +173,8 @@ mod tests {
     // reads and claim attempts separately from the transport's USB traffic.
     #[derive(Default)]
     struct MockCandidate {
-        serial: Option<u64>,
+        descriptor: Option<String>,
+        board_serial: Option<u64>,
         busy: bool,
         reads: Cell<usize>,
         claims: Cell<usize>,
@@ -174,16 +184,17 @@ mod tests {
     impl MockCandidate {
         fn with_serial(serial: u64) -> Self {
             Self {
-                serial: Some(serial),
+                descriptor: Some(format!("AIRSPY SN:{serial:016X}")),
+                board_serial: Some(serial),
                 ..Self::default()
             }
         }
     }
 
     impl Candidate for &MockCandidate {
-        fn serial(&self) -> Option<u64> {
+        fn serial_descriptor(&self) -> Option<String> {
             self.reads.set(self.reads.get() + 1);
-            self.serial
+            self.descriptor.clone()
         }
 
         fn claim(self) -> Result<Arc<dyn UsbTransport>> {
@@ -191,11 +202,21 @@ mod tests {
             if self.busy {
                 return Err(Error::Busy);
             }
-            self.transport.script_reads(vec![
+            let mut reads = vec![
                 Ok(1_u32.to_le_bytes().to_vec()),
                 Ok(6_000_000_u32.to_le_bytes().to_vec()),
                 Ok(vec![1]),
-            ]);
+            ];
+            if let Some(serial) = self.board_serial {
+                // Two part ID words and two unused serial words precede
+                // the high and low serial words on the wire.
+                let mut raw = vec![0; 16];
+                let bytes = serial.to_le_bytes();
+                raw.extend_from_slice(&bytes[4..]);
+                raw.extend_from_slice(&bytes[..4]);
+                reads.push(Ok(raw));
+            }
+            self.transport.script_reads(reads);
             Ok(self.transport.clone())
         }
     }

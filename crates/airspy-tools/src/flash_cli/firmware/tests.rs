@@ -5,7 +5,6 @@ const SERIAL: u64 = 0x1234_5678_90AB_CDEF;
 const SECTOR: usize = 65_536;
 
 struct FakeFlash {
-    serial: Option<u64>,
     erases: usize,
     writes: Vec<(u32, usize)>,
     memory: Vec<u8>,
@@ -16,7 +15,6 @@ struct FakeFlash {
 impl FakeFlash {
     fn new() -> Self {
         Self {
-            serial: Some(SERIAL),
             erases: 0,
             writes: Vec::new(),
             memory: vec![0x55; 2 * SECTOR],
@@ -27,10 +25,6 @@ impl FakeFlash {
 }
 
 impl Flash for &mut FakeFlash {
-    fn serial(&self) -> libairspy_rs::Result<u64> {
-        self.serial.ok_or(Error::NotFound)
-    }
-
     fn erase(&mut self) -> libairspy_rs::Result<()> {
         self.erases += 1;
         if self.fail_erase {
@@ -69,9 +63,9 @@ fn assert_rejected(address: u32, size: u64, input: impl Read) {
         size,
         input,
         None,
-        || {
+        |_| {
             opens += 1;
-            Some(&mut flash)
+            Ok((&mut flash, SERIAL))
         },
         &mut Vec::new(),
     );
@@ -103,9 +97,12 @@ fn parsed_write_options_reach_the_plan_before_open() {
             .expect("parse write");
         write_from_args(
             &matches,
-            || {
+            |requested| {
                 opens += 1;
-                Some(&mut flash)
+                if requested != Some(SERIAL) {
+                    return Err(SelectionError::NoMatch);
+                }
+                Ok((&mut flash, SERIAL))
             },
             &mut Vec::new(),
         )
@@ -132,9 +129,9 @@ fn reject_missing_and_non_regular_inputs_before_open() {
         let mut opened = false;
         let result = write_from_args(
             &matches,
-            || {
+            |_| {
                 opened = true;
-                Some(&mut flash)
+                Ok((&mut flash, SERIAL))
             },
             &mut Vec::new(),
         );
@@ -204,29 +201,33 @@ fn reset_handler_must_fit_in_the_zero_based_m4_rom_shadow() {
 }
 
 #[test]
-fn reject_missing_zero_or_unexpected_identity_without_erase() {
-    let mut flash = FakeFlash::new();
-    for (actual, requested) in [
-        (None, None),
-        (Some(0), None),
-        (Some(SERIAL), Some(0)),
-        (Some(SERIAL), Some(SERIAL + 1)),
+fn target_selection_errors_stop_before_firmware_erase() {
+    for error in [
+        SelectionError::ZeroSerial,
+        SelectionError::NoMatch,
+        SelectionError::Unidentified,
+        SelectionError::Ambiguous,
+        SelectionError::Device(Error::Busy),
+        SelectionError::Mismatch {
+            descriptor: SERIAL,
+            board: SERIAL + 1,
+        },
     ] {
-        flash.serial = actual;
-        assert!(
-            update(
-                0,
-                512,
-                image(512).as_slice(),
-                requested,
-                || Some(&mut flash),
-                &mut Vec::new()
-            )
-            .is_err()
+        let mut output = Vec::new();
+        let result = update::<&mut FakeFlash>(
+            0,
+            512,
+            image(512).as_slice(),
+            None,
+            |requested| {
+                assert_eq!(requested, None);
+                Err(error)
+            },
+            &mut output,
         );
+        assert!(result.is_err());
+        assert_eq!(output, []);
     }
-    assert_eq!(flash.erases, 0);
-    assert_eq!(flash.writes, []);
 }
 
 #[test]
@@ -246,7 +247,7 @@ fn failure_to_flush_plan_prevents_erase() {
         512,
         image(512).as_slice(),
         None,
-        || Some(&mut flash),
+        |_| Ok((&mut flash, SERIAL)),
         &mut BrokenOutput,
     );
     assert!(result.is_err());
@@ -266,7 +267,7 @@ fn release_sized_image_programs_exact_pages_and_leaves_erased_tail() {
         21_556,
         data.as_slice(),
         Some(SERIAL),
-        || Some(&mut flash),
+        |_| Ok((&mut flash, SERIAL)),
         &mut output,
     )
     .expect("update");
@@ -293,7 +294,7 @@ fn sector_sized_image_ends_at_last_byte_of_sector_zero() {
         65_536,
         data.as_slice(),
         None,
-        || Some(&mut flash),
+        |_| Ok((&mut flash, SERIAL)),
         &mut output,
     )
     .expect("update");
@@ -320,7 +321,7 @@ fn erase_failure_blocks_programming_and_failed_page_stops_the_update() {
             768,
             data.as_slice(),
             None,
-            || Some(&mut flash),
+            |_| Ok((&mut flash, SERIAL)),
             &mut Vec::new()
         )
         .is_err()
@@ -335,7 +336,7 @@ fn erase_failure_blocks_programming_and_failed_page_stops_the_update() {
         768,
         data.as_slice(),
         None,
-        || Some(&mut flash),
+        |_| Ok((&mut flash, SERIAL)),
         &mut Vec::new(),
     )
     .expect_err("write");

@@ -394,6 +394,8 @@ pub(crate) mod mock {
         pub(crate) const BOARD_ID_READ: u8 = 9;
         /// `AIRSPY_VERSION_STRING_READ` (`airspy_commands.h`).
         pub(crate) const VERSION_STRING_READ: u8 = 10;
+        /// `AIRSPY_BOARD_PARTID_SERIALNO_READ` (`airspy_commands.h`).
+        pub(crate) const BOARD_PARTID_SERIALNO_READ: u8 = 11;
         /// `AIRSPY_GET_SAMPLERATES = 25` (`airspy_commands.h`).
         pub(crate) const GET_SAMPLERATES: u8 = 25;
         /// `AIRSPY_SET_SAMPLERATE = 12` (`airspy_commands.h`).

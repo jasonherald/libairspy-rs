@@ -163,6 +163,18 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires exactly one idle Airspy"]
+    fn verified_open_matches_usb_and_board_identity() {
+        let (device, serial) = Device::open_verified(None).expect("single verified radio");
+        let [_, _, high, low] = device.partid_serialno().expect("board identity").serial_no;
+        assert_ne!(serial, 0);
+        assert_eq!(format!("{serial:016X}"), format!("{high:08X}{low:08X}"));
+        drop(device);
+        let (_device, selected) = Device::open_verified(Some(serial)).expect("explicit serial");
+        assert_eq!(selected, serial);
+    }
+
+    #[test]
     #[ignore = "requires Airspy hardware"]
     fn open_with_unknown_serial_reports_not_found() {
         let serials = list_devices().expect("list_devices");

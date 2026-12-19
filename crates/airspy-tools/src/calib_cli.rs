@@ -139,9 +139,19 @@ mod tests {
     }
 
     #[test]
+    fn calibration_requires_one_operation_and_confirmation_for_writes() {
+        for args in [
+            vec!["t", "-s", "0x1"],
+            vec!["t", "-w", "-42"],
+            vec!["t", "-r", "-w", "42", "--force"],
+        ] {
+            assert!(calib_command().try_get_matches_from(args).is_err());
+        }
+    }
+
+    #[test]
     fn command_mirrors_c_getopt_flags() {
-        // getopt(argc, argv, "rw:") — no serial option in this tool;
-        // --force is the calibration-write confirmation deviation.
+        // Retain C's read flag and signed ppb value.
         let matches = calib_command()
             .try_get_matches_from(["t", "-r"])
             .expect("parse");
@@ -151,21 +161,16 @@ mod tests {
             .expect("parse");
         assert_eq!(matches.get_one::<i32>("write"), Some(&-1500));
         assert!(matches.get_flag("force"));
-        assert!(
-            calib_command()
-                .try_get_matches_from(["t", "-s", "0x1"])
-                .is_err()
-        );
         // Deviation: C's atoi silently turns garbage into 0 (and
         // "12abc" into 12); a value bound for flash parses strictly.
         assert!(
             calib_command()
-                .try_get_matches_from(["t", "-w", "abc"])
+                .try_get_matches_from(["t", "-w", "abc", "--force"])
                 .is_err()
         );
         assert!(
             calib_command()
-                .try_get_matches_from(["t", "-w", "12abc"])
+                .try_get_matches_from(["t", "-w", "12abc", "--force"])
                 .is_err()
         );
     }

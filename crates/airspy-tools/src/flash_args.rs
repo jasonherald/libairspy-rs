@@ -16,6 +16,31 @@ fn parse_flash_u32(s: &str) -> Result<u32, crate::ParseU64Error> {
     u32::try_from(crate::parse_u64(s)?).map_err(|_| crate::ParseU64Error)
 }
 
+// A selector must identify the exact board. C-style saturation and
+// unsigned wraparound can silently turn bad input into another serial.
+fn parse_flash_serial(input: &str) -> Result<u64, &'static str> {
+    let (digits, radix) = match input.get(..2) {
+        Some("0x" | "0X") => (&input[2..], 16),
+        Some("0b" | "0B") => (&input[2..], 2),
+        _ => (input, 10),
+    };
+    if digits.starts_with('+') {
+        return Err("expected an unsigned board serial");
+    }
+    u64::from_str_radix(digits, radix)
+        .ok()
+        .filter(|&n| n != 0)
+        .ok_or("expected a nonzero 64-bit serial (use 0x for hexadecimal)")
+}
+
+/// Shared selector for the firmware and calibration tools.
+pub(crate) fn flash_serial_arg() -> clap::Arg {
+    crate::serial_arg()
+        .long("serial")
+        .value_parser(parse_flash_serial)
+        .help("Nonzero board serial (0x for hex). Required for writes with multiple radios")
+}
+
 /// The `airspy_spiflash` clap command — C's `getopt_long(argc, argv,
 /// "a:l:r:w:s:", long_options, ...)`. The C table's `--reset` entry
 /// is omitted: it has no `case 't'` and no optstring letter, so it
@@ -70,7 +95,7 @@ fn range_args() -> Vec<clap::Arg> {
 /// `-s`, `--help`, and the `--force` confirmation deviation.
 fn control_args() -> Vec<clap::Arg> {
     vec![
-        crate::serial_arg(),
+        flash_serial_arg(),
         clap::Arg::new("help")
             .long("help")
             .action(clap::ArgAction::Help)

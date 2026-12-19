@@ -9,6 +9,18 @@ by crates.io publishes of `libairspy-rs`.
 
 ## [Unreleased]
 
+### Verified radio selection
+
+- `Device::open_verified` checks for one matching Airspy and compares the
+  opened board's identity with its USB serial. Existing discovery and open
+  methods retain their behavior.
+- Firmware and calibration writes stop on ambiguous, unreadable, busy
+  or mismatched targets. Both tools accept `-s` and `--serial` and require
+  a unique serial for writes with multiple radios connected. Reads by
+  serial also verify board identity. Both tools reject explicit serial
+  zero for reads and writes
+  ([#96](https://github.com/jasonherald/libairspy-rs/issues/96)).
+
 ### Fixed
 
 - `airspy_spiflash` now restricts firmware replacements to address zero
