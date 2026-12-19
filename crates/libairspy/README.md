@@ -22,8 +22,14 @@ for USB access.
 
 ```toml
 [dependencies]
-libairspy-rs = "0.3"
+libairspy-rs = "0.3.1"
 ```
+
+An R2 can retain automatic gain control (AGC) across applications.
+For manual reception, use `device.set_manual_gain(lna, mixer, vga)?`
+to disable both AGCs and apply the three gains. The linearity and
+sensitivity presets also disable both AGCs. Individual gain setters
+leave the AGC modes unchanged.
 
 ## License
 
