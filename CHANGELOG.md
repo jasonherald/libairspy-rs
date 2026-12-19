@@ -23,6 +23,12 @@ by crates.io publishes of `libairspy-rs`.
 
 ### Fixed
 
+- SPI flash writes and erases return `Error::Busy` during RX, while
+  workers await cleanup or after a failed receiver OFF. Call
+  `Device::stop_rx` successfully before programming after RX. Overlapping
+  flash requests on one handle return `Busy` without USB access. Reads
+  remain available during RX
+  ([#150](https://github.com/jasonherald/libairspy-rs/issues/150)).
 - Raw SPI flash reads and writes now require 1–256 bytes fully within
   the 1 MiB flash. Numbered erases accept only sectors 2 through 13.
   Invalid requests return `Error::InvalidParam` before USB access.

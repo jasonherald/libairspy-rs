@@ -3,6 +3,8 @@ use crate::control::tests::mock_device;
 use crate::transport::mock::wire;
 use nusb::transfer::TransferError;
 
+mod session;
+
 #[test]
 fn spiflash_erase_variants() {
     let (transport, device) = mock_device();

@@ -369,8 +369,8 @@ pub(crate) mod mock {
     use crate::stream::StreamShared;
     use nusb::transfer::{Buffer, Completion, TransferError};
     use std::collections::VecDeque;
-    use std::sync::Mutex;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Mutex, mpsc};
     use std::time::Duration;
 
     /// C-defined wire expectations for boundary tests — transcribed
@@ -494,6 +494,12 @@ pub(crate) mod mock {
         WaitForStop,
     }
 
+    #[derive(Debug)]
+    struct ControlPause {
+        entered: mpsc::Sender<()>,
+        resume: mpsc::Receiver<()>,
+    }
+
     /// Recording, scriptable [`UsbTransport`] for boundary tests.
     /// Read and write responses queue separately so a control write
     /// can never consume a response scripted for a read (or vice
@@ -501,6 +507,7 @@ pub(crate) mod mock {
     #[derive(Debug, Default)]
     pub(crate) struct MockTransport {
         pub(crate) calls: Mutex<Vec<ControlCall>>,
+        pause: Mutex<Option<ControlPause>>,
         pub(crate) bulk_calls: Mutex<Vec<BulkCall>>,
         write_responses: Mutex<VecDeque<Scripted>>,
         read_responses: Mutex<VecDeque<Scripted>>,
@@ -543,6 +550,29 @@ pub(crate) mod mock {
         /// traffic before the assertion window).
         pub(crate) fn take_recorded(&self) -> Vec<ControlCall> {
             std::mem::take(&mut *self.calls.lock().expect("mock lock"))
+        }
+
+        /// Pause one control transfer after recording it. The test can
+        /// inspect the log and attempt competing requests while it waits.
+        pub(crate) fn pause_next_control(&self) -> (mpsc::Receiver<()>, mpsc::Sender<()>) {
+            let (entered, started) = mpsc::channel();
+            let (release, resume) = mpsc::channel();
+            *self.pause.lock().expect("mock lock") = Some(ControlPause { entered, resume });
+            (started, release)
+        }
+
+        fn record_control(&self, call: ControlCall) {
+            self.calls.lock().expect("mock lock").push(call);
+            // Hold neither mock mutex while waiting. Bound the wait so a
+            // regression to a blocking driver lock cannot hang the suite.
+            let pause = self.pause.lock().expect("mock lock").take();
+            if let Some(pause) = pause {
+                pause.entered.send(()).expect("test waiting for control");
+                pause
+                    .resume
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("resume control");
+            }
         }
 
         fn next_write_response(&self) -> Option<Scripted> {
@@ -628,7 +658,7 @@ pub(crate) mod mock {
             buf: &[u8],
             timeout: Duration,
         ) -> Result<usize> {
-            self.calls.lock().expect("mock lock").push(ControlCall {
+            self.record_control(ControlCall {
                 request_type,
                 request,
                 value,
@@ -652,7 +682,7 @@ pub(crate) mod mock {
             buf: &mut [u8],
             timeout: Duration,
         ) -> Result<usize> {
-            self.calls.lock().expect("mock lock").push(ControlCall {
+            self.record_control(ControlCall {
                 request_type,
                 request,
                 value,

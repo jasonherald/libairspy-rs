@@ -1,0 +1,205 @@
+//! Exercise the public API with the real RX workers and a scripted transport.
+
+use std::sync::{Arc, mpsc};
+use std::time::Duration;
+
+use nusb::transfer::TransferError;
+
+use crate::commands::SampleType;
+use crate::control::tests::mock_device;
+use crate::transport::mock::{BulkRead, wire};
+use crate::{Device, Error, Result};
+
+const WAIT: Duration = Duration::from_secs(5);
+
+fn assert_mutations_busy(device: &Device) {
+    assert!(matches!(device.spiflash_erase(), Err(Error::Busy)));
+    assert!(matches!(device.spiflash_erase_sector(2), Err(Error::Busy)));
+    assert!(matches!(device.spiflash_write(0, &[1]), Err(Error::Busy)));
+}
+
+#[test]
+fn active_rx_blocks_mutations_but_preserves_reads_and_validation() {
+    let (transport, mut device) = mock_device();
+    transport.script_bulk(vec![BulkRead::WaitForStop]);
+    device.start_rx(|_| true).expect("start");
+    transport.take_recorded();
+    assert!(device.is_streaming());
+    assert_mutations_busy(&device);
+    assert!(matches!(
+        device.spiflash_write(0, &[]),
+        Err(Error::InvalidParam)
+    ));
+    assert!(matches!(
+        device.spiflash_erase_sector(1),
+        Err(Error::InvalidParam)
+    ));
+    assert_eq!(transport.take_recorded(), []);
+
+    transport.script_reads(vec![Ok(vec![42])]);
+    let mut byte = [0];
+    device.spiflash_read(0, &mut byte).expect("read during RX");
+    assert_eq!(byte, [42]);
+    assert!(device.is_streaming());
+    device.stop_rx().expect("stop");
+    transport.take_recorded();
+
+    device.spiflash_erase().expect("idle erase");
+    device.spiflash_erase_sector(2).expect("idle sector erase");
+    device.spiflash_write(0, &[1]).expect("idle write");
+    let requests: Vec<_> = transport
+        .take_recorded()
+        .into_iter()
+        .map(|c| c.request)
+        .collect();
+    assert_eq!(
+        requests,
+        [
+            wire::SPIFLASH_ERASE,
+            wire::SPIFLASH_ERASE_SECTOR,
+            wire::SPIFLASH_WRITE
+        ]
+    );
+}
+
+#[test]
+fn callback_stop_does_not_unlock_flash_while_automatic_off_is_in_flight() {
+    let (transport, mut device) = mock_device();
+    device.set_sample_type(SampleType::Raw).expect("raw");
+    transport.script_bulk(vec![BulkRead::Fill(0), BulkRead::WaitForStop]);
+    let usb = Arc::clone(&transport);
+    let (tx, rx) = mpsc::channel();
+    device
+        .start_rx(move |_| {
+            // Arm after RX setup so only the automatic OFF can reach the pause.
+            tx.send(usb.pause_next_control()).expect("send pause");
+            false
+        })
+        .expect("start");
+    let (entered, resume) = rx.recv_timeout(WAIT).expect("callback");
+    entered.recv_timeout(WAIT).expect("automatic OFF");
+    assert!(!device.is_streaming());
+    let calls = transport.take_recorded();
+    let last = calls.last().expect("automatic OFF");
+    assert_eq!(
+        (last.request, last.value),
+        (wire::RECEIVER_MODE, wire::RECEIVER_MODE_OFF)
+    );
+    assert_mutations_busy(&device);
+    assert_eq!(transport.take_recorded(), []);
+
+    resume.send(()).expect("finish OFF");
+    device.stop_rx().expect("join workers");
+    assert_eq!(transport.take_recorded(), []);
+    device.spiflash_write(0, &[1]).expect("idle");
+}
+
+#[test]
+fn failed_stop_blocks_mutations_even_after_join_until_off_succeeds() {
+    let (transport, mut device) = mock_device();
+    transport.script_bulk(vec![BulkRead::WaitForStop]);
+    device.start_rx(|_| true).expect("start");
+    transport.script_writes(vec![Err(TransferError::Fault)]);
+    assert!(matches!(
+        device.stop_rx(),
+        Err(Error::Transfer(TransferError::Fault))
+    ));
+    assert!(device.stream_workers().is_none());
+    transport.take_recorded();
+    assert_mutations_busy(&device);
+    assert_eq!(transport.take_recorded(), []);
+    device.stop_rx().expect("retry OFF");
+    device.spiflash_erase_sector(2).expect("idle");
+}
+
+#[test]
+fn failed_rx_enable_requires_successful_rollback_or_stop() {
+    for rollback in [Ok(vec![]), Err(TransferError::Stall)] {
+        let failed = rollback.is_err();
+        let (transport, mut device) = mock_device();
+        transport.script_writes(vec![Ok(vec![]), Err(TransferError::Fault), rollback]);
+        assert!(matches!(
+            device.start_rx(|_| true),
+            Err(Error::Transfer(TransferError::Fault))
+        ));
+        transport.take_recorded();
+        if failed {
+            assert_mutations_busy(&device);
+            assert_eq!(transport.take_recorded(), []);
+            device.stop_rx().expect("retry OFF");
+        }
+        device.spiflash_write(0, &[1]).expect("confirmed OFF");
+    }
+}
+
+#[test]
+fn flash_transfer_errors_release_the_device_for_another_request() {
+    let (transport, device) = mock_device();
+    transport.script_writes(vec![Err(TransferError::Fault)]);
+    assert!(matches!(
+        device.spiflash_write(0, &[1]),
+        Err(Error::Transfer(TransferError::Fault))
+    ));
+    transport.script_reads(vec![Ok(vec![42])]);
+    let mut byte = [0];
+    device
+        .spiflash_read(0, &mut byte)
+        .expect("read after failure");
+    assert_eq!(byte, [42]);
+    assert_eq!(transport.take_recorded().len(), 2);
+}
+
+#[test]
+fn poisoned_flash_lock_fails_closed() {
+    let (transport, device) = mock_device();
+    let lock = &device.flash_lock;
+    let result = std::panic::catch_unwind(|| {
+        let _guard = lock.lock().expect("initial lock");
+        std::panic::resume_unwind(Box::new("interrupted flash operation"));
+    });
+    assert!(result.is_err());
+    assert!(matches!(device.spiflash_erase(), Err(Error::Thread)));
+    assert!(matches!(
+        device.spiflash_read(0, &mut [0]),
+        Err(Error::Thread)
+    ));
+    assert_eq!(transport.take_recorded(), []);
+}
+
+#[test]
+fn only_one_flash_request_per_device_can_reach_usb_at_a_time() {
+    type Operation = fn(&Device) -> Result<()>;
+    let operations: [(u8, Operation); 4] = [
+        (wire::SPIFLASH_ERASE, Device::spiflash_erase),
+        (wire::SPIFLASH_ERASE_SECTOR, |d| d.spiflash_erase_sector(2)),
+        (wire::SPIFLASH_WRITE, |d| d.spiflash_write(0, &[1])),
+        (wire::SPIFLASH_READ, |d| d.spiflash_read(0, &mut [0])),
+    ];
+    for (request, operation) in operations {
+        let (transport, device) = mock_device();
+        let (_, other) = mock_device();
+        transport.script_reads(vec![Ok(vec![1])]);
+        std::thread::scope(|scope| {
+            let (entered, resume) = transport.pause_next_control();
+            let first = scope.spawn(|| operation(&device));
+            entered.recv_timeout(WAIT).expect("first request");
+            assert_mutations_busy(&device);
+            let mut byte = [42];
+            assert!(matches!(
+                device.spiflash_read(0, &mut byte),
+                Err(Error::Busy)
+            ));
+            assert_eq!(byte, [42]);
+            let calls = transport.take_recorded();
+            assert_eq!(calls.len(), 1);
+            assert_eq!(calls[0].request, request);
+            other.spiflash_write(0, &[1]).expect("independent device");
+            resume.send(()).expect("release");
+            first
+                .join()
+                .expect("worker")
+                .expect("first request completes");
+        });
+        device.spiflash_write(0, &[1]).expect("lock released");
+    }
+}
