@@ -155,21 +155,36 @@ mod tests {
 
     #[test]
     fn failed_identity_output_stops_before_calibration_erase() {
+        struct FailedFlush;
+
+        impl Write for FailedFlush {
+            fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+                Ok(data.len())
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Err(std::io::ErrorKind::BrokenPipe.into())
+            }
+        }
+
         let matches = calib_command()
             .try_get_matches_from(["t", "-w", "42", "--force"])
             .expect("parse calibration");
-        let mut attempted = false;
-        let result = write_calibration(
-            &matches,
-            |_| Ok(((), 42)),
-            |(), _| {
-                attempted = true;
-                Ok(())
-            },
-            &mut std::io::Cursor::new([0_u8; 0]),
-        );
-        assert!(result.is_err());
-        assert!(!attempted);
+        let mut full = std::io::Cursor::new([0_u8; 0]);
+        for mut output in [&mut full as &mut dyn Write, &mut FailedFlush] {
+            let mut attempted = false;
+            let result = write_calibration(
+                &matches,
+                |_| Ok(((), 42)),
+                |(), _| {
+                    attempted = true;
+                    Ok(())
+                },
+                &mut output,
+            );
+            assert!(result.is_err());
+            assert!(!attempted);
+        }
     }
 
     #[test]
