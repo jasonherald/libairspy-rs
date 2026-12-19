@@ -20,7 +20,9 @@ by crates.io publishes of `libairspy-rs`.
   Each 500 ms wait without a completion now counts toward the same 64
   retries as short reads and transient USB errors. A full transfer resets
   the count. With no completions at all, the reader stops after about
-  32.5 seconds and releases waiting consumers.
+  32.5 seconds and releases waiting consumers. If the stream ends early,
+  `airspy_rx -n` now reports an incomplete capture and exits with status 1.
+  Intentional cancellation still preserves the partial capture.
 - **Packed (`-p 1`) captures now match the C library's transfer size.**
   Each packed USB transfer carries 147,456 bytes, yielding 98,304 scalar
   samples (49,152 IQ pairs). Previously, packed captures used 262,144
