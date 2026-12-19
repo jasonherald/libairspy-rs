@@ -19,12 +19,10 @@ const SAMPLES_PER_GROUP: usize = 8;
 /// little-endian host; loading through `u32::from_le_bytes` gives the
 /// identical values portably and without alignment requirements.
 ///
-/// Returns the number of samples written — `input_bytes * 2 / 3`,
-/// matching C's packed `sample_count` (174762 for a 262144-byte
-/// buffer). The final partial group's samples are decoded from its
-/// in-bounds words only; C instead runs its full 8-sample loop body
-/// there, reading past the input and writing past the output (an
-/// upstream out-of-bounds this port does not reproduce).
+/// Returns the number of samples written. A full 147456-byte packed
+/// transfer yields 98304 samples, matching C's `input_bytes * 2 / 3`.
+/// For partial groups, decode only samples contained in complete input
+/// words and stop when the output is full.
 // Every assembled value is at most 12 bits ((0xFF << 4) | 0xF =
 // 0xFFF), but clippy cannot prove it through the shift-or pairs.
 #[allow(clippy::cast_possible_truncation)]
@@ -225,7 +223,7 @@ pub(crate) fn convert_block<'a>(
     if matches!(sample_type, SampleType::Raw) {
         // C sets the packed sample_count before the RAW branch skips
         // unpacking, so a packed RAW stream reports the unpacked
-        // count (174762 per full buffer), not bytes/2.
+        // count (98304 per 147456-byte packed buffer), not bytes/2.
         let count = if packing_enabled {
             unpacked_sample_count(bytes.len())
         } else {
@@ -370,13 +368,11 @@ mod tests {
         assert_eq!(&output[8..], &b);
     }
 
+    /// A partial group can still hold complete samples in its final words.
     #[test]
     fn decodes_partial_tail_without_overrun() {
-        // C's packed count is bytes*2/3 (174762 for a 262144-byte
-        // buffer): the final partial group's in-bounds words carry
-        // real samples. A 4-byte tail yields s0/s1 of that group; an
-        // 8-byte tail yields s0..s4; C's OOB reads for the rest are
-        // not reproduced.
+        // A 4-byte tail yields s0/s1 and an 8-byte tail yields s0..s4.
+        // C's full-group loop would read past the end of either tail.
         let mut input = pack_group([9, 8, 7, 6, 5, 4, 3, 2]);
         // 4-byte tail: w0 = 0x12345678 → s0=0x123, s1=0x456.
         input.extend_from_slice(&[0x78, 0x56, 0x34, 0x12]);
@@ -419,13 +415,22 @@ mod tests {
         assert_eq!(&out15[8..], &g2[..7]);
     }
 
+    /// The packed count used for RAW delivery must agree with the unpacker.
     #[test]
     fn full_stream_buffer_matches_c_sample_count() {
-        // 262144-byte packed buffer → C's ((buffer_size/2)*4)/3 =
-        // 174762 samples, now reached without C's overrun.
-        let input = vec![0u8; 262_144];
-        let mut output = vec![0u16; 175_000];
-        assert_eq!(unpack_samples(&input, &mut output), 174_762);
+        use crate::stream::PACKED_BUFFER_SIZE;
+
+        // airspy.c: airspy_set_packing sets 6144 * 24 bytes, then
+        // consumer_threadproc computes ((buffer_size / 2) * 4) / 3.
+        const C_PACKED_SAMPLE_COUNT: usize = 98_304;
+
+        assert_eq!(
+            unpacked_sample_count(PACKED_BUFFER_SIZE),
+            C_PACKED_SAMPLE_COUNT
+        );
+        let input = vec![0u8; PACKED_BUFFER_SIZE];
+        let mut output = vec![0u16; C_PACKED_SAMPLE_COUNT];
+        assert_eq!(unpack_samples(&input, &mut output), C_PACKED_SAMPLE_COUNT);
     }
 
     #[test]

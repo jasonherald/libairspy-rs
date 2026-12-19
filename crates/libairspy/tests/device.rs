@@ -277,9 +277,14 @@ mod tests {
         }
     }
 
+    /// Check both the delivered block size and the ADC bit layout in each mode.
     #[test]
     #[ignore = "requires Airspy hardware"]
     fn packed_raw_capture_streams() {
+        // airspy.c: airspy_set_packing selects device->buffer_size in bytes.
+        const UNPACKED_BYTES: usize = 262_144;
+        const PACKED_BYTES: usize = 6144 * 24;
+
         let mut device = Device::open().expect("open");
         device.set_samplerate(0).expect("rate");
         device.set_freq(TEST_FREQ_HZ).expect("freq");
@@ -295,7 +300,7 @@ mod tests {
             let SampleBlock::Raw(bytes) = block else {
                 unreachable!("expected raw block, got {block:?}");
             };
-            assert!(!bytes.is_empty());
+            assert_eq!(bytes.len(), UNPACKED_BYTES);
             assert!(
                 high_nibble_ratio(bytes) == 0.0,
                 "unpacked RAW words exceed 12 bits"
@@ -305,7 +310,7 @@ mod tests {
         // Packed RAW: a continuous 12-bit stream uses every nibble, so a
         // substantial share of word-aligned reads land above the 12-bit
         // limit — this is what proves set_packing(true) took effect on
-        // the wire (block byte counts are identical in both modes).
+        // the wire.
         device.set_packing(true).expect("packing on");
         let (returned, packed) = capture_blocks(device, SampleType::Raw, SHORT_STREAM_BLOCKS);
         device = returned;
@@ -314,7 +319,7 @@ mod tests {
             let SampleBlock::Raw(bytes) = block else {
                 unreachable!("expected raw block, got {block:?}");
             };
-            assert!(!bytes.is_empty());
+            assert_eq!(bytes.len(), PACKED_BYTES);
             assert!(
                 high_nibble_ratio(bytes) > 0.05,
                 "packed RAW stream looks unpacked (top nibbles unused)"

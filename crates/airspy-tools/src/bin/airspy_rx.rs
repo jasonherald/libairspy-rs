@@ -14,7 +14,9 @@ use airspy_tools::rx::{
     resolve_display_rate,
 };
 use airspy_tools::rx_cli::{Args, Config, build_config, print_verbose, usage};
-use airspy_tools::wav::{WAV_MAX_DATA_BYTES, wav_header_finalized, wav_header_placeholder};
+use airspy_tools::wav::{
+    WAV_MAX_DATA_BYTES, format_wav_time, wav_header_finalized, wav_header_placeholder,
+};
 use clap::Parser;
 use libairspy_rs::commands::SampleType;
 use libairspy_rs::stream::Transfer;
@@ -95,7 +97,7 @@ fn on_transfer(
 fn main() {
     airspy_tools::reset_sigpipe();
     let args = Args::parse();
-    let date_time = chrono::Local::now().format("%Y%m%d_%H%M%S").to_string();
+    let date_time = format_wav_time(&jiff::ZonedDateTime::now());
     let config = match build_config(&args, &date_time) {
         Ok(config) => config,
         Err(message) => {

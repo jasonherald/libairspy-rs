@@ -159,6 +159,12 @@ pub fn wav_header_finalized(
     bytes
 }
 
+/// Match `airspy_rx.c`'s `strftime` on local time, even though the
+/// filename includes a literal `Z` after the timestamp.
+pub fn format_wav_time(local: &jiff::ZonedDateTime) -> String {
+    local.strftime("%Y%m%d_%H%M%S").to_string()
+}
+
 /// The `-w` automatic filename: `AirSpy_%sZ_%ukHz_IQ.wav` with the
 /// `%Y%m%d_%H%M%S` local time and `freq_hz / 1000` (`airspy_rx.c`
 /// `main()`).
@@ -259,6 +265,14 @@ mod tests {
         assert_eq!(bytes[32..34], 4u16.to_le_bytes()); // wBlockAlign
         assert_eq!(bytes[34..36], 16u16.to_le_bytes()); // wBitsPerSample
         assert_eq!(bytes[40..44], 10_000u32.to_le_bytes());
+    }
+
+    /// The filename keeps the local calendar date across a UTC day boundary.
+    #[test]
+    fn wav_timestamp_uses_local_time() {
+        let zone = jiff::tz::TimeZone::fixed(jiff::tz::Offset::constant(-5));
+        let local = jiff::Timestamp::UNIX_EPOCH.to_zoned_datetime(zone);
+        assert_eq!(format_wav_time(&local), "19691231_190000");
     }
 
     #[test]
