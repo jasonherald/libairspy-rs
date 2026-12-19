@@ -9,15 +9,12 @@ by crates.io publishes of `libairspy-rs`.
 
 ## [Unreleased]
 
-### Added
+### Manual gain control
 
 - `Device::set_manual_gain(lna, mixer, vga)` disables both automatic gain
   controls (AGCs) and applies the three gains in the same order as the
   linearity and sensitivity presets. Individual setters retain their
   existing behavior for callers that control each stage separately.
-
-### Fixed
-
 - An R2 can retain AGC across processes, raising the noise floor even
   after a manual gain change ([#73](https://github.com/jasonherald/libairspy-rs/issues/73)).
   `airspy_rx` now disables both AGCs for individual and default gains.

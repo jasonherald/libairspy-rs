@@ -193,12 +193,7 @@ fn open_configured_device(config: &Config) -> Result<(Device, u32), ()> {
         return Err(());
     }
 
-    apply_gains(&device, config)?;
-    if let Err(err) = device.set_rf_bias(config.biast) {
-        print_error("airspy_set_rf_bias()", &err);
-        return Err(());
-    }
-
+    configure_tuner(config, |setting| setting.apply(&device))?;
     Ok((device, wav_sample_per_sec))
 }
 
@@ -221,32 +216,60 @@ fn open_output(config: &Config) -> Result<Box<dyn Write + Send>, ()> {
     }
 }
 
-/// Unlike the C tool, always select manual mode for individual gains
-/// (including the defaults) and stop on failure. An R2 can retain both
-/// AGCs from a previous session even after a process exits (#73).
-#[allow(clippy::cast_possible_truncation)] // build_config validates all gain ranges.
-fn apply_gains(device: &Device, config: &Config) -> Result<(), ()> {
-    let (context, result) = if let Some(gain) = config.linearity_gain {
-        (
-            "airspy_set_linearity_gain()",
-            device.set_linearity_gain(gain as u8),
-        )
-    } else if let Some(gain) = config.sensitivity_gain {
-        (
-            "airspy_set_sensitivity_gain()",
-            device.set_sensitivity_gain(gain as u8),
-        )
-    } else {
-        (
-            "set_manual_gain()",
-            device.set_manual_gain(
-                config.lna_gain as u8,
-                config.mixer_gain as u8,
-                config.vga_gain as u8,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TunerSetting {
+    Bias(bool),
+    Linearity(u8),
+    Sensitivity(u8),
+    Manual { lna: u8, mixer: u8, vga: u8 },
+}
+
+impl TunerSetting {
+    fn apply(self, device: &Device) -> Result<(), ()> {
+        let (context, result) = match self {
+            Self::Bias(on) => ("airspy_set_rf_bias()", device.set_rf_bias(on)),
+            Self::Linearity(gain) => (
+                "airspy_set_linearity_gain()",
+                device.set_linearity_gain(gain),
             ),
-        )
+            Self::Sensitivity(gain) => (
+                "airspy_set_sensitivity_gain()",
+                device.set_sensitivity_gain(gain),
+            ),
+            Self::Manual { lna, mixer, vga } => {
+                ("set_manual_gain()", device.set_manual_gain(lna, mixer, vga))
+            }
+        };
+        result.map_err(|err| print_error(context, &err))
+    }
+}
+
+// An R2 can retain both AGCs from the last session (#73). Select manual
+// mode even for default gains. Honor a requested bias-off before a gain
+// error can abort setup, and only enable power after a successful setup.
+#[allow(clippy::cast_possible_truncation)] // build_config validates all gain ranges.
+fn configure_tuner(
+    config: &Config,
+    mut apply: impl FnMut(TunerSetting) -> Result<(), ()>,
+) -> Result<(), ()> {
+    let gain = if let Some(gain) = config.linearity_gain {
+        TunerSetting::Linearity(gain as u8)
+    } else if let Some(gain) = config.sensitivity_gain {
+        TunerSetting::Sensitivity(gain as u8)
+    } else {
+        TunerSetting::Manual {
+            lna: config.lna_gain as u8,
+            mixer: config.mixer_gain as u8,
+            vga: config.vga_gain as u8,
+        }
     };
-    result.map_err(|err| print_error(context, &err))
+    if config.biast {
+        apply(gain)?;
+        apply(TunerSetting::Bias(true))
+    } else {
+        apply(TunerSetting::Bias(false))?;
+        apply(gain)
+    }
 }
 
 /// The 1 Hz status loop from C `main()`: print the smoothed rate,
@@ -495,7 +518,75 @@ fn rewrite_wav_header(config: &Config, wav_sample_per_sec: u32) -> Result<(), St
 
 #[cfg(test)]
 mod tests {
-    use super::capture_status;
+    use super::{Args, Config, TunerSetting, build_config, capture_status, configure_tuner};
+    use clap::Parser;
+
+    fn capture_config(options: &[&str]) -> Config {
+        let args = Args::try_parse_from(
+            ["airspy_rx", "-r", "-"]
+                .into_iter()
+                .chain(options.iter().copied()),
+        )
+        .expect("parse");
+        build_config(&args, "").expect("configuration")
+    }
+
+    #[test]
+    fn tuner_selects_manual_defaults_explicit_gains_and_presets() {
+        use TunerSetting::{Bias, Linearity, Manual, Sensitivity};
+
+        for (options, expected) in [
+            (
+                &[][..],
+                [
+                    Bias(false),
+                    Manual {
+                        lna: 1,
+                        mixer: 5,
+                        vga: 5,
+                    },
+                ],
+            ),
+            (
+                &["-l", "9", "-m", "6", "-v", "10"][..],
+                [
+                    Bias(false),
+                    Manual {
+                        lna: 9,
+                        mixer: 6,
+                        vga: 10,
+                    },
+                ],
+            ),
+            (&["-b", "1", "-g", "14"][..], [Linearity(14), Bias(true)]),
+            (&["-h", "11"][..], [Bias(false), Sensitivity(11)]),
+        ] {
+            let mut settings = Vec::new();
+            configure_tuner(&capture_config(options), |setting| {
+                settings.push(setting);
+                Ok(())
+            })
+            .expect("configure");
+            assert_eq!(settings, expected);
+        }
+    }
+
+    #[test]
+    fn gain_failure_preserves_bias_off_and_prevents_bias_on() {
+        for bias in ["0", "1"] {
+            let mut power = Vec::new();
+            let result = configure_tuner(&capture_config(&["-b", bias]), |setting| {
+                if let TunerSetting::Bias(enabled) = setting {
+                    power.push(enabled);
+                    Ok(())
+                } else {
+                    Err(())
+                }
+            });
+            assert!(result.is_err());
+            assert_eq!(power, if bias == "0" { vec![false] } else { vec![] });
+        }
+    }
 
     /// In standby the R2 firmware reads the R820T register cache. This
     /// checks the next capture's settings without depending on an antenna.
@@ -503,8 +594,7 @@ mod tests {
     #[test]
     #[ignore = "requires an Airspy R2 with standby register readback"]
     fn manual_capture_after_agc_restores_both_gain_stages() {
-        use super::{Args, Device, build_config, open_configured_device};
-        use clap::Parser;
+        use super::{Device, open_configured_device};
 
         const LNA: u8 = 0x05;
         const MIXER: u8 = 0x07;
@@ -526,13 +616,8 @@ mod tests {
             device.set_mixer_agc(true).expect("enable mixer AGC");
             drop(device);
 
-            let args = Args::try_parse_from(
-                ["airspy_rx", "-s", &serial.to_string(), "-r", "-", "-b", "0"]
-                    .into_iter()
-                    .chain(options.iter().copied()),
-            )
-            .expect("parse");
-            let config = build_config(&args, "").expect("configuration");
+            let mut config = capture_config(options);
+            config.serial_number = Some(serial);
             let (device, _) = open_configured_device(&config).expect("reopen");
             let actual = [
                 device.r820t_read(LNA).expect("LNA") & (MODE | GAIN),
