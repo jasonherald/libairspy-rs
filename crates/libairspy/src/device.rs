@@ -52,6 +52,29 @@ const fn serial_filter(serial_number: u64) -> Option<u64> {
     }
 }
 
+/// Packing first shipped in v1.0.0-rc6. Only recognize the three older
+/// public releases, as a tag or a zero-distance git describe string.
+/// A development build or an unreadable version cannot prove the format.
+/// <https://github.com/airspy/airspyone_firmware/releases/tag/v1.0.0-rc6>
+fn predates_packing(version: &str) -> bool {
+    let Some(tag) = version
+        .strip_prefix("AirSpy NOS ")
+        .and_then(|s| s.split_ascii_whitespace().next())
+    else {
+        return false;
+    };
+    let release = match tag.split_once("-0-g") {
+        Some((release, hash))
+            if !hash.is_empty() && hash.bytes().all(|b| b.is_ascii_hexdigit()) =>
+        {
+            release
+        }
+        Some(_) => return false,
+        None => tag,
+    };
+    matches!(release, "v1.0.0-rc3" | "v1.0.0-rc4" | "v1.0.0-rc5")
+}
+
 /// Fallback rate table from `airspy_open_init` (airspy.c), used when
 /// the firmware `AIRSPY_GET_SAMPLERATES` query fails.
 const FALLBACK_SAMPLERATES: [u32; 2] = [10_000_000, 2_500_000];
@@ -207,8 +230,9 @@ pub struct Device {
     supported_samplerates: Vec<u32>,
     workers: Option<StreamWorkers>,
     sample_type: SampleType,
-    /// `device->packing_enabled` — toggled by the packing setter (M4).
-    pub(crate) packing_enabled: bool,
+    /// Firmware packing mode. A failed request leaves the mode unknown
+    /// until an explicit setter or a retry before RX succeeds.
+    pub(crate) packing_enabled: Option<bool>,
 }
 
 impl core::fmt::Debug for Device {
@@ -227,11 +251,16 @@ impl core::fmt::Debug for Device {
 
 impl Device {
     /// Open the first Airspy found (`airspy_open`).
+    ///
+    /// Opening restores unpacked ADC data, including after a previous
+    /// process used packing. If configuration fails, [`Device::start_rx`]
+    /// retries it before enabling RX.
     pub fn open() -> Result<Self> {
         Self::open_impl(None)
     }
 
     /// Open the Airspy with the given serial number (`airspy_open_sn`).
+    /// This uses the same unpacked default as [`Device::open`].
     ///
     /// Serial `0` is `SERIAL_NUMBER_UNUSED` in the C library: it opens
     /// the first device found instead of matching a literal zero
@@ -315,17 +344,43 @@ impl Device {
             handle,
             supported_samplerates: Vec::new(),
             workers: None,
-            // airspy_open_init: sample_type = AIRSPY_SAMPLE_FLOAT32_IQ,
-            // packing_enabled = false.
             sample_type: SampleType::Float32Iq,
-            packing_enabled: false,
+            packing_enabled: None,
         };
         // airspy_open_init caches the firmware rate table at open,
         // falling back to a fixed pair when the query fails.
         device.supported_samplerates = device
             .read_samplerates_from_fw()
             .unwrap_or_else(|_| FALLBACK_SAMPLERATES.to_vec());
+        // Like airspy_open_init, disable packing after reading the rate
+        // table. The R2 keeps this setting across handles (#73). Leave
+        // non-streaming uses available even if the request failed.
+        if let Err(err) = device.stream_packing() {
+            tracing::warn!(
+                ?err,
+                "could not disable packing on open, will retry before RX"
+            );
+        }
         device
+    }
+
+    /// Use the same wire-format check on open and when retrying before RX.
+    /// A stall alone says nothing about the retained mode. Only firmware
+    /// known to predate packing can safely skip the acknowledgement.
+    pub(crate) fn stream_packing(&mut self) -> Result<bool> {
+        if let Some(enabled) = self.packing_enabled {
+            return Ok(enabled);
+        }
+        match self.set_packing(false) {
+            Ok(()) => {}
+            Err(Error::Transfer(nusb::transfer::TransferError::Stall))
+                if self.version_string().is_ok_and(|v| predates_packing(&v)) =>
+            {
+                self.packing_enabled = Some(false);
+            }
+            Err(err) => return Err(err),
+        }
+        Ok(false)
     }
 
     /// Borrow the underlying USB transport; the vendor-request layer
@@ -411,6 +466,28 @@ impl Drop for Device {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_known_pre_packing_releases_can_skip_confirmation() {
+        for version in [
+            "AirSpy NOS v1.0.0-rc3",
+            "AirSpy NOS v1.0.0-rc4 2015-03-22",
+            "AirSpy NOS v1.0.0-rc5-0-g123abcd 2015-05-20",
+        ] {
+            assert!(predates_packing(version), "{version}");
+        }
+        for version in [
+            "",
+            "AirSpy NOS v1.0.0-rc5-1-g123abcd",
+            "AirSpy NOS v1.0.0-rc5-0-g",
+            "AirSpy NOS v1.0.0-rc50",
+            "AirSpy NOS v1.0.0-rc6",
+            "AirSpy NOS v1.0.0-rc10-0-g946184a 2016-09-19",
+            "custom v1.0.0-rc5",
+        ] {
+            assert!(!predates_packing(version), "{version}");
+        }
+    }
 
     #[test]
     fn usb_ids_match_c_constants() {

@@ -324,6 +324,46 @@ mod tests {
         device.set_packing(false).expect("packing off again");
     }
 
+    /// The R2 retains packing across handle close. A new session must
+    /// decode ordinary ADC words without an explicit `set_packing` call.
+    #[test]
+    #[ignore = "requires Airspy hardware"]
+    fn reopen_after_packed_capture_restores_unpacked_raw() {
+        let serial = *list_devices().expect("list").first().expect("Airspy");
+        let mut device = Device::open_serial(serial).expect("open");
+        device.set_sample_type(SampleType::Raw).expect("type");
+        device.set_samplerate(0).expect("rate");
+        device.set_packing(true).expect("packing on");
+        let (device, packed) = capture_blocks(device, SampleType::Raw, SHORT_STREAM_BLOCKS);
+        drop(device);
+
+        let mut device = Device::open_serial(serial).expect("reopen");
+        device.set_sample_type(SampleType::Raw).expect("type");
+        device.set_samplerate(0).expect("rate");
+        let (mut device, reopened) = capture_blocks(device, SampleType::Raw, SHORT_STREAM_BLOCKS);
+        device
+            .set_packing(false)
+            .expect("restore packing after test");
+
+        assert_eq!(packed.len(), SHORT_STREAM_BLOCKS);
+        assert_eq!(reopened.len(), SHORT_STREAM_BLOCKS);
+        for block in &packed {
+            let SampleBlock::Raw(bytes) = block else {
+                unreachable!("expected RAW")
+            };
+            assert!(high_nibble_ratio(bytes) > 0.05, "expected packed ADC data");
+        }
+        for block in &reopened {
+            let SampleBlock::Raw(bytes) = block else {
+                unreachable!("expected RAW")
+            };
+            assert!(
+                high_nibble_ratio(bytes) == 0.0,
+                "reopened RAW words exceed 12 bits"
+            );
+        }
+    }
+
     #[test]
     #[ignore = "requires Airspy hardware"]
     fn sustained_capture_has_no_drops() {
