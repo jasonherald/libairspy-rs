@@ -5,20 +5,27 @@ use std::io::Write;
 use jiff::Timestamp;
 use libairspy_rs::{Device, SelectionError};
 
-use super::program::{Flash, Target, replace};
+use super::program::{Flash, Target, protect_write, replace};
 use crate::calib_cli::{CALIB_HEADER, CALIB_LEN, CALIB_OFFSET, CALIB_SECTOR, Calib, format_calib};
 
 /// Replace and verify the full calibration record on the selected radio.
 /// This erases sector 2 after a successful plan flush and requires `--force`.
+/// Installs process-wide interrupt protection until the CLI exits.
 pub fn write_calibration(matches: &clap::ArgMatches) -> Result<(), String> {
-    write_from_args(matches, Device::open_verified, &mut std::io::stdout())
+    write_from_args(
+        matches,
+        Device::open_verified,
+        &mut std::io::stdout(),
+        protect_write,
+    )
 }
 
 /// Finish target identification and all pre-write output before erase.
-fn write_from_args<T: Flash>(
+pub(super) fn write_from_args<T: Flash>(
     matches: &clap::ArgMatches,
     open: impl FnOnce(Option<u64>) -> Result<(T, u64), SelectionError>,
     output: &mut impl Write,
+    protect: impl FnOnce() -> Result<(), String>,
 ) -> Result<(), String> {
     let correction_ppb = *matches
         .get_one::<i32>("write")
@@ -45,7 +52,7 @@ fn write_from_args<T: Flash>(
     .and_then(|()| output.flush())
     .map_err(|e| format!("cannot display the calibration plan: {e}"))?;
     // A closed progress pipe must never mask a completed write.
-    replace(device, Target::Calibration, &calib.to_le_bytes())
+    replace(device, Target::Calibration, &calib.to_le_bytes(), protect)
 }
 
 #[cfg(test)]
@@ -68,6 +75,7 @@ mod tests {
                 Ok((&mut flash, 0x1234))
             },
             &mut output,
+            || Ok(()),
         )
         .expect("calibration");
         assert_eq!(flash.reads, [(0x20000, 12)]);
@@ -112,7 +120,7 @@ mod tests {
             .expect("parse calibration");
         let pipe = Pipe::default();
         let mut flash = FakeFlash::new();
-        write_from_args(&matches, |_| Ok((&mut flash, 42)), &mut &pipe)
+        write_from_args(&matches, |_| Ok((&mut flash, 42)), &mut &pipe, || Ok(()))
             .expect("programming result");
         assert!(pipe.closed.get());
         assert_eq!(flash.reads, [(0x20000, 12)]);
@@ -139,7 +147,8 @@ mod tests {
         let mut full = std::io::Cursor::new([0_u8; 0]);
         for mut output in [&mut full as &mut dyn Write, &mut FailedFlush] {
             let mut flash = FakeFlash::new();
-            let result = write_from_args(&matches, |_| Ok((&mut flash, 42)), &mut output);
+            let result =
+                write_from_args(&matches, |_| Ok((&mut flash, 42)), &mut output, || Ok(()));
             assert!(result.is_err());
             assert_eq!(flash.erases, 0);
         }
@@ -167,6 +176,7 @@ mod tests {
                     Err(error)
                 },
                 &mut output,
+                || Ok(()),
             );
             assert!(result.is_err());
             assert_eq!(output, []);

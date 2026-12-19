@@ -20,7 +20,7 @@ fn invalid_lengths_never_erase() {
         (Target::Calibration, 13),
     ] {
         let mut flash = FakeFlash::new();
-        assert!(replace(&mut flash, target, &vec![0; size]).is_err());
+        assert!(replace(&mut flash, target, &vec![0; size], || Ok(())).is_err());
         assert_eq!(flash.erases, 0);
     }
 }
@@ -28,7 +28,7 @@ fn invalid_lengths_never_erase() {
 #[test]
 fn verifies_all_twelve_calibration_bytes_in_sector_two() {
     let mut flash = FakeFlash::new();
-    replace(&mut flash, Target::Calibration, &record()).expect("verified");
+    replace(&mut flash, Target::Calibration, &record(), || Ok(())).expect("verified");
     assert_eq!(flash.erases, 1);
     assert_eq!(flash.writes, [(0x20000, 12)]);
     assert_eq!(flash.reads, flash.writes);
@@ -43,7 +43,8 @@ fn detects_corruption_of_header_timestamp_and_signed_correction() {
         let mut flash = FakeFlash::new();
         let at = 0x20000 + offset;
         flash.fault = Some(Fault::Corrupt(at));
-        let error = replace(&mut flash, Target::Calibration, &record()).expect_err("mismatch");
+        let error =
+            replace(&mut flash, Target::Calibration, &record(), || Ok(())).expect_err("mismatch");
         assert!(error.contains(&format!("verification mismatch at 0x{at:06X}")));
         assert!(error.contains("backup"));
         assert_eq!(flash.erases, 1);
@@ -56,7 +57,8 @@ fn compares_after_the_final_write_and_reports_the_first_bad_byte() {
     for (at, reads) in [(25, 1), (511, 2), (512, 3)] {
         let mut flash = FakeFlash::new();
         flash.fault = Some(Fault::Corrupt(at));
-        let error = replace(&mut flash, Target::Firmware, &image(513)).expect_err("mismatch");
+        let error =
+            replace(&mut flash, Target::Firmware, &image(513), || Ok(())).expect_err("mismatch");
         assert!(error.contains(&format!("mismatch at 0x{at:06X}: expected 0xA5, read 0xA4")));
         assert!(error.contains("Keep the radio powered"));
         assert_eq!(flash.erases, 1);
@@ -77,7 +79,8 @@ fn erase_and_program_failures_prevent_verification() {
         ] {
             let mut flash = FakeFlash::new();
             flash.fault = Some(fault);
-            let error = replace(&mut flash, target, &data).expect_err("transfer failure");
+            let error =
+                replace(&mut flash, target, &data, || Ok(())).expect_err("transfer failure");
             assert!(error.contains(&format!("{stage} failed at 0x{address:06X}")));
             assert!(error.contains("backup"));
             assert_eq!(flash.erases, 1);
@@ -99,12 +102,27 @@ fn short_read_or_disconnect_is_a_verification_failure_without_retry() {
         ] {
             let mut flash = FakeFlash::new();
             flash.fault = Some(fault);
-            let error = replace(&mut flash, target, &data).expect_err("bad read");
+            let error = replace(&mut flash, target, &data, || Ok(())).expect_err("bad read");
             assert!(error.contains(&format!("verification read failed at 0x{at:06X}")));
             assert!(error.contains(detail));
             assert!(error.contains("backup"));
             assert_eq!(flash.erases, 1);
             assert_eq!(flash.reads, flash.writes);
         }
+    }
+}
+
+#[test]
+fn protection_failure_stops_before_erase() {
+    for (target, data) in [
+        (Target::Firmware, image(512)),
+        (Target::Calibration, record().to_vec()),
+    ] {
+        let mut flash = FakeFlash::new();
+        let error = replace(&mut flash, target, &data, || Err("no handler".into()))
+            .expect_err("protection failed");
+        assert_eq!(error, "no handler");
+        assert_eq!(flash.erases, 0);
+        assert_eq!(flash.writes, []);
     }
 }

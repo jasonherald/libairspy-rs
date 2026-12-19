@@ -2,6 +2,7 @@
 //! record stored in the SPI flash (offset 0x20000, sector 2).
 //! The writer prints and flushes the complete plan before erasing.
 
+use std::io::Write;
 use std::process::ExitCode;
 
 use airspy_tools::calib_args::calib_command;
@@ -35,9 +36,9 @@ fn read_calibration(device: &Device) -> Result<(), ()> {
 }
 
 fn main() -> ExitCode {
-    airspy_tools::reset_sigpipe();
     let matches = calib_command().get_matches();
     if matches.get_flag("read") {
+        airspy_tools::reset_sigpipe();
         let Some(device) = open_flash_reader(&matches) else {
             return ExitCode::FAILURE;
         };
@@ -49,7 +50,7 @@ fn main() -> ExitCode {
     match write_calibration(&matches) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("Calibration failed: {error}");
+            let _ = writeln!(std::io::stderr().lock(), "Calibration failed: {error}");
             ExitCode::FAILURE
         }
     }

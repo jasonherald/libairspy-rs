@@ -4,7 +4,7 @@
 use std::fs::File;
 use std::io::{Read, Write};
 
-use super::program::{Flash, SECTOR_SIZE, Target, replace};
+use super::program::{Flash, SECTOR_SIZE, Target, protect_write, replace};
 use libairspy_rs::{Device, SelectionError};
 
 // common/LPC4370_M4_rom_to_ram.ld, MEMORY: rom and ram_local2.
@@ -24,14 +24,21 @@ const THUMB_BIT: u32 = 1;
 /// Replace and verify the firmware using the confirmed arguments from
 /// [`flash_command`](crate::flash_args::flash_command). This erases the
 /// first 64 KiB even when the replacement image is shorter.
+/// Installs process-wide interrupt protection until the CLI exits.
 pub fn write_firmware(matches: &clap::ArgMatches) -> Result<(), String> {
-    write_from_args(matches, Device::open_verified, &mut std::io::stdout())
+    write_from_args(
+        matches,
+        Device::open_verified,
+        &mut std::io::stdout(),
+        protect_write,
+    )
 }
 
 fn write_from_args<T: Flash>(
     matches: &clap::ArgMatches,
     open: impl FnOnce(Option<u64>) -> Result<(T, u64), SelectionError>,
     output: &mut impl Write,
+    protect: impl FnOnce() -> Result<(), String>,
 ) -> Result<(), String> {
     let path = matches
         .get_one::<String>("write")
@@ -48,22 +55,23 @@ fn write_from_args<T: Flash>(
     if !metadata.is_file() {
         return Err("expected a regular firmware file".into());
     }
-    update(address, metadata.len(), file, serial, open, output)
+    update(address, metadata.len(), file, serial, open, output, protect)
 }
 
-fn update<T: Flash>(
+pub(super) fn update<T: Flash>(
     address: u32,
     size: u64,
     input: impl Read,
     requested: Option<u64>,
     open: impl FnOnce(Option<u64>) -> Result<(T, u64), SelectionError>,
     output: &mut impl Write,
+    protect: impl FnOnce() -> Result<(), String>,
 ) -> Result<(), String> {
     let plan = WritePlan::stage(address, size, input)?;
     let (device, serial) = open(requested).map_err(|e| format!("cannot verify target: {e}"))?;
     plan.describe(serial, output)
         .map_err(|e| format!("cannot display the write plan: {e}"))?;
-    replace(device, Target::Firmware, &plan.image)
+    replace(device, Target::Firmware, &plan.image, protect)
 }
 
 /// Both ranges start at zero. The erase always spans `SECTOR_SIZE`,

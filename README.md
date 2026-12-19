@@ -107,6 +107,23 @@ The calibration writer prints the planned timestamp and correction
 before erasing sector 2. It reads back all 12 bytes and compares the
 header, timestamp and correction. Check the exit status for success.
 
+### Interrupting a write
+
+Both tools print and flush the plan before erasing. If that output
+fails, the tool stops without erasing. The normal interrupt behavior
+applies during these checks.
+
+Immediately before erase, the tool installs an interrupt handler. If
+that fails, the write stops before erase. From this point through exit,
+Ctrl+C and a closed output pipe do not cancel programming or verification.
+On Unix this protection covers SIGINT, SIGTERM and SIGHUP. No further
+progress output is needed. Check the writer's own exit status, especially
+in a pipeline. Zero means the programmed bytes matched.
+
+Keep the radio powered and connected until the tool exits. A forced
+kill, shutdown, loss of power or USB disconnect can still interrupt the
+update.
+
 ## Backing up and updating firmware
 
 **A failed or interrupted update can leave the radio unable to boot.**

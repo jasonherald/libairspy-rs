@@ -113,11 +113,13 @@ fn strtoull_whole(s: &str, base: u32) -> Option<u64> {
 /// die — Rust ignores SIGPIPE by default, which turned
 /// `airspy_si5351c -r | head` into a "failed printing to stdout:
 /// Broken pipe" panic. On non-Unix targets (no SIGPIPE semantics)
-/// this is a no-op. Call first in every binary's `main`.
+/// this is a no-op. Call before starting any threads. Flash writes
+/// deliberately retain Rust's ignored SIGPIPE so the plan can fail
+/// cleanly and a closed pipe cannot kill a write in progress.
 pub fn reset_sigpipe() {
     // SAFETY: signal(SIGPIPE, SIG_DFL) only restores the process
     // default disposition; it takes no user handler and runs before
-    // any other thread exists (first statement of main).
+    // any other thread exists.
     #[cfg(unix)]
     #[allow(unsafe_code)]
     unsafe {

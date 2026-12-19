@@ -60,9 +60,22 @@ impl Flash for Device {
     }
 }
 
+/// Install only after the plan has been flushed. These single-use CLI
+/// processes exit with the verification result, even after an interrupt.
+/// The ctrlc termination feature also covers SIGTERM and SIGHUP on Unix.
+pub(super) fn protect_write() -> Result<(), String> {
+    ctrlc::set_handler(|| {})
+        .map_err(|e| format!("cannot protect flash update from interruption: {e}"))
+}
+
 /// Both supported regions start on a page boundary. Finish all writes
 /// before comparing any page, so a later write cannot invalidate a check.
-pub(super) fn replace(mut device: impl Flash, target: Target, data: &[u8]) -> Result<(), String> {
+pub(super) fn replace(
+    mut device: impl Flash,
+    target: Target,
+    data: &[u8],
+    protect: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
     let valid = match target {
         Target::Firmware => (1..=SECTOR_SIZE as usize).contains(&data.len()),
         Target::Calibration => data.len() == CALIB_LEN,
@@ -77,6 +90,7 @@ pub(super) fn replace(mut device: impl Flash, target: Target, data: &[u8]) -> Re
             .zip(data.chunks(XFER_CHUNK as usize))
     };
     let recovery = target.recovery();
+    protect()?;
     device
         .erase(target)
         .map_err(|e| format!("erase failed at 0x{start:06X}: {e}. {recovery}"))?;

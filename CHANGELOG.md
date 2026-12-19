@@ -23,6 +23,9 @@ by crates.io publishes of `libairspy-rs`.
 
 ### Fixed
 
+- Both flash writers flush the plan before erase and protect programming
+  and verification from closed pipes and Ctrl+C. On Unix this includes
+  SIGTERM and SIGHUP ([#106](https://github.com/jasonherald/libairspy-rs/issues/106)).
 - `airspy_spiflash` and `airspy_calibrate` read back every programmed
   byte before returning success. Transfer errors and mismatches report
   the flash address and recovery guidance

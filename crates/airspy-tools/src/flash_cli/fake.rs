@@ -22,7 +22,17 @@ pub(super) enum Fault {
     Corrupt(usize),
 }
 
+#[cfg(unix)]
+#[derive(Clone, Copy)]
+pub(super) enum Step {
+    Erased(Target),
+    Programmed(u32),
+    Reading(u32),
+}
+
 pub(super) struct FakeFlash {
+    #[cfg(unix)]
+    pub on_step: fn(Step),
     pub erases: usize,
     pub writes: Vec<(u32, usize)>,
     pub reads: Vec<(u32, usize)>,
@@ -34,6 +44,8 @@ pub(super) struct FakeFlash {
 impl FakeFlash {
     pub fn new() -> Self {
         Self {
+            #[cfg(unix)]
+            on_step: |_| {},
             erases: 0,
             writes: Vec::new(),
             reads: Vec::new(),
@@ -56,6 +68,8 @@ impl Flash for &mut FakeFlash {
             Target::Calibration => 2 * SECTOR..3 * SECTOR,
         };
         self.memory[self.region.clone()].fill(0xff);
+        #[cfg(unix)]
+        (self.on_step)(Step::Erased(target));
         Ok(())
     }
 
@@ -73,12 +87,16 @@ impl Flash for &mut FakeFlash {
             return Err(Error::Other);
         }
         self.memory[start..start + page.len()].copy_from_slice(page);
+        #[cfg(unix)]
+        (self.on_step)(Step::Programmed(address));
         Ok(())
     }
 
     fn read(&mut self, address: u32, page: &mut [u8]) -> libairspy_rs::Result<()> {
         let start = address as usize;
         self.reads.push((address, page.len()));
+        #[cfg(unix)]
+        (self.on_step)(Step::Reading(address));
         match self.fault {
             Some(Fault::ShortRead(at)) if at == address => {
                 return Err(Error::TransferLengthMismatch {

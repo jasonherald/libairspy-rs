@@ -17,6 +17,7 @@ fn assert_rejected(address: u32, size: u64, input: impl Read) {
             Ok((&mut flash, SERIAL))
         },
         &mut Vec::new(),
+        || Ok(()),
     );
     assert!(result.is_err());
     assert_eq!(opens, 0);
@@ -54,6 +55,7 @@ fn parsed_write_options_reach_the_plan_before_open() {
                 Ok((&mut flash, SERIAL))
             },
             &mut Vec::new(),
+            || Ok(()),
         )
     };
     let offset = run("0x10000", "0x1234567890abcdef");
@@ -83,6 +85,7 @@ fn reject_missing_and_non_regular_inputs_before_open() {
                 Ok((&mut flash, SERIAL))
             },
             &mut Vec::new(),
+            || Ok(()),
         );
         assert!(result.is_err());
         assert!(!opened);
@@ -173,6 +176,7 @@ fn target_selection_errors_stop_before_firmware_erase() {
                 Err(error)
             },
             &mut output,
+            || Ok(()),
         );
         assert!(result.is_err());
         assert_eq!(output, []);
@@ -198,6 +202,7 @@ fn failure_to_flush_plan_prevents_erase() {
         None,
         |_| Ok((&mut flash, SERIAL)),
         &mut BrokenOutput,
+        || Ok(()),
     );
     assert!(result.is_err());
     assert_eq!(flash.erases, 0);
@@ -218,6 +223,7 @@ fn release_sized_image_programs_exact_pages_and_leaves_erased_tail() {
         Some(SERIAL),
         |_| Ok((&mut flash, SERIAL)),
         &mut output,
+        || Ok(()),
     )
     .expect("update");
     let status = String::from_utf8(output).expect("status");
@@ -246,6 +252,7 @@ fn sector_sized_image_ends_at_last_byte_of_sector_zero() {
         None,
         |_| Ok((&mut flash, SERIAL)),
         &mut output,
+        || Ok(()),
     )
     .expect("update");
     assert_eq!(flash.erases, 1);
@@ -273,7 +280,8 @@ fn erase_failure_blocks_programming_and_failed_page_stops_the_update() {
             data.as_slice(),
             None,
             |_| Ok((&mut flash, SERIAL)),
-            &mut Vec::new()
+            &mut Vec::new(),
+            || Ok(()),
         )
         .is_err()
     );
@@ -289,6 +297,7 @@ fn erase_failure_blocks_programming_and_failed_page_stops_the_update() {
         None,
         |_| Ok((&mut flash, SERIAL)),
         &mut Vec::new(),
+        || Ok(()),
     )
     .expect_err("write");
     assert!(error.contains("0x000100"));

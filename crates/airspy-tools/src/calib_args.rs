@@ -9,6 +9,7 @@
 pub fn calib_command() -> clap::Command {
     clap::Command::new("airspy_calibrate")
         .about("Read or write the Airspy calibration record")
+        .after_help(crate::flash_args::WRITE_NOTICE)
         .disable_help_flag(true)
         .group(
             clap::ArgGroup::new("operation")

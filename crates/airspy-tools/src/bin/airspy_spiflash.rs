@@ -51,8 +51,10 @@ fn read_flash(device: &Device, path: &str, address: u32, length: u32) -> Result<
 }
 
 fn main() -> ExitCode {
-    airspy_tools::reset_sigpipe();
     let matches = flash_command().get_matches();
+    if matches.contains_id("read") {
+        airspy_tools::reset_sigpipe();
+    }
     run(
         &matches,
         |path, address, length| {
@@ -72,7 +74,7 @@ fn run(
         return match write() {
             Ok(()) => ExitCode::SUCCESS,
             Err(error) => {
-                eprintln!("Firmware update failed: {error}");
+                let _ = writeln!(std::io::stderr().lock(), "Firmware update failed: {error}");
                 ExitCode::FAILURE
             }
         };
