@@ -25,12 +25,10 @@ use nusb::transfer::{Bulk, ControlIn, ControlOut, ControlType, In, Recipient, Tr
 use crate::error::Result;
 use crate::stream::{EVENT_TIMEOUT, StreamShared, TRANSFER_COUNT};
 
-/// Stop the stream after this many consecutive non-fatal transfer errors
-/// with no successful transfer in between. A single transient fault still
-/// resets on the next good buffer; this only fires on a *persistent*
-/// Fault/short-transfer storm, so a stuck endpoint can't spin the reader
-/// forever. Hardware-tunable (see issue #75).
-pub(crate) const MAX_CONSECUTIVE_TRANSFER_ERRORS: u64 = 64;
+/// Allow 64 retries without a full buffer (#72, #75). The 65th failure
+/// stops RX. At 500 ms per wait, a silent endpoint times out after
+/// roughly 32.5 s. Completed errors usually arrive much sooner.
+pub(crate) const MAX_BULK_RETRIES: usize = 64;
 
 /// Backoff before resubmitting after a non-fatal transfer error, so an
 /// error storm doesn't busy-spin the CPU. Short enough that a genuine
@@ -200,49 +198,72 @@ impl UsbTransport for NusbTransport {
     }
 }
 
-/// Running tally of non-fatal transfer errors for one streaming session.
+/// Result of one wait on the bulk endpoint. A timeout leaves all
+/// submitted transfers pending, including the one we are waiting for.
+#[derive(Clone, Copy)]
+enum BulkEvent<'a> {
+    Data(&'a [u8]),
+    Failed(TransferError),
+    Timeout,
+}
+
+/// Retry state for one RX session, shared by the real and scripted readers.
 #[derive(Default)]
 struct ErrorRun {
-    /// Every tolerated error, for the end-of-stream summary log.
+    /// Retries across the session, for the end-of-stream log.
     total: u64,
-    /// Errors since the last successful full transfer. Resets on any good
-    /// delivery; bounds a persistent storm via
-    /// [`MAX_CONSECUTIVE_TRANSFER_ERRORS`].
-    consecutive: u64,
+    /// Consecutive waits without a full, successful transfer.
+    consecutive: usize,
 }
 
-/// Record one non-fatal transfer error and decide whether to keep going.
-/// Returns `false` (stop the stream) once the consecutive run exceeds
-/// [`MAX_CONSECUTIVE_TRANSFER_ERRORS`]; otherwise backs off briefly and
-/// returns `true` so the caller resubmits. A single fault is invisible —
-/// the run resets on the next successful transfer.
-fn record_transient(run: &mut ErrorRun) -> bool {
-    run.total = run.total.saturating_add(1);
-    run.consecutive = run.consecutive.saturating_add(1);
-    if run.consecutive > MAX_CONSECUTIVE_TRANSFER_ERRORS {
-        tracing::warn!(
-            consecutive = run.consecutive,
-            "too many consecutive bulk transfer errors; stopping stream"
-        );
-        return false;
-    }
-    std::thread::sleep(TRANSFER_ERROR_BACKOFF);
-    true
-}
+impl ErrorRun {
+    /// Queue only complete buffers. Return false to stop the reader and
+    /// cancel outstanding transfers. A full USB read always resets the
+    /// budget, even if the consumer's queue is full.
+    fn handle(&mut self, event: BulkEvent<'_>, shared: &StreamShared, buffer_size: usize) -> bool {
+        match event {
+            BulkEvent::Data(bytes) if bytes.len() == buffer_size => {
+                self.consecutive = 0;
+                if let Some(mut buf) = shared.queue.try_acquire_free() {
+                    buf.copy_from_slice(bytes);
+                    shared.queue.push_filled(buf);
+                }
+                return true;
+            }
+            BulkEvent::Failed(TransferError::Disconnected) => {
+                tracing::warn!("bulk endpoint disconnected; stopping stream");
+                return false;
+            }
+            // A halted endpoint can't be cleared with transfers in flight.
+            // Resubmitting the same invalid request would also fail again.
+            BulkEvent::Failed(err @ (TransferError::Stall | TransferError::InvalidArgument)) => {
+                tracing::warn!(?err, "unrecoverable bulk transfer error; stopping stream");
+                return false;
+            }
+            BulkEvent::Failed(err) => tracing::debug!(?err, "transient bulk transfer error"),
+            BulkEvent::Data(bytes) => tracing::debug!(
+                bytes = bytes.len(),
+                expected = buffer_size,
+                "short bulk transfer"
+            ),
+            BulkEvent::Timeout => tracing::debug!("waiting for a bulk transfer timed out"),
+        }
 
-/// Resubmit a transient failure's buffer and keep streaming — unless the
-/// consecutive-error run has hit the cap, in which case stop (return
-/// `false`) and let the buffer drop with the outstanding pool.
-fn resubmit_or_stop(
-    ep: &mut nusb::Endpoint<Bulk, In>,
-    buffer: nusb::transfer::Buffer,
-    run: &mut ErrorRun,
-) -> bool {
-    if record_transient(run) {
-        ep.submit(buffer);
+        if self.consecutive >= MAX_BULK_RETRIES {
+            tracing::warn!(
+                retries = self.consecutive,
+                "no full bulk transfer within retry limit; stopping stream"
+            );
+            return false;
+        }
+        self.consecutive += 1;
+        self.total = self.total.saturating_add(1);
+        // A timeout already waited EVENT_TIMEOUT. Only completed failures
+        // need a delay to avoid a tight resubmission loop.
+        if !matches!(event, BulkEvent::Timeout) {
+            std::thread::sleep(TRANSFER_ERROR_BACKOFF);
+        }
         true
-    } else {
-        false
     }
 }
 
@@ -281,32 +302,31 @@ fn run_bulk_stream_impl(
         ep.submit(buf);
     }
 
-    // With 16 transfers in flight the pipe stays fed, but a momentary
-    // scheduling gap under heavy CPU/GPU load can still fault a single
-    // transfer. A robust SDR reader TOLERATES such transient transfer
-    // errors — dropping only that buffer's data and resubmitting it —
-    // and stops only on a real device disconnect or an unrecoverable
-    // endpoint error (Stall/InvalidArgument). (This is a deliberate
-    // improvement over airspyone_host, which stops on any non-completed
-    // transfer.)
     let mut run = ErrorRun::default();
-
     while shared.running() {
-        // `None` is a client-side timeout: the transfer stays pending,
-        // and the C event loop tolerates it and keeps polling.
-        let Some(c) = ep.wait_next_complete(EVENT_TIMEOUT) else {
-            continue;
-        };
-        if !handle_bulk_completion(&mut ep, shared, c, &mut run, buffer_size) {
+        let completion = ep.wait_next_complete(EVENT_TIMEOUT);
+        if !shared.running() {
             break;
+        }
+        let event = match &completion {
+            Some(c) => match c.status {
+                Ok(()) => BulkEvent::Data(&c.buffer),
+                Err(err) => BulkEvent::Failed(err),
+            },
+            None => BulkEvent::Timeout,
+        };
+        if !run.handle(event, shared, buffer_size) || !shared.running() {
+            break;
+        }
+        // Only a completion returns a buffer to the caller. A wait timeout
+        // leaves the transfer in flight, so polling again needs no submit.
+        if let Some(c) = completion {
+            ep.submit(c.buffer);
         }
     }
 
     if run.total > 0 {
-        tracing::info!(
-            transient_errors = run.total,
-            "stream tolerated transient transfer errors"
-        );
+        tracing::info!(retries = run.total, "bulk stream retries");
     }
 
     // Teardown: cancel outstanding transfers and drain their completions
@@ -323,69 +343,9 @@ fn run_bulk_stream_impl(
     shared.queue.shutdown();
 }
 
-/// Handle one completed bulk transfer: hand a full `buffer_size` buffer to
-/// the consumer without blocking (drop-and-count if it's behind) and
-/// resubmit; tolerate transient errors and short transfers (resubmit and
-/// count); stop on a real device disconnect or an unrecoverable endpoint
-/// error (Stall/InvalidArgument). Returns `false` when the stream should
-/// stop.
-fn handle_bulk_completion(
-    ep: &mut nusb::Endpoint<Bulk, In>,
-    shared: &StreamShared,
-    c: nusb::transfer::Completion,
-    run: &mut ErrorRun,
-    buffer_size: usize,
-) -> bool {
-    match c.status {
-        // A complete `buffer_size` transfer: hand it to the consumer WITHOUT
-        // blocking — if the consumer is behind, drop it (SampleQueue counts
-        // the drop) rather than stall the pool. Then resubmit the buffer.
-        // A good transfer clears the consecutive-error run.
-        Ok(()) if c.buffer.len() == buffer_size => {
-            run.consecutive = 0;
-            if let Some(mut qbuf) = shared.queue.try_acquire_free() {
-                qbuf.copy_from_slice(&c.buffer[..]);
-                shared.queue.push_filled(qbuf);
-            }
-            ep.submit(c.buffer);
-            true
-        }
-        // The device is really gone: fatal.
-        Err(TransferError::Disconnected) => {
-            tracing::warn!("bulk endpoint disconnected; stopping stream");
-            false
-        }
-        // A halted endpoint (Stall) or a bad argument (InvalidArgument)
-        // fails identically on every resubmit — clear_halt cannot run with
-        // other transfers in flight — so retrying would spin the reader
-        // with no samples forever. Stop cleanly and let the caller restart
-        // the source.
-        Err(err @ (TransferError::Stall | TransferError::InvalidArgument)) => {
-            tracing::warn!(?err, "unrecoverable bulk transfer error; stopping stream");
-            false
-        }
-        // Everything else — a Fault, a spurious Cancelled while streaming,
-        // or an Unknown OS error — is transient. Drop that buffer's data,
-        // do NOT push it; resubmit and keep going, unless the consecutive
-        // run says the endpoint is stuck.
-        Err(err) => {
-            tracing::debug!(?err, "transient bulk transfer error; resubmitting");
-            resubmit_or_stop(ep, c.buffer, run)
-        }
-        Ok(()) => {
-            tracing::debug!(
-                bytes = c.buffer.len(),
-                expected = buffer_size,
-                "transient short bulk transfer; resubmitting"
-            );
-            resubmit_or_stop(ep, c.buffer, run)
-        }
-    }
-}
-
 #[cfg(test)]
 pub(crate) mod mock {
-    use super::UsbTransport;
+    use super::{BulkEvent, ErrorRun, UsbTransport};
     use crate::error::{Error, Result};
     use crate::stream::{EVENT_TIMEOUT, StreamShared};
     use nusb::transfer::TransferError;
@@ -506,15 +466,12 @@ pub(crate) mod mock {
     pub(crate) enum BulkRead {
         /// Deliver a complete buffer filled with this byte.
         Fill(u8),
-        /// A short transfer of this many bytes — treated as a *transient*
-        /// error by the resilient reader: the buffer is dropped and the
-        /// stream keeps going (it does not stop).
+        /// A short transfer of this many bytes, including zero.
         Short(usize),
-        /// Fail with this transfer error. The reader stops **only** on
-        /// [`TransferError::Disconnected`]; every other error is transient
-        /// (dropped and resubmitted, the stream continues). Script
-        /// `Fail(TransferError::Disconnected)` to drive a stop.
+        /// A completed transfer with this error status.
         Fail(TransferError),
+        /// One full wait interval elapsed with the transfer still pending.
+        Timeout,
     }
 
     /// Recording, scriptable [`UsbTransport`] for boundary tests.
@@ -547,10 +504,8 @@ pub(crate) mod mock {
             *self.read_responses.lock().expect("mock lock") = responses.into();
         }
 
-        /// Queue bulk outcomes (consumed FIFO); once exhausted, the mock
-        /// streaming loop emulates a tolerated client timeout — which
-        /// keeps the stream alive for the consumer to drain — so
-        /// terminal outcomes must be scripted explicitly.
+        /// Queue outcomes in order. Script timeouts explicitly. Once
+        /// exhausted the mock just waits for the test to stop the stream.
         pub(crate) fn script_bulk(&self, reads: Vec<BulkRead>) {
             *self.bulk.lock().expect("mock lock") = reads.into();
         }
@@ -644,33 +599,33 @@ pub(crate) mod mock {
             Ok(())
         }
 
+        /// Feed scripted waits into the same retry and delivery code as nusb.
         fn run_bulk_stream(&self, endpoint: u8, shared: &StreamShared, buffer_size: usize) {
-            // Walk the scripted sequence through the same SampleQueue
-            // handoff the nusb reader uses: NON-BLOCKING acquire → drop
-            // when the consumer is behind (never block, never stall). The
-            // error policy mirrors the production loop: `Disconnected` and
-            // the unrecoverable endpoint errors (Stall/InvalidArgument)
-            // stop; every other error/short transfer is transient (dropped
-            // + kept going).
-            let mut run = super::ErrorRun::default();
+            let mut run = ErrorRun::default();
+            let mut buffer = vec![0; buffer_size];
             while shared.running() {
-                // Record the simulated transfer's C parameters for the
-                // wire-contract test.
+                let Some(next) = self.bulk.lock().expect("mock lock").pop_front() else {
+                    // No scripted event means the mock is still waiting.
+                    std::thread::sleep(EXHAUSTED_BULK_POLL);
+                    continue;
+                };
                 self.bulk_calls.lock().expect("mock lock").push(BulkCall {
                     endpoint,
                     buf_len: buffer_size,
                     timeout: EVENT_TIMEOUT,
                 });
-                let next = self.bulk.lock().expect("mock lock").pop_front();
-                if !handle_mock_bulk(next.as_ref(), shared, &mut run, buffer_size) {
+                let event = match next {
+                    BulkRead::Fill(byte) => {
+                        buffer.fill(byte);
+                        BulkEvent::Data(&buffer)
+                    }
+                    BulkRead::Short(n) => BulkEvent::Data(&buffer[..n]),
+                    BulkRead::Fail(err) => BulkEvent::Failed(err),
+                    BulkRead::Timeout => BulkEvent::Timeout,
+                };
+                if !run.handle(event, shared, buffer_size) {
                     break;
                 }
-            }
-            if run.total > 0 {
-                tracing::info!(
-                    transient_errors = run.total,
-                    "stream tolerated transient transfer errors"
-                );
             }
             shared.streaming.store(false, Ordering::SeqCst);
             shared.queue.shutdown();
@@ -678,61 +633,6 @@ pub(crate) mod mock {
 
         fn release_interface(&self, _iface: u8) -> Result<()> {
             Ok(())
-        }
-    }
-
-    /// Mirror of the production [`super::handle_bulk_completion`] for the
-    /// scripted mock loop: process one step and return `false` when the
-    /// stream should stop. Keeping the two in lockstep is what lets the
-    /// unit tests assert the real reader's error policy.
-    fn handle_mock_bulk(
-        next: Option<&BulkRead>,
-        shared: &StreamShared,
-        run: &mut super::ErrorRun,
-        buffer_size: usize,
-    ) -> bool {
-        match next {
-            Some(BulkRead::Fill(byte)) => {
-                run.consecutive = 0;
-                if let Some(mut qbuf) = shared.queue.try_acquire_free() {
-                    qbuf.fill(*byte);
-                    shared.queue.push_filled(qbuf);
-                }
-                // else: consumer behind → drop (queue counts it).
-                true
-            }
-            // The device is really gone: fatal.
-            Some(BulkRead::Fail(TransferError::Disconnected)) => {
-                tracing::warn!("bulk endpoint disconnected; stopping stream");
-                false
-            }
-            // Unrecoverable endpoint errors: mirror the production loop and
-            // stop rather than spin on futile resubmits.
-            Some(BulkRead::Fail(err @ (TransferError::Stall | TransferError::InvalidArgument))) => {
-                tracing::warn!(?err, "unrecoverable bulk transfer error; stopping stream");
-                false
-            }
-            // A short transfer or any other non-fatal error is transient:
-            // drop it and keep streaming, unless the consecutive run says
-            // the endpoint is stuck (mirrors the production cap).
-            Some(BulkRead::Short(n)) => {
-                tracing::debug!(
-                    bytes = n,
-                    expected = buffer_size,
-                    "transient short bulk transfer; resubmitting"
-                );
-                super::record_transient(run)
-            }
-            Some(BulkRead::Fail(err)) => {
-                tracing::debug!(?err, "transient bulk transfer error; resubmitting");
-                super::record_transient(run)
-            }
-            // Exhausted script: emulate a tolerated client timeout (nusb's
-            // wait_next_complete → None) and keep going.
-            None => {
-                std::thread::sleep(EXHAUSTED_BULK_POLL);
-                true
-            }
         }
     }
 }
