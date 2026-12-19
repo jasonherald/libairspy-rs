@@ -65,7 +65,8 @@ See the [R2 measurements](https://github.com/jasonherald/libairspy-rs/issues/73#
 
 ## Building
 
-Use Rust 1.95 or newer.
+The minimum supported Rust version is 1.95. For development, rustup uses
+the stable release pinned in `rust-toolchain.toml`.
 
 ```sh
 cargo build            # default features (sync only)

@@ -6,7 +6,6 @@ edition.workspace = true
 rust-version.workspace = true
 repository.workspace = true
 license = "BSD-3-Clause AND MIT"
-homepage = "https://github.com/jasonherald/libairspy-rs"
 documentation = "https://docs.rs/libairspy-rs"
 readme = "README.md"
 keywords = ["sdr", "airspy", "radio", "iq", "usb"]
@@ -30,18 +29,14 @@ tracing.workspace = true
 futures-core = { workspace = true, optional = true }
 tokio = { workspace = true, optional = true }
 async-channel = { workspace = true, optional = true }
-blocking = { workspace = true, optional = true }
 
 [features]
 default = []
-# Enables the tokio-flavored async sample stream — a `Stream` impl
-# backed by `tokio::task::spawn_blocking` and `tokio::sync::mpsc`.
+# Both adapters forward samples from the driver's consumer thread
+# through a bounded channel. No additional worker pool is needed.
+# Tokio uses tokio::sync::mpsc, smol uses async-channel.
 tokio = ["dep:tokio", "dep:futures-core"]
-# Enables the smol-flavored async sample stream — same shape as the
-# tokio variant but using `blocking::unblock` and `async-channel`
-# (whose `Receiver` already implements `Stream`). No async-std
-# backend: async-std is unmaintained (RUSTSEC-2025-0052).
-smol = ["dep:blocking", "dep:async-channel", "dep:futures-core"]
+smol = ["dep:async-channel", "dep:futures-core"]
 
 [package.metadata.docs.rs]
 all-features = true

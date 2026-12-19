@@ -111,11 +111,11 @@ fn capture_blocks(
 
 /// Fraction of 16-bit words in a RAW block whose top nibble is used.
 fn high_nibble_ratio(bytes: &[u8]) -> f64 {
-    let words: Vec<u16> = bytes
-        .chunks_exact(2)
-        .map(|c| u16::from_le_bytes([c[0], c[1]]))
-        .collect();
-    let high = words.iter().filter(|w| **w >= ADC_WORD_LIMIT).count();
+    let (words, _) = bytes.as_chunks::<2>();
+    let high = words
+        .iter()
+        .filter(|w| u16::from_le_bytes(**w) >= ADC_WORD_LIMIT)
+        .count();
     #[allow(clippy::cast_precision_loss)]
     let ratio = high as f64 / words.len().max(1) as f64;
     ratio
@@ -176,7 +176,7 @@ mod tests {
 
         let version = device.version_string().expect("version_string");
         println!("firmware: {version}");
-        assert!(!version.is_empty());
+        assert_ne!(version, "");
         assert!(version.contains("AirSpy"), "unexpected version: {version}");
 
         let ids = device.partid_serialno().expect("partid_serialno");
@@ -193,7 +193,7 @@ mod tests {
         let device = Device::open().expect("open");
         let rates = device.samplerates();
         println!("supported IQ rates: {rates:?}");
-        assert!(!rates.is_empty());
+        assert_ne!(rates, []);
         // Every known Airspy firmware advertises 10 MSPS; the R2 also
         // lists 2.5 MSPS.
         assert!(rates.contains(&10_000_000), "10 MSPS missing: {rates:?}");

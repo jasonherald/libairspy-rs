@@ -392,7 +392,7 @@ mod tests {
         let none = gpio_command("t", "t")
             .try_get_matches_from(["t"])
             .expect("parse");
-        assert!(ops_from_matches(&none).is_empty());
+        assert_eq!(ops_from_matches(&none), []);
     }
 
     #[test]
@@ -484,7 +484,7 @@ mod tests {
     fn range_errors_print_c_messages_and_stop() {
         let (o, log, out) = run(&[GpioOp::Port("8".into()), GpioOp::Read]);
         assert_eq!(o, ReplayOutcome::Failed);
-        assert!(log.is_empty());
+        assert_eq!(log, Vec::<String>::new());
         assert_eq!(out, ["Error parameter -p shall be between 0 and 7"]);
 
         let (o, _, out) = run(&[GpioOp::Pin("32".into())]);
@@ -498,7 +498,7 @@ mod tests {
         // airspy_gpio_write, sending a garbage port_pin on the wire.
         let (o, log, out) = run(&[GpioOp::Write("1".into())]);
         assert_eq!(o, ReplayOutcome::Failed);
-        assert!(log.is_empty());
+        assert_eq!(log, Vec::<String>::new());
         assert_eq!(out, ["error: -w requires -p and -n"]);
     }
 
@@ -526,8 +526,8 @@ mod tests {
             GpioOp::Write("abc".into()),
         ]);
         assert_eq!(o, ReplayOutcome::Failed);
-        assert!(log.is_empty());
-        assert!(out.is_empty());
+        assert_eq!(log, Vec::<String>::new());
+        assert_eq!(out, Vec::<String>::new());
     }
 
     #[test]
@@ -538,11 +538,12 @@ mod tests {
         // stores parse_u8's return), so no usage prints for it.
         let (o, log, out) = run(&[]);
         assert_eq!(o, ReplayOutcome::NoOps);
-        assert!(log.is_empty() && out.is_empty());
+        assert_eq!(log, Vec::<String>::new());
+        assert_eq!(out, Vec::<String>::new());
 
         let (o, log, _) = run(&[GpioOp::Port("0".into())]);
         assert_eq!(o, ReplayOutcome::Completed);
-        assert!(log.is_empty());
+        assert_eq!(log, Vec::<String>::new());
     }
 
     #[test]

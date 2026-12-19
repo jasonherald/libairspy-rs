@@ -434,7 +434,7 @@ mod tests {
         // sets result = OTHER, and the loop breaks.
         let (o, log, out) = run(R820T_SPEC, &[RegOp::Register("32".into()), RegOp::Read]);
         assert_eq!(o, ReplayOutcome::Failed);
-        assert!(log.is_empty());
+        assert_eq!(log, Vec::<String>::new());
         assert_eq!(out, ["Error parameter -n shall be between 0 and 31"]);
 
         let (_, _, out) = run(R820T_SPEC, &[RegOp::Register("abc".into())]);
@@ -460,15 +460,15 @@ mod tests {
         // out-of-range rejects, silently like C's parse failures.
         let (o, log, out) = run(SI5351C_SPEC, &[RegOp::Register("300".into()), RegOp::Read]);
         assert_eq!(o, ReplayOutcome::Failed);
-        assert!(log.is_empty());
-        assert!(out.is_empty());
+        assert_eq!(log, Vec::<String>::new());
+        assert_eq!(out, Vec::<String>::new());
 
         let (o, _, out) = run(
             SI5351C_SPEC,
             &[RegOp::Register("10".into()), RegOp::Write("abc".into())],
         );
         assert_eq!(o, ReplayOutcome::Failed);
-        assert!(out.is_empty());
+        assert_eq!(out, Vec::<String>::new());
 
         // Register 255 is a valid si5351c register (no C range check).
         let (o, log, _) = run(SI5351C_SPEC, &[RegOp::Register("255".into()), RegOp::Read]);
@@ -484,7 +484,7 @@ mod tests {
         for spec in [R820T_SPEC, SI5351C_SPEC] {
             let (o, log, out) = run(spec, &[RegOp::Write("1".into())]);
             assert_eq!(o, ReplayOutcome::Failed);
-            assert!(log.is_empty());
+            assert_eq!(log, Vec::<String>::new());
             assert_eq!(out, ["error: -w requires -n"]);
         }
     }
@@ -495,7 +495,7 @@ mod tests {
         // with SUCCESS; no options at all leaves AIRSPY_ERROR_OTHER.
         let (o, log, _) = run(R820T_SPEC, &[RegOp::Register("3".into())]);
         assert_eq!(o, ReplayOutcome::Completed);
-        assert!(log.is_empty());
+        assert_eq!(log, Vec::<String>::new());
 
         let (o, _, _) = run(R820T_SPEC, &[]);
         assert_eq!(o, ReplayOutcome::NoOps);
@@ -516,7 +516,7 @@ mod tests {
             &mut |line| out.push(line),
         );
         assert_eq!(outcome, ReplayOutcome::Failed);
-        assert!(out.is_empty());
+        assert_eq!(out, Vec::<String>::new());
     }
 
     #[test]

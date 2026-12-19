@@ -349,7 +349,7 @@ pub(crate) mod tests {
         assert_eq!(c.request, wire::RECEIVER_MODE);
         assert_eq!(c.value, wire::RECEIVER_MODE_OFF);
         assert_eq!(c.index, 0);
-        assert!(c.data.is_empty());
+        assert_eq!(c.data, []);
         assert_eq!(c.timeout, wire::CTRL_TIMEOUT);
     }
 
@@ -551,7 +551,7 @@ pub(crate) mod tests {
         assert_eq!(c.value, 1);
         // port 1 << 5 | pin 13 = 45.
         assert_eq!(c.index, 45);
-        assert!(c.data.is_empty());
+        assert_eq!(c.data, []);
     }
 
     #[test]

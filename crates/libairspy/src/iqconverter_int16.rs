@@ -194,14 +194,13 @@ impl IqConverterInt16 {
 /// overrun this port does not reproduce; the in-bounds tail samples
 /// get their phase-0/phase-1 treatment exactly as C applies it.
 fn apply_fs_4_phases(samples: &mut [i16]) {
-    let mut chunks = samples.chunks_exact_mut(4);
-    for chunk in chunks.by_ref() {
+    let (chunks, tail) = samples.as_chunks_mut::<4>();
+    for chunk in chunks {
         chunk[0] = (-i32::from(chunk[0])) as i16;
         chunk[1] = (-i32::from(chunk[1]) >> 1) as i16;
         // chunk[2] unchanged
         chunk[3] = (i32::from(chunk[3]) >> 1) as i16;
     }
-    let tail = chunks.into_remainder();
     if let Some(s) = tail.first_mut() {
         *s = (-i32::from(*s)) as i16;
     }
