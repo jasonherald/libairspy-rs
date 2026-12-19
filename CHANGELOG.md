@@ -9,13 +9,18 @@ by crates.io publishes of `libairspy-rs`.
 
 ## [Unreleased]
 
+### Changed
+
+- The CLI tools now use Jiff in place of the unmaintained `chrono` crate.
+  WAV filenames and calibration timestamps retain their local-time formats.
+
 ### Fixed
 
 - **Packed (`-p 1`) captures now match the C library's transfer size.**
   Each packed USB transfer carries 147,456 bytes, yielding 98,304 scalar
   samples (49,152 IQ pairs). Previously, packed captures used 262,144
   bytes per transfer, yielding 174,762 scalar samples (87,381 IQ pairs).
-  Unpacked transfers remain at 262,144 bytes. No API changes.
+  Unpacked transfers remain at 262,144 bytes. No driver API changes.
 
 ## [0.2.1] - 2026-09-20
 

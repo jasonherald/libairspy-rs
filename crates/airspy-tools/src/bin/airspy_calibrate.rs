@@ -7,6 +7,7 @@ use airspy_tools::calib_args::calib_command;
 use airspy_tools::calib_cli::{
     CALIB_HEADER, CALIB_LEN, CALIB_OFFSET, CALIB_SECTOR, Calib, format_calib_time,
 };
+use jiff::{Timestamp, tz::TimeZone};
 use libairspy_rs::Device;
 
 /// The C tool's `usage()` (stdout).
@@ -18,12 +19,9 @@ fn usage() {
 
 /// The shared timestamp + ppb print of the C read and write paths.
 fn print_calib(calib: &Calib) {
-    let local = chrono::DateTime::from_timestamp(i64::from(calib.timestamp), 0)
-        .unwrap_or_default()
-        .with_timezone(&chrono::Local);
     println!(
         "Calibration timestamp: {}\nCalibration correction in ppb: {}",
-        format_calib_time(&local),
+        format_calib_time(calib.timestamp, TimeZone::system()),
         calib.correction_ppb
     );
 }
@@ -66,7 +64,7 @@ fn write_calibration(device: &Device, correction_ppb: i32) -> Result<(), ()> {
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     let calib = Calib {
         header: CALIB_HEADER,
-        timestamp: chrono::Utc::now().timestamp() as u32,
+        timestamp: Timestamp::now().as_second() as u32,
         correction_ppb,
     };
     println!("Writing calibration {CALIB_LEN} bytes at 0x{CALIB_OFFSET:06x}.");

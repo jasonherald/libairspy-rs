@@ -4,7 +4,7 @@
 //! formatting. The binary holds the C print formats and the
 //! device wiring.
 
-use chrono::{Datelike, Timelike};
+use jiff::{Timestamp, tz::TimeZone};
 
 /// `AIRSPY_FLASH_CALIB_OFFSET` in `airspy_calibrate.c` — "After
 /// 128KB (Reserved for Firmware + 64KB Spare)".
@@ -62,19 +62,14 @@ impl Calib {
     }
 }
 
-/// The `%04d/%02d/%02d %02d:%02d:%02d` timestamp format shared by
-/// the read and write paths of `airspy_calibrate.c` (fed from
-/// `localtime`).
-pub fn format_calib_time(dt: &(impl Datelike + Timelike)) -> String {
-    format!(
-        "{:04}/{:02}/{:02} {:02}:{:02}:{:02}",
-        dt.year(),
-        dt.month(),
-        dt.day(),
-        dt.hour(),
-        dt.minute(),
-        dt.second()
-    )
+/// Format the flash record's Unix seconds in the local time zone, matching
+/// the `localtime` and `printf` calls in `airspy_calibrate.c`.
+pub fn format_calib_time(seconds: u32, zone: TimeZone) -> String {
+    // Every u32 timestamp (1970 through 2106) fits in Jiff's range.
+    Timestamp::constant(i64::from(seconds), 0)
+        .to_zoned_datetime(zone)
+        .strftime("%Y/%m/%d %H:%M:%S")
+        .to_string()
 }
 
 #[cfg(test)]
@@ -123,15 +118,24 @@ mod tests {
         assert!(!erased.header_valid());
     }
 
+    /// Apply the local offset and preserve zero padding in the C display.
     #[test]
     fn timestamp_formats_like_c_localtime_printf() {
-        // The %04d/%02d/%02d %02d:%02d:%02d format in
-        // airspy_calibrate.c (both the read and write paths).
-        let dt = chrono::NaiveDate::from_ymd_opt(2026, 8, 25)
-            .expect("date")
-            .and_hms_opt(7, 5, 9)
-            .expect("time");
-        assert_eq!(format_calib_time(&dt), "2026/08/25 07:05:09");
+        // 2026-08-25 11:05:09 UTC, displayed at UTC-04:00.
+        let zone = TimeZone::fixed(jiff::tz::Offset::constant(-4));
+        assert_eq!(
+            format_calib_time(1_787_655_909, zone),
+            "2026/08/25 07:05:09"
+        );
+    }
+
+    /// Erased flash contains all ones and is still displayed after a warning.
+    #[test]
+    fn erased_timestamp_uses_the_full_unsigned_range() {
+        assert_eq!(
+            format_calib_time(u32::MAX, TimeZone::UTC),
+            "2106/02/07 06:28:15"
+        );
     }
 
     #[test]
