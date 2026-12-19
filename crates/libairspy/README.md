@@ -11,12 +11,23 @@ and callback/`Iterator`/`Stream` sample delivery. Async integrations
 for tokio and smol are opt-in via feature flags; the sync path needs no
 features and no `unsafe`.
 
-Validated against real hardware: on an Airspy R2 the device-gated test
-suite passes 8/8, sustaining 9.965 MSPS with zero dropped samples.
-Genuine upstream bugs are fixed rather than propagated, each deviation
-documented at its code site.
+All 10 device tests passed on an Airspy R2 with both rc10-0 and rc10-6
+firmware. Three-second captures sustained 9.970–9.975 MSPS with zero
+reported drops.
 
-License: `BSD-3-Clause AND MIT` — BSD-3-Clause matching upstream
+## Getting started
+
+Use Rust 1.95 or newer. The driver uses [`nusb`](https://crates.io/crates/nusb)
+for USB access.
+
+```toml
+[dependencies]
+libairspy-rs = "0.3"
+```
+
+## License
+
+`BSD-3-Clause AND MIT` — BSD-3-Clause matching upstream
 libairspy, MIT for the IQ converters ported from the last all-MIT
 upstream revision. See the repository
 [NOTICE](https://github.com/jasonherald/libairspy-rs/blob/main/NOTICE)
