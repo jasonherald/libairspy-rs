@@ -9,6 +9,8 @@ by crates.io publishes of `libairspy-rs`.
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-12-19
+
 ### Manual gain control
 
 - `Device::set_manual_gain(lna, mixer, vga)` disables both automatic gain

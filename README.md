@@ -52,14 +52,15 @@ all-MIT upstream revision, hence `AND MIT`), airspy-tools are GPL. See
 
 ```toml
 [dependencies]
-libairspy-rs = "0.3"
+libairspy-rs = "0.3.1"
 ```
 
 An R2 can retain automatic gain control (AGC) across applications. If
 stations disappear after switching apps, try `device.set_linearity_gain(14)?`
 or add `-g 14` to your `airspy_rx` command. Both the linearity
-and sensitivity presets disable LNA and mixer AGC. When using individual
-gain setters, disable both AGCs explicitly to select fully manual gain.
+and sensitivity presets disable LNA and mixer AGC. For custom gains,
+`device.set_manual_gain(9, 6, 10)?` selects manual mode and sets the LNA,
+mixer and VGA to the same values as linearity 14.
 See the [R2 measurements](https://github.com/jasonherald/libairspy-rs/issues/73#issuecomment-7873329925).
 
 ## Building
