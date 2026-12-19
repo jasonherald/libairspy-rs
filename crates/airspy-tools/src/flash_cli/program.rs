@@ -33,12 +33,17 @@ impl Target {
 }
 
 pub(super) trait Flash {
+    fn confirm_rx_off(&mut self) -> libairspy_rs::Result<()>;
     fn erase(&mut self, target: Target) -> libairspy_rs::Result<()>;
     fn program(&mut self, address: u32, page: &[u8]) -> libairspy_rs::Result<()>;
     fn read(&mut self, address: u32, page: &mut [u8]) -> libairspy_rs::Result<()>;
 }
 
 impl Flash for Device {
+    fn confirm_rx_off(&mut self) -> libairspy_rs::Result<()> {
+        self.stop_rx()
+    }
+
     fn erase(&mut self, target: Target) -> libairspy_rs::Result<()> {
         match target {
             Target::Firmware => self.spiflash_erase(),
@@ -69,6 +74,7 @@ pub(super) fn protect_write() -> Result<(), String> {
         .clone()
 }
 
+/// Confirm receiver OFF on the verified handle before either erase.
 /// Both supported regions start on a page boundary. Finish all writes
 /// before comparing any page, so a later write cannot invalidate a check.
 pub(super) fn replace(
@@ -88,6 +94,9 @@ pub(super) fn replace(
     spiflash::validate_range(start, data.len()).map_err(|_| "replacement exceeds flash bounds")?;
     let pages = || (start..).step_by(PAGE_SIZE).zip(data.chunks(PAGE_SIZE));
     let recovery = target.recovery();
+    device
+        .confirm_rx_off()
+        .map_err(|e| format!("cannot confirm receiver OFF before erase: {e}"))?;
     protect()?;
     device
         .erase(target)

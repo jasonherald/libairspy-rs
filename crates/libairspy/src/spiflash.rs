@@ -6,6 +6,25 @@
 //! boundaries. An empty buffer or a range outside flash is rejected before
 //! USB access, even on firmware that accepts other address spaces.
 //!
+//! # Before writing or erasing
+//!
+//! Back up the radio and keep exclusive access to the [`Device`] for the
+//! entire erase, program and readback sequence. Call [`Device::stop_rx`]
+//! and check its result **on each new handle** and again after RX, even
+//! when [`Device::is_streaming`] is false. Opening a device cannot confirm
+//! that a previous process switched the receiver off. Writes and erases
+//! return [`Error::Busy`] until OFF succeeds and RX workers are joined.
+//! If OFF fails, retry [`Device::stop_rx`] before programming.
+//! Flash reads remain available during RX.
+//!
+//! Only one flash request can run at a time on a given handle. After
+//! parameter validation, a competing call returns [`Error::Busy`] without
+//! waiting or sending a USB request. If a panic poisoned the flash lock,
+//! calls return [`Error::Thread`]. The lock is released between requests,
+//! so callers must coordinate multi-request operations themselves.
+//!
+//! # Larger transfers
+//!
 //! For larger operations, check the **entire** range with [`validate_range`]
 //! before the first transfer or erase. The CLI tools then transfer chunks of
 //! at most [`PAGE_SIZE`] bytes. The raw methods do not retry or verify writes.
@@ -24,6 +43,8 @@
 //! ```
 //!
 //! [reference firmware]: https://github.com/airspy/airspyone_firmware/blob/v1.0.0-rc10-6/common/w25q80bv.c
+
+use std::sync::{MutexGuard, TryLockError};
 
 use crate::commands::Command;
 use crate::transfer::{NO_WINDEX, NO_WVALUE};
@@ -69,6 +90,25 @@ fn request_address(address: u32, length: usize) -> Result<(u16, u16)> {
 }
 
 impl Device {
+    // Never queue a destructive request to run later. Keep the guard
+    // through the USB response, including for reads that could race a write.
+    fn try_lock_flash(&self) -> Result<MutexGuard<'_, ()>> {
+        self.flash_lock.try_lock().map_err(|error| match error {
+            TryLockError::WouldBlock => Error::Busy,
+            TryLockError::Poisoned(_) => Error::Thread,
+        })
+    }
+
+    fn flash_out(&self, command: Command, value: u16, index: u16, data: &[u8]) -> Result<()> {
+        // RX transitions require &mut self. Workers can clear the running
+        // flag concurrently, but only the owner can join and remove them.
+        if self.stream_workers().is_some() || !self.rx_off_confirmed {
+            return Err(Error::Busy);
+        }
+        let _guard = self.try_lock_flash()?;
+        self.out_setter(command, value, index, data)
+    }
+
     /// Request a firmware erase (`airspy_spiflash_erase`).
     ///
     /// **Destructive.** The command carries no address or length. The
@@ -76,8 +116,10 @@ impl Device {
     /// erases the first 64 KiB, including any bytes beyond the image.
     /// Confirm the installed firmware's behavior and prepare the complete
     /// replacement image and a backup before issuing this command.
+    /// Requires [idle RX and exclusive flash access](crate::spiflash#before-writing-or-erasing).
+    /// A conflict returns [`Error::Busy`] before USB access.
     pub fn spiflash_erase(&self) -> Result<()> {
-        self.out_setter(Command::SpiflashErase, NO_WVALUE, NO_WINDEX, &[])
+        self.flash_out(Command::SpiflashErase, NO_WVALUE, NO_WINDEX, &[])
     }
 
     /// Erase one 64 KiB sector (`airspy_spiflash_erase_sector`).
@@ -85,6 +127,8 @@ impl Device {
     /// **Destructive.** Sector 2 contains calibration. Only sectors 2
     /// through 13 are valid. Other values return [`Error::InvalidParam`]
     /// without USB access.
+    /// Requires [idle RX and exclusive flash access](crate::spiflash#before-writing-or-erasing).
+    /// A conflict returns [`Error::Busy`] before USB access.
     ///
     /// The reference firmware added this command in [rc8]. A device that
     /// stalls it returns [`Error::Transfer`]. No other erase is attempted.
@@ -94,7 +138,7 @@ impl Device {
         if !ERASABLE_SECTORS.contains(&sector) {
             return Err(Error::InvalidParam);
         }
-        self.out_setter(Command::SpiflashEraseSector, sector, NO_WINDEX, &[])
+        self.flash_out(Command::SpiflashEraseSector, sector, NO_WINDEX, &[])
     }
 
     /// Program 1 to 256 bytes in one USB request (`airspy_spiflash_write`).
@@ -104,9 +148,11 @@ impl Device {
     /// flash. An invalid length or any byte outside the first
     /// 1 MiB returns [`Error::InvalidParam`] without USB access. For larger
     /// writes, [validate the full range](validate_range) before splitting it.
+    /// Requires [idle RX and exclusive flash access](crate::spiflash#before-writing-or-erasing).
+    /// A conflict returns [`Error::Busy`] before USB access.
     pub fn spiflash_write(&self, address: u32, data: &[u8]) -> Result<()> {
         let (value, index) = request_address(address, data.len())?;
-        self.out_setter(Command::SpiflashWrite, value, index, data)
+        self.flash_out(Command::SpiflashWrite, value, index, data)
     }
 
     /// Read 1 to 256 bytes in one USB request (`airspy_spiflash_read`).
@@ -114,8 +160,11 @@ impl Device {
     /// An invalid length or any byte outside the first 1 MiB returns
     /// [`Error::InvalidParam`] without USB access. For larger reads, see
     /// the [chunked example](crate::spiflash).
+    /// Reads are allowed during RX. If another flash request is in progress
+    /// on this device, the read returns [`Error::Busy`] without USB access.
     pub fn spiflash_read(&self, address: u32, buf: &mut [u8]) -> Result<()> {
         let (value, index) = request_address(address, buf.len())?;
+        let _guard = self.try_lock_flash()?;
         let n = self.vendor_in(Command::SpiflashRead, value, index, buf)?;
         if n < buf.len() {
             return Err(Error::TransferLengthMismatch {

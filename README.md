@@ -172,6 +172,17 @@ before attempting recovery.
 
 ### SPI flash access from Rust
 
+Call `device.stop_rx()?` before writing or erasing on **each new handle**
+and again after receiving samples, even if the callback has stopped.
+Opening the device leaves its previous RX state unknown. Writes and
+erases return `Error::Busy` until the receiver acknowledges OFF and
+the driver joins any RX workers. Both CLI writers confirm OFF after
+verifying the target and before erasing. Reads remain available during RX.
+
+Only one flash request can run at a time per device handle. A competing
+request returns `Error::Busy` immediately. Keep exclusive access to the
+handle through the entire erase, program and verification sequence.
+
 The tools check the entire range before transferring data in chunks of
 up to 256 bytes. Each raw `Device::spiflash_read` or `spiflash_write` call
 sends one request. It accepts 1–256 bytes anywhere within the 1 MiB flash,

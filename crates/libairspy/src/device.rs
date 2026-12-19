@@ -8,7 +8,7 @@
 
 mod discovery;
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use crate::commands::{Command, SampleType};
 use crate::error::{Error, Result};
@@ -176,6 +176,11 @@ pub struct Device {
     handle: Arc<dyn UsbTransport>,
     supported_samplerates: Vec<u32>,
     workers: Option<StreamWorkers>,
+    /// Opening a handle cannot rule out RX left on by a previous process.
+    /// Only an acknowledged OFF and completed teardown establish idle RX.
+    pub(crate) rx_off_confirmed: bool,
+    /// Serialize flash requests from callers sharing this handle.
+    pub(crate) flash_lock: Mutex<()>,
     sample_type: SampleType,
     /// Firmware packing mode. A failed request leaves the mode unknown
     /// until an explicit setter or a retry before RX succeeds.
@@ -242,6 +247,8 @@ impl Device {
             handle,
             supported_samplerates: Vec::new(),
             workers: None,
+            rx_off_confirmed: false,
+            flash_lock: Mutex::new(()),
             sample_type: SampleType::Float32Iq,
             packing_enabled: None,
         };
