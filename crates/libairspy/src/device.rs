@@ -355,22 +355,32 @@ impl Device {
         // Like airspy_open_init, disable packing after reading the rate
         // table. The R2 keeps this setting across handles (#73). Leave
         // non-streaming uses available even if the request failed.
-        match device.set_packing(false) {
-            Ok(()) => {}
-            // A stall alone says nothing about the retained wire format.
-            Err(Error::Transfer(nusb::transfer::TransferError::Stall))
-                if device.version_string().is_ok_and(|v| predates_packing(&v)) =>
-            {
-                device.packing_enabled = Some(false);
-            }
-            Err(err) => {
-                tracing::warn!(
-                    ?err,
-                    "could not disable packing on open, will retry before RX"
-                );
-            }
+        if let Err(err) = device.stream_packing() {
+            tracing::warn!(
+                ?err,
+                "could not disable packing on open, will retry before RX"
+            );
         }
         device
+    }
+
+    /// Use the same wire-format check on open and when retrying before RX.
+    /// A stall alone says nothing about the retained mode. Only firmware
+    /// known to predate packing can safely skip the acknowledgement.
+    pub(crate) fn stream_packing(&mut self) -> Result<bool> {
+        if let Some(enabled) = self.packing_enabled {
+            return Ok(enabled);
+        }
+        match self.set_packing(false) {
+            Ok(()) => {}
+            Err(Error::Transfer(nusb::transfer::TransferError::Stall))
+                if self.version_string().is_ok_and(|v| predates_packing(&v)) =>
+            {
+                self.packing_enabled = Some(false);
+            }
+            Err(err) => return Err(err),
+        }
+        Ok(false)
     }
 
     /// Borrow the underlying USB transport; the vendor-request layer

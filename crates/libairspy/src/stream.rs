@@ -1031,8 +1031,9 @@ mod tests {
             transport.script_reads(vec![
                 Err(TransferError::Stall), // samplerate fallback
                 Err(TransferError::Stall), // packing on open
-                version,
+                version.clone(),
                 Err(TransferError::Stall), // retry before RX
+                version,
                 Ok(vec![0]),
             ]);
             let mut reopened = Device::from_transport(transport.clone());
@@ -1057,6 +1058,32 @@ mod tests {
             transport.script_bulk(vec![BulkRead::WaitForStop]);
             reopened.start_rx(|_| true).expect("confirmed mode");
             reopened.stop_rx().expect("stop");
+        }
+    }
+
+    #[test]
+    fn legacy_firmware_can_be_identified_again_after_usb_errors() {
+        use crate::transport::mock::{BulkRead, MockTransport};
+        use nusb::transfer::TransferError::{Fault, Stall};
+
+        let version = b"AirSpy NOS v1.0.0-rc5".to_vec();
+        for open_reads in [
+            vec![Err(Stall), Err(Fault)],
+            vec![Err(Stall), Err(Stall), Err(Fault)],
+        ] {
+            let transport = Arc::new(MockTransport::default());
+            transport.script_reads(open_reads);
+            let mut device = Device::from_transport(transport.clone());
+            for after_setter_error in [false, true] {
+                if after_setter_error {
+                    transport.script_reads(vec![Err(Fault)]);
+                    assert!(device.set_packing(true).is_err());
+                }
+                transport.script_reads(vec![Err(Stall), Ok(version.clone())]);
+                transport.script_bulk(vec![BulkRead::WaitForStop]);
+                device.start_rx(|_| true).expect("recover legacy mode");
+                device.stop_rx().expect("stop");
+            }
         }
     }
 

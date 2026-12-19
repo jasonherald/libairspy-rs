@@ -238,15 +238,6 @@ impl Device {
         }
         result
     }
-
-    /// Never guess the wire format after a failed configuration change.
-    pub(crate) fn stream_packing(&mut self) -> Result<bool> {
-        if let Some(enabled) = self.packing_enabled {
-            return Ok(enabled);
-        }
-        self.set_packing(false)?;
-        Ok(false)
-    }
 }
 
 #[cfg(test)]
@@ -557,16 +548,18 @@ pub(crate) mod tests {
         transport.script_reads(vec![
             Err(TransferError::Fault),
             Err(TransferError::Stall),
+            Ok(b"AirSpy NOS v1.0.0-rc10".to_vec()),
             Ok(vec![0]),
         ]);
         assert!(device.set_packing(true).is_err());
         assert!(device.stream_packing().is_err());
         assert!(!device.stream_packing().expect("restore unpacked mode"));
         let calls = transport.take_recorded();
-        assert_eq!(calls.len(), 3);
+        assert_eq!(calls.len(), 4);
         assert_in_setter(&calls[0], wire::SET_PACKING, 1);
         assert_in_setter(&calls[1], wire::SET_PACKING, 0);
-        assert_in_setter(&calls[2], wire::SET_PACKING, 0);
+        assert_eq!(calls[2].request, wire::VERSION_STRING_READ);
+        assert_in_setter(&calls[3], wire::SET_PACKING, 0);
     }
 
     #[test]
