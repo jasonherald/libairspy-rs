@@ -10,7 +10,7 @@ USB driver and CLI tools for the Airspy R2 / Mini software-defined radio
 receivers. The driver uses [`nusb`] for USB access and needs no C library.
 
 The port covers the `libairspy` control and streaming APIs and all eight
-CLI tools. All 10 device tests passed on an Airspy R2 with both rc10-0
+CLI tools. The original 10 device tests passed on an Airspy R2 with both rc10-0
 and rc10-6 firmware. Three-second captures sustained 9.970–9.975 MSPS
 with zero reported drops.
 See [CHANGELOG.md](CHANGELOG.md) for the release history.
@@ -74,7 +74,10 @@ cargo build --all-features
 cargo test
 ```
 
-With an Airspy attached, run the device tests one at a time.
+Ordinary tests use simulated radios. They can run while another program
+is using the Airspy. The ignored tests open and reconfigure real devices.
+For those tests, close other radio applications, connect only the intended
+Airspy and run each suite with one test thread.
 
 ```sh
 cargo test -p libairspy-rs --test device --release -- --ignored --test-threads=1

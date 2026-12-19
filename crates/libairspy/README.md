@@ -11,7 +11,7 @@ and callback/`Iterator`/`Stream` sample delivery. Async integrations
 for tokio and smol are opt-in via feature flags; the sync path needs no
 features and no `unsafe`.
 
-All 10 device tests passed on an Airspy R2 with both rc10-0 and rc10-6
+The original 10 device tests passed on an Airspy R2 with both rc10-0 and rc10-6
 firmware. Three-second captures sustained 9.970–9.975 MSPS with zero
 reported drops.
 

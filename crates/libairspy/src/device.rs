@@ -6,14 +6,16 @@
 //! closes the handle. The Android `airspy_open_fd` path is out of
 //! scope (see the design spec).
 
-use nusb::MaybeFuture as _;
+mod discovery;
 
 use std::sync::Arc;
 
 use crate::commands::{Command, SampleType};
 use crate::error::{Error, Result};
 use crate::stream::StreamWorkers;
-use crate::transport::{NusbTransport, UsbTransport};
+use crate::transport::UsbTransport;
+
+pub use discovery::list_devices;
 
 /// USB vendor id (`airspy_usb_vid` in airspy.c).
 pub const AIRSPY_USB_VID: u16 = 0x1d50;
@@ -30,13 +32,6 @@ const SERIAL_EXPECTED_LEN: usize = 26;
 /// 0 as "no filter" and opens the first device found.
 const SERIAL_NUMBER_UNUSED: u64 = 0;
 
-/// Timeout for the serial string-descriptor reads. libusb's
-/// `libusb_get_string_descriptor_ascii` hardcodes 1000 ms; match it.
-const DESCRIPTOR_TIMEOUT: core::time::Duration = core::time::Duration::from_secs(1);
-
-/// USB configuration selected on open (`libusb_set_configuration(dev_handle, 1)`
-/// in `airspy_open_device`).
-const USB_CONFIGURATION: u8 = 1;
 /// USB interface claimed on open and released on close
 /// (`libusb_claim_interface(dev_handle, 0)` in `airspy_open_device`,
 /// `libusb_release_interface(usb_device, 0)` in `airspy_open_exit`).
@@ -173,53 +168,6 @@ fn strtoull_16(s: &str) -> Option<u64> {
     })
 }
 
-/// Enumerate connected devices matching the Airspy VID/PID via nusb.
-/// Centralizes the filter both `airspy_list_devices` and
-/// `airspy_open_device` perform in C.
-fn airspy_devices() -> Result<impl Iterator<Item = nusb::DeviceInfo>> {
-    Ok(nusb::list_devices()
-        .wait()?
-        .filter(|info| info.vendor_id() == AIRSPY_USB_VID && info.product_id() == AIRSPY_USB_PID))
-}
-
-/// Read and parse an Airspy's serial the way the C library does
-/// (`airspy_list_devices` / `airspy_open_sn`): open the device and read
-/// its serial *string descriptor*, rather than trusting nusb's
-/// enumeration-time [`DeviceInfo::serial_number`], which can be `None`
-/// even for a present device — dropping a supported Airspy and making
-/// `open_serial` return `NotFound` (issue #75, finding #1).
-///
-/// Returns `None` when the device has no serial descriptor index, the
-/// descriptor read fails, or the string doesn't parse (mirroring C's
-/// "skip and keep scanning" on each of those).
-fn read_serial(device: &nusb::Device) -> Option<u64> {
-    // C only reads when iSerialNumber > 0.
-    let index = device.device_descriptor().serial_number_string_index()?;
-    // libusb_get_string_descriptor_ascii reads the language-ID table and
-    // uses the first entry; fall back to US English (the Airspy firmware's
-    // language) if that query fails or is empty.
-    let language_id = device
-        .get_string_descriptor_supported_languages(DESCRIPTOR_TIMEOUT)
-        .wait()
-        .ok()
-        .and_then(|mut langs| langs.next())
-        .unwrap_or(nusb::descriptors::language_id::US_ENGLISH);
-    let descriptor = device
-        .get_string_descriptor(index, language_id, DESCRIPTOR_TIMEOUT)
-        .wait()
-        .ok()?;
-    parse_serial(&descriptor)
-}
-
-/// List the serial numbers of all connected Airspy devices, mirroring
-/// `airspy_list_devices` (devices whose serial cannot be read or
-/// parsed are skipped, as in C).
-pub fn list_devices() -> Result<Vec<u64>> {
-    Ok(airspy_devices()?
-        .filter_map(|info| read_serial(&info.open().wait().ok()?))
-        .collect())
-}
-
 /// An open Airspy device with interface 0 claimed.
 ///
 /// Dropping the device releases the interface and closes the USB
@@ -249,55 +197,6 @@ impl core::fmt::Debug for Device {
 }
 
 impl Device {
-    /// Open the first Airspy found (`airspy_open`).
-    ///
-    /// Opening restores unpacked ADC data, including after a previous
-    /// process used packing. If configuration fails, [`Device::start_rx`]
-    /// retries it before enabling RX.
-    pub fn open() -> Result<Self> {
-        Self::open_impl(None)
-    }
-
-    /// Open the Airspy with the given serial number (`airspy_open_sn`).
-    /// This uses the same unpacked default as [`Device::open`].
-    ///
-    /// Serial `0` is `SERIAL_NUMBER_UNUSED` in the C library: it opens
-    /// the first device found instead of matching a literal zero
-    /// serial, and this port preserves that contract.
-    pub fn open_serial(serial_number: u64) -> Result<Self> {
-        Self::open_impl(serial_filter(serial_number))
-    }
-
-    fn open_impl(serial_number: Option<u64>) -> Result<Self> {
-        for info in airspy_devices()? {
-            // C opens each candidate (to read its serial descriptor when
-            // matching) and closes+keeps scanning on any open failure.
-            let Ok(device) = info.open().wait() else {
-                continue;
-            };
-            if let Some(wanted) = serial_number {
-                // Match against the serial read from the opened device's
-                // string descriptor — not the enumeration metadata, which
-                // can be missing (issue #75, finding #1). C requires
-                // iSerialNumber > 0 and the exact descriptor length;
-                // read_serial/parse_serial fold those into their None path.
-                match read_serial(&device) {
-                    Some(serial) if serial == wanted => {}
-                    _ => continue,
-                }
-            }
-            let Ok(interface) = Self::configure(&device) else {
-                // C closes the handle and keeps scanning on any
-                // configuration/claim failure.
-                continue;
-            };
-            return Ok(Self::from_transport(Arc::new(NusbTransport::new(
-                interface,
-            ))));
-        }
-        Err(Error::NotFound)
-    }
-
     /// The supported sample rates for the currently selected sample
     /// type (`airspy_get_samplerates`; the C length/count two-call
     /// protocol collapses into a Vec).
@@ -431,23 +330,6 @@ impl Device {
 
     pub(crate) fn take_stream_workers(&mut self) -> Option<StreamWorkers> {
         self.workers.take()
-    }
-
-    /// Kernel-driver detach + `set_configuration(1)` +
-    /// `claim_interface(0)`, exactly as `airspy_open_device` does.
-    ///
-    /// nusb's `detach_and_claim_interface` performs the Linux-only
-    /// kernel-driver detach; the configuration is (re)set only when it
-    /// isn't already active, mirroring rusb's `set_active_configuration`
-    /// and avoiding a needless device reset.
-    fn configure(device: &nusb::Device) -> Result<nusb::Interface> {
-        let active = device
-            .active_configuration()
-            .map_or(0, |config| config.configuration_value());
-        if active != USB_CONFIGURATION {
-            device.set_configuration(USB_CONFIGURATION).wait()?;
-        }
-        Ok(device.detach_and_claim_interface(USB_INTERFACE).wait()?)
     }
 }
 
@@ -624,45 +506,6 @@ mod tests {
         // opens the first device instead of matching serial 0.
         assert_eq!(serial_filter(0), None);
         assert_eq!(serial_filter(0x6440_64DC), Some(0x6440_64DC));
-    }
-
-    // The tests below exercise the real USB stack and are written to
-    // hold in any environment — CI runners with no USB devices AND a
-    // dev box with a real Airspy attached.
-
-    #[test]
-    fn list_devices_enumerates_without_error() {
-        // Zero devices in CI; each attached Airspy contributes a
-        // parsed serial. Every u64 is a valid serial (C appends
-        // whatever strtoull parsed), so success is the only invariant.
-        let _serials = list_devices().expect("USB enumeration should succeed");
-    }
-
-    #[test]
-    fn open_returns_device_or_not_found() {
-        // Success and NotFound are both valid depending on what is
-        // attached; open and enumeration are deliberately not equated —
-        // open() reads no serial when unfiltered, and a listed device
-        // can still fail configuration (both mirror C behavior). Any
-        // other error means the scan loop broke.
-        match Device::open() {
-            Ok(_) | Err(crate::Error::NotFound) => {}
-            Err(other) => unreachable!("unexpected error: {other}"),
-        }
-    }
-
-    #[test]
-    fn open_with_unknown_serial_reports_not_found() {
-        // Pick a nonzero serial provably absent from the attached
-        // device set, so the test holds even with hardware plugged in.
-        let serials = list_devices().expect("USB enumeration should succeed");
-        let unknown_serial = (1..=u64::MAX)
-            .find(|serial| !serials.contains(serial))
-            .expect("a finite device list cannot contain every nonzero u64");
-        assert!(matches!(
-            Device::open_serial(unknown_serial),
-            Err(crate::Error::NotFound)
-        ));
     }
 
     #[test]

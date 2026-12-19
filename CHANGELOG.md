@@ -9,6 +9,12 @@ by crates.io publishes of `libairspy-rs`.
 
 ## [Unreleased]
 
+### Fixed
+
+- Ordinary tests and coverage runs use simulated device discovery. USB
+  enumeration and receiver setup are confined to opt-in hardware tests
+  ([#98](https://github.com/jasonherald/libairspy-rs/issues/98)).
+
 ## [0.3.1] - 2026-12-19
 
 ### Manual gain control
