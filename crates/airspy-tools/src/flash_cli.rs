@@ -2,6 +2,7 @@
 //! Reads can span the whole flash. Firmware and calibration each
 //! have a fixed start address and a bounded replacement size.
 
+mod backup;
 mod calibration;
 #[cfg(test)]
 mod fake;
@@ -10,6 +11,7 @@ mod firmware;
 mod pipe_tests;
 mod program;
 
+pub use backup::read_backup;
 pub use calibration::write_calibration;
 pub use firmware::write_firmware;
 use libairspy_rs::{Device, SelectionError};

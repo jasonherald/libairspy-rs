@@ -131,6 +131,18 @@ Close radio applications, connect only the intended Airspy and check its
 serial with `airspy_info`. Pass that serial to `airspy_spiflash` with `-s`
 and a `0x` prefix for hexadecimal values.
 
+`airspy_spiflash -r` requires an unused filename by default. The tool
+reads the requested range into memory, writes it to a temporary file
+beside the destination, then flushes and syncs that file before publishing
+it. If a read or save fails, the previous backup stays in place.
+
+Use `--overwrite` with `-r` only to replace an existing regular file.
+Replacement installs a new file, so the old file's permissions and other
+metadata may change. Use a trusted directory and avoid concurrent
+replacements. A name that was unused when the read started remains
+protected if another process creates it. The tool rejects symbolic links
+as destinations. `--force` only confirms a firmware write.
+
 1. Save two full reads with `-r <new-file> -l 0x100000`. Use a different
    unused filename each time. Check that both files are 1,048,576 bytes
    and compare them byte for byte. Keep the matching backups with the
