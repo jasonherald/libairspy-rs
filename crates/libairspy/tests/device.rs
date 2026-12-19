@@ -345,6 +345,8 @@ mod tests {
             .set_packing(false)
             .expect("restore packing after test");
 
+        assert_eq!(packed.len(), SHORT_STREAM_BLOCKS);
+        assert_eq!(reopened.len(), SHORT_STREAM_BLOCKS);
         for block in &packed {
             let SampleBlock::Raw(bytes) = block else {
                 unreachable!("expected RAW")

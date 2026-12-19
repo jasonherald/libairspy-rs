@@ -52,6 +52,29 @@ const fn serial_filter(serial_number: u64) -> Option<u64> {
     }
 }
 
+/// Packing first shipped in v1.0.0-rc6. Only recognize the three older
+/// public releases, as a tag or a zero-distance git describe string.
+/// A development build or an unreadable version cannot prove the format.
+/// <https://github.com/airspy/airspyone_firmware/releases/tag/v1.0.0-rc6>
+fn predates_packing(version: &str) -> bool {
+    let Some(tag) = version
+        .strip_prefix("AirSpy NOS ")
+        .and_then(|s| s.split_ascii_whitespace().next())
+    else {
+        return false;
+    };
+    let release = match tag.split_once("-0-g") {
+        Some((release, hash))
+            if !hash.is_empty() && hash.bytes().all(|b| b.is_ascii_hexdigit()) =>
+        {
+            release
+        }
+        Some(_) => return false,
+        None => tag,
+    };
+    matches!(release, "v1.0.0-rc3" | "v1.0.0-rc4" | "v1.0.0-rc5")
+}
+
 /// Fallback rate table from `airspy_open_init` (airspy.c), used when
 /// the firmware `AIRSPY_GET_SAMPLERATES` query fails.
 const FALLBACK_SAMPLERATES: [u32; 2] = [10_000_000, 2_500_000];
@@ -334,9 +357,10 @@ impl Device {
         // non-streaming uses available even if the request failed.
         match device.set_packing(false) {
             Ok(()) => {}
-            // Older firmware can stall an unsupported SET_PACKING. Only
-            // apply this compatibility fallback to the initial probe.
-            Err(Error::Transfer(nusb::transfer::TransferError::Stall)) => {
+            // A stall alone says nothing about the retained wire format.
+            Err(Error::Transfer(nusb::transfer::TransferError::Stall))
+                if device.version_string().is_ok_and(|v| predates_packing(&v)) =>
+            {
                 device.packing_enabled = Some(false);
             }
             Err(err) => {
@@ -432,6 +456,28 @@ impl Drop for Device {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_known_pre_packing_releases_can_skip_confirmation() {
+        for version in [
+            "AirSpy NOS v1.0.0-rc3",
+            "AirSpy NOS v1.0.0-rc4 2015-03-22",
+            "AirSpy NOS v1.0.0-rc5-0-g123abcd 2015-05-20",
+        ] {
+            assert!(predates_packing(version), "{version}");
+        }
+        for version in [
+            "",
+            "AirSpy NOS v1.0.0-rc5-1-g123abcd",
+            "AirSpy NOS v1.0.0-rc5-0-g",
+            "AirSpy NOS v1.0.0-rc50",
+            "AirSpy NOS v1.0.0-rc6",
+            "AirSpy NOS v1.0.0-rc10-0-g946184a 2016-09-19",
+            "custom v1.0.0-rc5",
+        ] {
+            assert!(!predates_packing(version), "{version}");
+        }
+    }
 
     #[test]
     fn usb_ids_match_c_constants() {

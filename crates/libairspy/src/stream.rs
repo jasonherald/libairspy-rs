@@ -371,7 +371,14 @@ impl Device {
         &mut self,
         callback: impl FnMut(Transfer<'_>) -> bool + Send + 'static,
     ) -> Result<()> {
-        let sample_type = self.sample_type();
+        let packing_enabled = self.prepare_receiver()?;
+        let workers = self.spawn_workers(callback, packing_enabled)?;
+        self.set_stream_workers(Some(workers));
+        Ok(())
+    }
+
+    /// Return the confirmed packing mode once the device is in RX.
+    fn prepare_receiver(&mut self) -> Result<bool> {
         self.reap_finished_workers()?;
         // Converter resets and drop-counter zeroing from
         // airspy_start_rx happen via fresh queue/converter state here.
@@ -389,7 +396,16 @@ impl Device {
             let _ = set_receiver_mode(self.usb_handle(), ReceiverMode::Off);
             return Err(err);
         }
+        Ok(packing_enabled)
+    }
 
+    /// Start both workers or roll back the receiver and any live worker.
+    fn spawn_workers(
+        &self,
+        callback: impl FnMut(Transfer<'_>) -> bool + Send + 'static,
+        packing_enabled: bool,
+    ) -> Result<StreamWorkers> {
+        let sample_type = self.sample_type();
         let shared = Arc::new(StreamShared::new(SampleQueue::for_streaming(
             packing_enabled,
         )));
@@ -434,12 +450,11 @@ impl Device {
             return Err(Error::Thread);
         };
 
-        self.set_stream_workers(Some(StreamWorkers {
+        Ok(StreamWorkers {
             shared,
             reader: Some(reader),
             consumer: Some(consumer),
-        }));
-        Ok(())
+        })
     }
 
     /// C gates on `streaming || stop_requested` only, so a device
@@ -997,12 +1012,65 @@ mod tests {
     }
 
     #[test]
+    fn stalled_packing_probe_after_packed_capture_keeps_format_unknown() {
+        use crate::transport::mock::{BulkRead, MockTransport, wire};
+        use nusb::transfer::TransferError;
+
+        for version in [
+            Ok(b"AirSpy NOS v1.0.0-rc10-0-g946184a".to_vec()),
+            Ok(b"custom".to_vec()),
+            Err(TransferError::Fault),
+        ] {
+            let transport = Arc::new(MockTransport::default());
+            let mut first = transport.open_device();
+            transport.script_reads(vec![Ok(vec![0])]);
+            first.set_packing(true).expect("packing on");
+            drop(first);
+            transport.take_recorded();
+
+            transport.script_reads(vec![
+                Err(TransferError::Stall), // samplerate fallback
+                Err(TransferError::Stall), // packing on open
+                version,
+                Err(TransferError::Stall), // retry before RX
+                Ok(vec![0]),
+            ]);
+            let mut reopened = Device::from_transport(transport.clone());
+            assert!(matches!(
+                reopened.start_rx(|_| true),
+                Err(Error::Transfer(TransferError::Stall))
+            ));
+            let calls = transport.take_recorded();
+            assert_eq!(calls[2].request, wire::VERSION_STRING_READ);
+            assert_eq!(
+                calls
+                    .iter()
+                    .filter(|c| c.request == wire::SET_PACKING)
+                    .count(),
+                2
+            );
+            assert!(
+                !calls
+                    .iter()
+                    .any(|c| c.request == wire::RECEIVER_MODE && c.value == wire::RECEIVER_MODE_RX)
+            );
+            transport.script_bulk(vec![BulkRead::WaitForStop]);
+            reopened.start_rx(|_| true).expect("confirmed mode");
+            reopened.stop_rx().expect("stop");
+        }
+    }
+
+    #[test]
     fn legacy_firmware_without_packing_can_still_stream() {
         use crate::transport::mock::{BulkRead, MockTransport};
         use nusb::transfer::TransferError;
 
         let transport = Arc::new(MockTransport::default());
-        transport.script_reads(vec![Err(TransferError::Stall); 2]);
+        transport.script_reads(vec![
+            Err(TransferError::Stall),
+            Err(TransferError::Stall),
+            Ok(b"AirSpy NOS v1.0.0-rc5-0-g123abcd".to_vec()),
+        ]);
         let mut device = Device::from_transport(transport.clone());
         transport.script_bulk(vec![BulkRead::WaitForStop]);
         device.start_rx(|_| true).expect("unpacked stream");
@@ -1042,6 +1110,69 @@ mod tests {
             (calls[3].request, calls[3].value),
             (wire::RECEIVER_MODE, wire::RECEIVER_MODE_OFF)
         );
+    }
+
+    #[test]
+    fn malformed_rx_acknowledgement_rolls_back_and_reports_the_length() {
+        use crate::transport::mock::{MockTransport, wire};
+        use nusb::transfer::TransferError;
+        let transport = Arc::new(MockTransport::default());
+        let mut device = transport.open_device();
+        transport.take_recorded();
+        transport.script_writes(vec![Ok(vec![]), Ok(vec![1]), Err(TransferError::Fault)]);
+        assert!(matches!(
+            device.start_rx(|_| true),
+            Err(Error::TransferLengthMismatch {
+                expected: 0,
+                actual: 1
+            })
+        ));
+        let calls = transport.take_recorded();
+        assert_eq!(calls.len(), 4);
+        assert_eq!(
+            (calls[3].request, calls[3].value),
+            (wire::RECEIVER_MODE, wire::RECEIVER_MODE_OFF)
+        );
+        assert!(device.stream_workers().is_none());
+    }
+
+    #[test]
+    fn stop_rx_retries_failed_automatic_off_and_joins_workers() {
+        use crate::transport::mock::{BulkRead, MockTransport, wire};
+        use nusb::transfer::TransferError;
+        let transport = Arc::new(MockTransport::default());
+        let mut device = transport.open_device();
+        transport.take_recorded();
+        transport.script_writes(vec![
+            Ok(vec![]),
+            Ok(vec![]),
+            Err(TransferError::Fault),
+            Ok(vec![]),
+        ]);
+        transport.script_bulk(vec![BulkRead::Fail(TransferError::Stall)]);
+        device.start_rx(|_| true).expect("start");
+        // Wait for the automatic OFF attempt, not just the streaming flag.
+        let reader = device
+            .stream_workers()
+            .expect("workers")
+            .reader
+            .as_ref()
+            .expect("reader");
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !reader.is_finished() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(reader.is_finished());
+        device.stop_rx().expect("retry");
+        assert!(device.stream_workers().is_none());
+        let calls = transport.take_recorded();
+        assert_eq!(calls.len(), 5);
+        for call in &calls[3..] {
+            assert_eq!(
+                (call.request, call.value),
+                (wire::RECEIVER_MODE, wire::RECEIVER_MODE_OFF)
+            );
+        }
     }
 
     #[test]
