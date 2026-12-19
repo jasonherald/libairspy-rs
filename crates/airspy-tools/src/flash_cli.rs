@@ -14,15 +14,8 @@ mod program;
 pub use backup::read_backup;
 pub use calibration::write_calibration;
 pub use firmware::write_firmware;
-use libairspy_rs::{Device, SelectionError};
-
-/// `MAX_LENGTH` in `airspy_spiflash.c` — "8 Mbit flash" (1 MiB).
-pub const MAX_LENGTH: u32 = 0x0010_0000;
-
-/// The 256-byte transfer size in the read and write loops of C
-/// `main()` (`xfer_len = (tmp_length > 256) ? 256 : tmp_length` in
-/// `airspy_spiflash.c`).
-const XFER_CHUNK: u32 = 256;
+pub use libairspy_rs::spiflash::CAPACITY as MAX_LENGTH;
+use libairspy_rs::{Device, SelectionError, spiflash};
 
 /// Open a radio for calibration or flash reads. Only unfiltered reads
 /// may use the first available radio. A requested serial must be verified
@@ -64,28 +57,33 @@ pub enum FlashRangeError {
 
 /// Validate a read anywhere in flash. Writes require a firmware plan.
 pub fn validate_range(address: u32, length: u32) -> Result<(), FlashRangeError> {
-    if length == 0 {
-        return Err(FlashRangeError::ZeroLength);
-    }
-    if u64::from(address) + u64::from(length) > u64::from(MAX_LENGTH) {
-        return Err(FlashRangeError::ExceedsFlash);
-    }
-    Ok(())
+    spiflash::validate_range(address, length as usize).map_err(|_| {
+        if length == 0 {
+            FlashRangeError::ZeroLength
+        } else {
+            FlashRangeError::ExceedsFlash
+        }
+    })
 }
 
 /// The C read/write loop shape: `(address, xfer_len)` pairs walking
-/// the range in 256-byte (`XFER_CHUNK`) transfers.
+/// the range in transfers up to one flash page. Invalid ranges yield
+/// no chunks. Call [`validate_range`] first to distinguish errors.
 pub fn transfer_chunks(address: u32, length: u32) -> impl Iterator<Item = (u32, u16)> {
     let mut address = address;
-    let mut remaining = length;
+    let mut remaining = if validate_range(address, length).is_ok() {
+        length as usize
+    } else {
+        0
+    };
     std::iter::from_fn(move || {
         if remaining == 0 {
             return None;
         }
-        let xfer = remaining.min(XFER_CHUNK);
-        let chunk = (address, u16::try_from(xfer).unwrap_or(u16::MAX));
-        address += xfer;
-        remaining -= xfer;
+        let xfer = u16::try_from(remaining.min(spiflash::PAGE_SIZE)).ok()?;
+        let chunk = (address, xfer);
+        address += u32::from(xfer);
+        remaining -= usize::from(xfer);
         Some(chunk)
     })
 }
@@ -110,6 +108,20 @@ mod tests {
         let chunks: Vec<(u32, u16)> = transfer_chunks(0, 256).collect();
         assert_eq!(chunks, [(0, 256)]);
         assert_eq!(transfer_chunks(5, 0).count(), 0);
+        // Do not yield a valid prefix of an invalid range.
+        assert_eq!(transfer_chunks(MAX_LENGTH - 256, 257).next(), None);
+        assert_eq!(transfer_chunks(u32::MAX, 1).next(), None);
+    }
+
+    #[test]
+    fn full_backup_visits_every_flash_byte_once() {
+        let mut next = 0;
+        for (address, length) in transfer_chunks(0, MAX_LENGTH) {
+            assert_eq!(address, next);
+            assert_eq!(length, 256);
+            next += u32::from(length);
+        }
+        assert_eq!(next, MAX_LENGTH);
     }
 
     #[test]

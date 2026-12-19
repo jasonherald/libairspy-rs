@@ -6,7 +6,7 @@ use jiff::{Timestamp, tz::TimeZone};
 
 /// `AIRSPY_FLASH_CALIB_OFFSET` in `airspy_calibrate.c` — "After
 /// 128KB (Reserved for Firmware + 64KB Spare)".
-pub const CALIB_OFFSET: u32 = 0x20000;
+pub const CALIB_OFFSET: u32 = CALIB_SECTOR as u32 * libairspy_rs::spiflash::SECTOR_SIZE;
 /// `AIRSPY_FLASH_CALIB_HEADER` in `airspy_calibrate.c`.
 pub const CALIB_HEADER: u32 = 0xCA1B_0001;
 /// `sizeof(airspy_calib_t)` — three packed 32-bit fields.
@@ -92,6 +92,7 @@ mod tests {
         assert_eq!(CALIB_HEADER, 0xCA1B_0001);
         assert_eq!(CALIB_LEN, 12);
         assert_eq!(CALIB_SECTOR, 2);
+        assert!(libairspy_rs::spiflash::ERASABLE_SECTORS.contains(&CALIB_SECTOR));
     }
 
     #[test]

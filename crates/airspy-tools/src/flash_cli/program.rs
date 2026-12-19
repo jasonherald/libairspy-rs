@@ -2,13 +2,9 @@
 //! progress output and never retries an erase.
 
 use libairspy_rs::Device;
+use libairspy_rs::spiflash::{self, PAGE_SIZE, SECTOR_SIZE};
 
-use super::XFER_CHUNK;
 use crate::calib_cli::{CALIB_LEN, CALIB_OFFSET, CALIB_SECTOR};
-
-// Airspy v1.0.0-rc10-6, airspy_m0/airspy_usb_req.c,
-// usb_vendor_request_erase_spiflash: the first 64 KiB sector.
-pub(super) const SECTOR_SIZE: u32 = 64 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Target {
@@ -89,11 +85,8 @@ pub(super) fn replace(
         return Err("invalid flash replacement length".into());
     }
     let start = target.address();
-    let pages = || {
-        (start..)
-            .step_by(XFER_CHUNK as usize)
-            .zip(data.chunks(XFER_CHUNK as usize))
-    };
+    spiflash::validate_range(start, data.len()).map_err(|_| "replacement exceeds flash bounds")?;
+    let pages = || (start..).step_by(PAGE_SIZE).zip(data.chunks(PAGE_SIZE));
     let recovery = target.recovery();
     protect()?;
     device
@@ -104,7 +97,7 @@ pub(super) fn replace(
             .program(address, page)
             .map_err(|e| format!("write failed at 0x{address:06X}: {e}. {recovery}"))?;
     }
-    let mut buffer = [0; XFER_CHUNK as usize];
+    let mut buffer = [0; PAGE_SIZE];
     for (address, page) in pages() {
         let actual = &mut buffer[..page.len()];
         device

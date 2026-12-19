@@ -23,6 +23,12 @@ by crates.io publishes of `libairspy-rs`.
 
 ### Fixed
 
+- Raw SPI flash reads and writes now require 1–256 bytes fully within
+  the 1 MiB flash. Numbered erases accept only sectors 2 through 13.
+  Invalid requests return `Error::InvalidParam` before USB access.
+  Use `spiflash::validate_range` before splitting larger buffers.
+  The tools share these limits and still support full backups
+  ([#95](https://github.com/jasonherald/libairspy-rs/issues/95)).
 - `airspy_spiflash -r` preserves existing backups on USB or file errors.
   It saves the complete range to a temporary file in the destination
   directory before publishing it. Replacing a regular file requires

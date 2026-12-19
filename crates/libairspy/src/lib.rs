@@ -23,6 +23,7 @@ mod iqconverter_float;
 mod iqconverter_int16;
 mod peripherals;
 pub mod reader;
+pub mod spiflash;
 pub mod stream;
 #[cfg(feature = "smol")]
 pub mod stream_smol;

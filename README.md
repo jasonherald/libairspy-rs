@@ -170,6 +170,21 @@ flash address and never retry an erase automatically. If a firmware
 update fails, keep the radio powered and check the image and backup
 before attempting recovery.
 
+### SPI flash access from Rust
+
+The tools check the entire range before transferring data in chunks of
+up to 256 bytes. Each raw `Device::spiflash_read` or `spiflash_write` call
+sends one request. It accepts 1–256 bytes anywhere within the 1 MiB flash,
+including unaligned starts. For larger buffers, call
+[`spiflash::validate_range`](crates/libairspy/src/spiflash.rs) before
+the first transfer or erase. Raw writes leave backup and verification
+to the caller.
+
+`Device::spiflash_erase_sector` accepts only sectors 2 through 13.
+Sector 2 holds calibration. The [rc8 firmware](https://github.com/airspy/airspyone_firmware/blob/v1.0.0-rc8/airspy_m0/airspy_usb_req.c)
+introduced this command. If a device rejects it, the driver returns
+the error without attempting a firmware erase.
+
 ## Contributing
 
 Protected `main`; all changes land via feature-branch pull requests,
