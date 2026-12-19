@@ -506,6 +506,13 @@ pub(crate) mod mock {
     }
 
     impl MockTransport {
+        /// Simulate a firmware rate-query fallback followed by successful
+        /// unpacked-mode initialization. Leave both calls recorded.
+        pub(crate) fn open_device(self: &std::sync::Arc<Self>) -> crate::Device {
+            self.script_reads(vec![Err(TransferError::Stall), Ok(vec![0])]);
+            crate::Device::from_transport(self.clone())
+        }
+
         /// Queue scripted responses for control WRITES (consumed
         /// FIFO). Unscripted writes succeed in full, so receiver-mode
         /// chatter needn't be scripted everywhere; `Ok` values are

@@ -207,8 +207,9 @@ pub struct Device {
     supported_samplerates: Vec<u32>,
     workers: Option<StreamWorkers>,
     sample_type: SampleType,
-    /// `device->packing_enabled` — toggled by the packing setter (M4).
-    pub(crate) packing_enabled: bool,
+    /// Firmware packing mode. A failed request leaves the mode unknown
+    /// until an explicit setter or a retry before RX succeeds.
+    pub(crate) packing_enabled: Option<bool>,
 }
 
 impl core::fmt::Debug for Device {
@@ -227,11 +228,16 @@ impl core::fmt::Debug for Device {
 
 impl Device {
     /// Open the first Airspy found (`airspy_open`).
+    ///
+    /// Opening restores unpacked ADC data, including after a previous
+    /// process used packing. If configuration fails, [`Device::start_rx`]
+    /// retries it before enabling RX.
     pub fn open() -> Result<Self> {
         Self::open_impl(None)
     }
 
     /// Open the Airspy with the given serial number (`airspy_open_sn`).
+    /// This uses the same unpacked default as [`Device::open`].
     ///
     /// Serial `0` is `SERIAL_NUMBER_UNUSED` in the C library: it opens
     /// the first device found instead of matching a literal zero
@@ -315,16 +321,31 @@ impl Device {
             handle,
             supported_samplerates: Vec::new(),
             workers: None,
-            // airspy_open_init: sample_type = AIRSPY_SAMPLE_FLOAT32_IQ,
-            // packing_enabled = false.
             sample_type: SampleType::Float32Iq,
-            packing_enabled: false,
+            packing_enabled: None,
         };
         // airspy_open_init caches the firmware rate table at open,
         // falling back to a fixed pair when the query fails.
         device.supported_samplerates = device
             .read_samplerates_from_fw()
             .unwrap_or_else(|_| FALLBACK_SAMPLERATES.to_vec());
+        // Like airspy_open_init, disable packing after reading the rate
+        // table. The R2 keeps this setting across handles (#73). Leave
+        // non-streaming uses available even if the request failed.
+        match device.set_packing(false) {
+            Ok(()) => {}
+            // Older firmware can stall an unsupported SET_PACKING. Only
+            // apply this compatibility fallback to the initial probe.
+            Err(Error::Transfer(nusb::transfer::TransferError::Stall)) => {
+                device.packing_enabled = Some(false);
+            }
+            Err(err) => {
+                tracing::warn!(
+                    ?err,
+                    "could not disable packing on open, will retry before RX"
+                );
+            }
+        }
         device
     }
 

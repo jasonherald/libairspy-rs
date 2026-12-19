@@ -220,16 +220,32 @@ impl Device {
     /// Toggle 12-bit packed transfers (`airspy_set_packing`). Refused
     /// with [`Error::Busy`] while streaming, like C.
     ///
-    /// Deviation: C cancels and reallocates its transfer buffers here;
-    /// this engine sizes its buffers per `start_rx`, so only the flag
-    /// changes.
+    /// The driver sizes buffers on the next [`Device::start_rx`]. If the
+    /// command fails, retry the setter or let the next start restore the
+    /// unpacked default before it reads any samples.
     pub fn set_packing(&mut self, enabled: bool) -> Result<()> {
         if self.is_streaming() {
             return Err(Error::Busy);
         }
-        self.in_setter(Command::SetPacking, u16::from(enabled))?;
-        self.packing_enabled = enabled;
-        Ok(())
+        let result = self.in_setter(Command::SetPacking, u16::from(enabled));
+        match result {
+            Ok(()) => self.packing_enabled = Some(enabled),
+            // An unsupported request was rejected. Preserve the last
+            // known mode, including the default for older firmware.
+            Err(Error::Transfer(nusb::transfer::TransferError::Stall)) => {}
+            // The device may apply the change before a lost status reply.
+            Err(_) => self.packing_enabled = None,
+        }
+        result
+    }
+
+    /// Never guess the wire format after a failed configuration change.
+    pub(crate) fn stream_packing(&mut self) -> Result<bool> {
+        if let Some(enabled) = self.packing_enabled {
+            return Ok(enabled);
+        }
+        self.set_packing(false)?;
+        Ok(false)
     }
 }
 
@@ -241,12 +257,10 @@ pub(crate) mod tests {
     use crate::transport::mock::{MockTransport, wire};
 
     /// A Device over a mock transport, with construction-time traffic
-    /// (the samplerate query) already drained.
+    /// (rate query and packing setup) already drained.
     pub(crate) fn mock_device() -> (Arc<MockTransport>, Device) {
         let transport = Arc::new(MockTransport::default());
-        // Unscripted reads fail, so the open-time samplerate query
-        // takes the C fallback table deterministically.
-        let device = Device::from_transport(Arc::clone(&transport) as Arc<_>);
+        let device = transport.open_device();
         transport.take_recorded();
         (transport, device)
     }
@@ -344,8 +358,14 @@ pub(crate) mod tests {
                 .iter()
                 .flat_map(|r| r.to_le_bytes())
                 .collect()),
+            Ok(vec![0]),
         ]);
-        let device = Device::from_transport(transport as Arc<_>);
+        let device = Device::from_transport(Arc::clone(&transport) as Arc<_>);
+        let calls = transport.take_recorded();
+        assert_eq!(calls.len(), 3);
+        assert_eq!(calls[0].request, wire::GET_SAMPLERATES);
+        assert_eq!(calls[1].request, wire::GET_SAMPLERATES);
+        assert_in_setter(&calls[2], wire::SET_PACKING, 0);
         // Default type is Float32Iq: rates undoubled.
         assert_eq!(device.samplerates(), vec![6_000_000, 3_000_000]);
     }
@@ -356,9 +376,10 @@ pub(crate) mod tests {
         // retained: the fallback must be reached BECAUSE the firmware
         // query failed, not silently.
         let transport = Arc::new(MockTransport::default());
-        let device = Device::from_transport(Arc::clone(&transport) as Arc<_>);
+        let device = transport.open_device();
         let calls = transport.take_recorded();
-        assert_eq!(calls.len(), 1, "exactly the count query");
+        assert_eq!(calls.len(), 2);
+        assert_in_setter(&calls[1], wire::SET_PACKING, 0);
         assert_eq!(calls[0].request, wire::GET_SAMPLERATES);
         // The C fallback pair, undoubled for the IQ default; asserted
         // against the independent wire transcription so production
@@ -508,7 +529,11 @@ pub(crate) mod tests {
         device.start_rx(|_| true).expect("start");
         assert!(matches!(device.set_packing(true), Err(crate::Error::Busy)));
         device.stop_rx().expect("stop");
-        assert!(!device.packing_enabled, "flag untouched on Busy");
+        assert_eq!(
+            device.packing_enabled,
+            Some(false),
+            "flag untouched on Busy"
+        );
     }
 
     #[test]
@@ -526,11 +551,30 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn failed_packing_change_requires_a_fresh_default() {
+        use nusb::transfer::TransferError;
+        let (transport, mut device) = mock_device();
+        transport.script_reads(vec![
+            Err(TransferError::Fault),
+            Err(TransferError::Stall),
+            Ok(vec![0]),
+        ]);
+        assert!(device.set_packing(true).is_err());
+        assert!(device.stream_packing().is_err());
+        assert!(!device.stream_packing().expect("restore unpacked mode"));
+        let calls = transport.take_recorded();
+        assert_eq!(calls.len(), 3);
+        assert_in_setter(&calls[0], wire::SET_PACKING, 1);
+        assert_in_setter(&calls[1], wire::SET_PACKING, 0);
+        assert_in_setter(&calls[2], wire::SET_PACKING, 0);
+    }
+
+    #[test]
     fn set_packing_updates_flag_and_wire() {
         let (transport, mut device) = mock_device();
         transport.script_reads(vec![Ok(vec![0u8])]);
         device.set_packing(true).expect("packing");
-        assert!(device.packing_enabled);
+        assert_eq!(device.packing_enabled, Some(true));
         assert_in_setter(&transport.take_recorded()[0], wire::SET_PACKING, 1);
     }
 }

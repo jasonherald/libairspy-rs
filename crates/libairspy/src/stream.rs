@@ -25,7 +25,8 @@ use crate::commands::{Command, ReceiverMode, SampleType};
 use crate::conversion::{Samples, Scratch, convert_block};
 use crate::device::Device;
 use crate::error::{Error, Result};
-use crate::transfer::NO_WINDEX;
+use crate::transfer::{CTRL_TIMEOUT, NO_WINDEX, VENDOR_OUT_REQUEST_TYPE};
+use crate::transport::UsbTransport;
 
 /// `RAW_BUFFER_COUNT` in airspy.c — slots in the received-samples ring.
 pub(crate) const RAW_BUFFER_COUNT: usize = 8;
@@ -238,6 +239,9 @@ pub(crate) struct StreamShared {
     pub(crate) streaming: AtomicBool,
     /// `device->stop_requested`.
     pub(crate) stop_requested: AtomicBool,
+    /// Serialize automatic OFF with an explicit stop. Only touched
+    /// during teardown, never on the sample path.
+    receiver_off: Mutex<bool>,
     pub(crate) queue: SampleQueue,
 }
 
@@ -248,8 +252,19 @@ impl StreamShared {
         Self {
             streaming: AtomicBool::new(false),
             stop_requested: AtomicBool::new(false),
+            receiver_off: Mutex::new(false),
             queue,
         }
+    }
+
+    /// A failed automatic OFF leaves the caller free to retry with `stop_rx`.
+    fn stop_receiver(&self, handle: &dyn UsbTransport) -> Result<()> {
+        let mut off = self.receiver_off.lock().map_err(|_| Error::Thread)?;
+        if !*off {
+            set_receiver_mode(handle, ReceiverMode::Off)?;
+            *off = true;
+        }
+        Ok(())
     }
 
     /// True while the stream is live — `streaming` latched on and no
@@ -268,6 +283,15 @@ pub(crate) fn run_consumer(
     packing_enabled: bool,
     callback: &mut (impl FnMut(Transfer<'_>) -> bool + ?Sized),
 ) {
+    // A callback can unwind past the loop. Always signal the reader to
+    // finish its transfers and switch the receiver off.
+    struct ConsumerExit<'a>(&'a AtomicBool);
+    impl Drop for ConsumerExit<'_> {
+        fn drop(&mut self) {
+            self.0.store(false, Ordering::SeqCst);
+        }
+    }
+    let _exit = ConsumerExit(&shared.streaming);
     // Preallocated so the hot loop never grows a buffer.
     let mut scratch = Scratch::for_stream(
         sample_type,
@@ -295,10 +319,9 @@ pub(crate) fn run_consumer(
         });
         shared.queue.recycle(buf);
         if !keep_going {
-            shared.streaming.store(false, Ordering::SeqCst);
+            break;
         }
     }
-    shared.streaming.store(false, Ordering::SeqCst);
 }
 
 /// Worker-thread handles held by a streaming [`Device`].
@@ -308,24 +331,27 @@ pub(crate) struct StreamWorkers {
     consumer: Option<JoinHandle<()>>,
 }
 
-impl Device {
-    /// `airspy_set_receiver_mode`: `AIRSPY_RECEIVER_MODE` with the
-    /// mode in wValue.
-    fn set_receiver_mode(&self, mode: ReceiverMode) -> Result<()> {
-        // airspy_set_receiver_mode sends no payload (NULL, 0).
-        let payload: [u8; 0] = [];
-        let n = self.vendor_out(Command::ReceiverMode, mode as u16, NO_WINDEX, &payload)?;
-        if n != payload.len() {
-            // C: result != 0 → AIRSPY_ERROR_LIBUSB (an empty request
-            // that reports transferred bytes is a protocol mismatch).
-            return Err(Error::TransferLengthMismatch {
-                expected: payload.len(),
-                actual: n,
-            });
-        }
-        Ok(())
+/// `airspy_set_receiver_mode` sends the mode in wValue and no payload.
+/// Both the owning Device and the reader can end an RX session.
+fn set_receiver_mode(handle: &dyn UsbTransport, mode: ReceiverMode) -> Result<()> {
+    let n = handle.write_control(
+        VENDOR_OUT_REQUEST_TYPE,
+        Command::ReceiverMode as u8,
+        mode as u16,
+        NO_WINDEX,
+        &[],
+        CTRL_TIMEOUT,
+    )?;
+    if n != 0 {
+        return Err(Error::TransferLengthMismatch {
+            expected: 0,
+            actual: n,
+        });
     }
+    Ok(())
+}
 
+impl Device {
     /// Start streaming (`airspy_start_rx`): receiver off, clear the
     /// bulk endpoint halt, receiver on, then spawn the reader and
     /// consumer threads. Returns [`Error::Busy`] while streaming.
@@ -339,17 +365,18 @@ impl Device {
     /// The reader retries up to 64 consecutive short reads, transient
     /// transfer errors or 500 ms waits with no completion. A full transfer
     /// resets the count. Disconnects, endpoint stalls and invalid requests
-    /// stop RX immediately.
+    /// stop RX immediately. The reader switches the receiver off on
+    /// automatic stops, including a callback returning `false`.
     pub fn start_rx(
         &mut self,
         callback: impl FnMut(Transfer<'_>) -> bool + Send + 'static,
     ) -> Result<()> {
         let sample_type = self.sample_type();
-        let packing_enabled = self.packing_enabled;
         self.reap_finished_workers()?;
         // Converter resets and drop-counter zeroing from
         // airspy_start_rx happen via fresh queue/converter state here.
-        self.set_receiver_mode(ReceiverMode::Off)?;
+        set_receiver_mode(self.usb_handle(), ReceiverMode::Off)?;
+        let packing_enabled = self.stream_packing()?;
         // Clear the bulk-endpoint halt between the receiver-mode OFF and RX
         // commands, matching airspy_start_rx's order (OFF → clear_halt →
         // RX → threads) and resetting the host data toggle before the
@@ -357,7 +384,11 @@ impl Device {
         // clear_halt's result and so do we — a halt-clear failure must not
         // block a start that would otherwise succeed.
         let _ = self.usb_handle().clear_halt(BULK_ENDPOINT);
-        self.set_receiver_mode(ReceiverMode::Rx)?;
+        if let Err(err) = set_receiver_mode(self.usb_handle(), ReceiverMode::Rx) {
+            // The firmware may have switched on before the status stage failed.
+            let _ = set_receiver_mode(self.usb_handle(), ReceiverMode::Off);
+            return Err(err);
+        }
 
         let shared = Arc::new(StreamShared::new(SampleQueue::for_streaming(
             packing_enabled,
@@ -374,7 +405,7 @@ impl Device {
             // until stop/close after a thread-create failure): switch
             // it off so a failed start doesn't keep the device
             // streaming into nothing.
-            let _ = self.set_receiver_mode(ReceiverMode::Off);
+            let _ = set_receiver_mode(self.usb_handle(), ReceiverMode::Off);
             return Err(Error::Thread);
         };
 
@@ -385,6 +416,13 @@ impl Device {
             .name("airspy-reader".into())
             .spawn(move || {
                 reader_handle.run_bulk_stream(BULK_ENDPOINT, &reader_shared, buffer_size);
+                // A terminal transfer error or a callback returning false
+                // can end RX long before the caller stops or drops Device.
+                if !reader_shared.stop_requested.load(Ordering::SeqCst)
+                    && let Err(err) = reader_shared.stop_receiver(reader_handle.as_ref())
+                {
+                    tracing::warn!(?err, "could not switch receiver off after stream ended");
+                }
             });
         let Ok(reader) = spawn_result else {
             // Don't orphan the already-running consumer, and switch
@@ -392,7 +430,7 @@ impl Device {
             shared.streaming.store(false, Ordering::SeqCst);
             shared.queue.shutdown();
             let _ = consumer.join();
-            let _ = self.set_receiver_mode(ReceiverMode::Off);
+            let _ = set_receiver_mode(self.usb_handle(), ReceiverMode::Off);
             return Err(Error::Thread);
         };
 
@@ -427,15 +465,15 @@ impl Device {
     /// Stop streaming (`airspy_stop_rx`): request stop, switch the
     /// receiver off, then join the worker threads.
     ///
-    /// Like C, the receiver-off command is sent even when no stream is
-    /// running — `airspy_stop_rx` does so unconditionally, which also
-    /// recovers a device left in RX by a failed [`Device::start_rx`].
+    /// An automatic stop may already have switched the receiver off.
+    /// Retry a failed OFF here. As in C, a call with no workers still
+    /// sends OFF to recover a receiver left in RX by a failed start.
     pub fn stop_rx(&mut self) -> Result<()> {
         let Some(mut workers) = self.take_stream_workers() else {
-            return self.set_receiver_mode(ReceiverMode::Off);
+            return set_receiver_mode(self.usb_handle(), ReceiverMode::Off);
         };
         workers.shared.stop_requested.store(true, Ordering::SeqCst);
-        let mode_result = self.set_receiver_mode(ReceiverMode::Off);
+        let mode_result = workers.shared.stop_receiver(self.usb_handle());
 
         // kill_io_threads: clear flags, wake the consumer, join both.
         workers.shared.streaming.store(false, Ordering::SeqCst);
@@ -621,6 +659,22 @@ mod tests {
     }
 
     #[test]
+    fn unwinding_callback_signals_the_reader_to_stop() {
+        let shared = StreamShared::new(make_queue());
+        shared.streaming.store(true, Ordering::SeqCst);
+        shared
+            .queue
+            .push_filled(shared.queue.acquire_free().expect("pool"));
+        let result = std::panic::catch_unwind(|| {
+            run_consumer(&shared, SampleType::Raw, false, &mut |_| {
+                std::panic::resume_unwind(Box::new("callback failed"));
+            });
+        });
+        assert!(result.is_err());
+        assert!(!shared.running());
+    }
+
+    #[test]
     fn consumer_loop_delivers_transfers_and_stops_on_false() {
         // Mirrors consumer_threadproc: pops buffers, hands the caller
         // a Transfer with the accumulated dropped-sample count, and a
@@ -662,7 +716,6 @@ mod tests {
     #[test]
     fn end_to_end_stream_over_mock_transport() {
         use crate::commands::SampleType;
-        use crate::device::Device;
         use crate::transport::mock::{BulkRead, MockTransport, wire};
         use std::sync::mpsc;
 
@@ -674,7 +727,7 @@ mod tests {
             BulkRead::Fill(0xEF),
             BulkRead::WaitForStop,
         ]);
-        let mut device = Device::from_transport(Arc::clone(&transport) as Arc<_>);
+        let mut device = transport.open_device();
         device.set_sample_type(SampleType::Raw).expect("set type");
 
         let (tx, rx) = mpsc::channel();
@@ -732,12 +785,11 @@ mod tests {
     #[test]
     fn bulk_reads_use_c_parameters() {
         use crate::commands::SampleType;
-        use crate::device::Device;
         use crate::transport::mock::{BulkRead, MockTransport};
 
         let transport = Arc::new(MockTransport::default());
         transport.script_bulk(vec![BulkRead::Fill(0x11), BulkRead::WaitForStop]);
-        let mut device = Device::from_transport(Arc::clone(&transport) as Arc<_>);
+        let mut device = transport.open_device();
         device.set_sample_type(SampleType::Raw).expect("set type");
         device.start_rx(|_| true).expect("start_rx");
         // Wait (bounded) for the reader's first bulk call so an
@@ -768,13 +820,12 @@ mod tests {
     #[test]
     fn packed_stream_uses_packed_buffer_size() {
         use crate::commands::SampleType;
-        use crate::device::Device;
         use crate::transport::mock::{BulkRead, MockTransport};
         use std::sync::mpsc;
         let transport = Arc::new(MockTransport::default());
         transport.script_bulk(vec![BulkRead::Fill(0x33), BulkRead::WaitForStop]);
-        let mut device = Device::from_transport(Arc::clone(&transport) as Arc<_>);
-        // Drain the open-time samplerate-query traffic before
+        let mut device = transport.open_device();
+        // Drain the open-time control traffic before
         // scripting the IN-with-status status byte set_packing needs.
         transport.take_recorded();
         transport.script_reads(vec![Ok(vec![0u8])]); // IN-with-status status byte
@@ -821,14 +872,13 @@ mod tests {
     #[test]
     fn disconnect_stops_stream() {
         use crate::commands::SampleType;
-        use crate::device::Device;
         use crate::transport::mock::{BulkRead, MockTransport};
 
         let transport = Arc::new(MockTransport::default());
         transport.script_bulk(vec![BulkRead::Fail(
             nusb::transfer::TransferError::Disconnected,
         )]);
-        let mut device = Device::from_transport(transport as Arc<_>);
+        let mut device = transport.open_device();
         device.set_sample_type(SampleType::Raw).expect("set type");
         device.start_rx(|_| true).expect("start_rx");
 
@@ -843,7 +893,6 @@ mod tests {
     #[test]
     fn unrecoverable_error_stops_stream() {
         use crate::commands::SampleType;
-        use crate::device::Device;
         use crate::transport::mock::{BulkRead, MockTransport};
 
         // A halted endpoint (Stall) or a bad argument (InvalidArgument)
@@ -857,7 +906,7 @@ mod tests {
         ] {
             let transport = Arc::new(MockTransport::default());
             transport.script_bulk(vec![BulkRead::Fail(status)]);
-            let mut device = Device::from_transport(transport as Arc<_>);
+            let mut device = transport.open_device();
             device.set_sample_type(SampleType::Raw).expect("set type");
             device.start_rx(|_| true).expect("start_rx");
 
@@ -876,7 +925,6 @@ mod tests {
     #[test]
     fn start_rx_clears_halt_between_receiver_modes() {
         use crate::commands::SampleType;
-        use crate::device::Device;
         use crate::transport::mock::{BulkRead, MockTransport, wire};
 
         // C airspy_start_rx order: receiver OFF -> clear_halt -> receiver
@@ -885,7 +933,7 @@ mod tests {
         // the reader.
         let transport = Arc::new(MockTransport::default());
         transport.script_bulk(vec![BulkRead::Fill(0x11), BulkRead::WaitForStop]);
-        let mut device = Device::from_transport(Arc::clone(&transport) as Arc<_>);
+        let mut device = transport.open_device();
         device.set_sample_type(SampleType::Raw).expect("set type");
         device.start_rx(|_| true).expect("start_rx");
         device.stop_rx().expect("stop");
@@ -907,6 +955,134 @@ mod tests {
         );
     }
 
+    #[test]
+    fn failed_packing_setup_must_recover_before_rx() {
+        use crate::transport::mock::{BulkRead, MockTransport, wire};
+        use nusb::transfer::TransferError;
+
+        let transport = Arc::new(MockTransport::default());
+        transport.script_reads(vec![
+            Err(TransferError::Stall), // rate table unavailable
+            Err(TransferError::Fault), // initial packing setup
+            Ok(vec![]),                // no status on first retry
+            Ok(vec![0]),
+        ]);
+        let mut device = Device::from_transport(transport.clone());
+        transport.take_recorded();
+        assert!(matches!(
+            device.start_rx(|_| true),
+            Err(Error::TransferLengthMismatch {
+                expected: 1,
+                actual: 0
+            })
+        ));
+        assert!(!device.is_streaming());
+        let calls = transport.take_recorded();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(
+            (calls[0].request, calls[0].value),
+            (wire::RECEIVER_MODE, wire::RECEIVER_MODE_OFF)
+        );
+        assert_eq!((calls[1].request, calls[1].index), (wire::SET_PACKING, 0));
+
+        transport.script_bulk(vec![BulkRead::WaitForStop]);
+        device.start_rx(|_| true).expect("retry succeeded");
+        device.stop_rx().expect("stop");
+        let calls = transport.take_recorded();
+        assert_eq!((calls[1].request, calls[1].index), (wire::SET_PACKING, 0));
+        assert_eq!(
+            (calls[3].request, calls[3].value),
+            (wire::RECEIVER_MODE, wire::RECEIVER_MODE_RX)
+        );
+    }
+
+    #[test]
+    fn legacy_firmware_without_packing_can_still_stream() {
+        use crate::transport::mock::{BulkRead, MockTransport};
+        use nusb::transfer::TransferError;
+
+        let transport = Arc::new(MockTransport::default());
+        transport.script_reads(vec![Err(TransferError::Stall); 2]);
+        let mut device = Device::from_transport(transport.clone());
+        transport.script_bulk(vec![BulkRead::WaitForStop]);
+        device.start_rx(|_| true).expect("unpacked stream");
+        device.stop_rx().expect("stop");
+        transport.script_reads(vec![Err(TransferError::Stall)]);
+        assert!(matches!(
+            device.set_packing(true),
+            Err(Error::Transfer(TransferError::Stall))
+        ));
+        transport.script_bulk(vec![BulkRead::WaitForStop]);
+        device
+            .start_rx(|_| true)
+            .expect("unpacked mode still works");
+        device.stop_rx().expect("stop");
+    }
+
+    #[test]
+    fn failed_rx_enable_attempts_off_and_preserves_original_error() {
+        use crate::transport::mock::{MockTransport, wire};
+        use nusb::transfer::TransferError;
+        let transport = Arc::new(MockTransport::default());
+        let mut device = transport.open_device();
+        transport.take_recorded();
+        transport.script_writes(vec![
+            Ok(vec![]),
+            Err(TransferError::Fault),
+            Err(TransferError::Disconnected),
+        ]);
+        assert!(matches!(
+            device.start_rx(|_| true),
+            Err(Error::Transfer(TransferError::Fault))
+        ));
+        assert!(!device.is_streaming());
+        let calls = transport.take_recorded();
+        assert_eq!(calls.len(), 4);
+        assert_eq!(
+            (calls[3].request, calls[3].value),
+            (wire::RECEIVER_MODE, wire::RECEIVER_MODE_OFF)
+        );
+    }
+
+    #[test]
+    fn receiver_off_is_retried_on_failure_and_shared_on_success() {
+        use crate::transport::mock::MockTransport;
+        use nusb::transfer::TransferError;
+        let transport = MockTransport::default();
+        transport.script_writes(vec![Err(TransferError::Fault), Ok(vec![])]);
+        let shared = StreamShared::new(make_queue());
+        assert!(shared.stop_receiver(&transport).is_err());
+        shared.stop_receiver(&transport).expect("retry");
+        shared.stop_receiver(&transport).expect("already off");
+        assert_eq!(transport.take_recorded().len(), 2);
+    }
+
+    #[test]
+    fn automatic_stop_turns_receiver_off_before_device_drop() {
+        use crate::transport::mock::{BulkRead, MockTransport, wire};
+        use nusb::transfer::TransferError;
+
+        for event in [BulkRead::Fail(TransferError::Stall), BulkRead::Fill(0xAB)] {
+            let transport = Arc::new(MockTransport::default());
+            transport.script_bulk(vec![event, BulkRead::WaitForStop]);
+            let mut device = transport.open_device();
+            device.set_sample_type(SampleType::Raw).expect("type");
+            transport.take_recorded();
+            device.start_rx(|_| false).expect("start");
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while device.is_streaming() && std::time::Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            device.reap_finished_workers().expect("automatic stop");
+            let calls = transport.take_recorded();
+            assert_eq!(calls.len(), 4, "OFF, clear halt, RX, automatic OFF");
+            assert_eq!(
+                (calls[3].request, calls[3].value),
+                (wire::RECEIVER_MODE, wire::RECEIVER_MODE_OFF)
+            );
+        }
+    }
+
     /// Run through a complete failure streak. The callback must be
     /// released before the sentinel block, then a new session must work.
     fn assert_retry_limit(mut script: Vec<crate::transport::mock::BulkRead>) {
@@ -924,7 +1100,7 @@ mod tests {
             .count();
         script.push(BulkRead::Fill(0xAB));
         transport.script_bulk(script);
-        let mut device = Device::from_transport(Arc::clone(&transport) as Arc<_>);
+        let mut device = transport.open_device();
         device.set_sample_type(SampleType::Raw).expect("set type");
         let (tx, rx) = mpsc::channel();
         device
@@ -1065,7 +1241,7 @@ mod tests {
         script.push(BulkRead::Fill(0xCD));
         script.push(BulkRead::WaitForStop);
         transport.script_bulk(script);
-        let mut device = Device::from_transport(transport as Arc<_>);
+        let mut device = transport.open_device();
         device.set_sample_type(SampleType::Raw).expect("set type");
         let (tx, rx) = mpsc::channel();
         device
@@ -1090,7 +1266,6 @@ mod tests {
     #[test]
     fn transient_error_does_not_stop_stream() {
         use crate::commands::SampleType;
-        use crate::device::Device;
         use crate::transport::mock::{BulkRead, MockTransport};
         use std::sync::mpsc;
 
@@ -1104,7 +1279,7 @@ mod tests {
             BulkRead::Fill(0xCD),
             BulkRead::WaitForStop,
         ]);
-        let mut device = Device::from_transport(Arc::clone(&transport) as Arc<_>);
+        let mut device = transport.open_device();
         device.set_sample_type(SampleType::Raw).expect("set type");
 
         let (tx, rx) = mpsc::channel();
@@ -1141,7 +1316,6 @@ mod tests {
         // against a deliberately slow consumer and prove the stream
         // keeps delivering and stays alive under the backpressure.
         use crate::commands::SampleType;
-        use crate::device::Device;
         use crate::transport::mock::{BulkRead, MockTransport};
         use std::sync::mpsc;
 
@@ -1151,7 +1325,7 @@ mod tests {
         let mut fills = vec![BulkRead::Fill(0x5A); 40];
         fills.push(BulkRead::WaitForStop);
         transport.script_bulk(fills);
-        let mut device = Device::from_transport(Arc::clone(&transport) as Arc<_>);
+        let mut device = transport.open_device();
         device.set_sample_type(SampleType::Raw).expect("set type");
 
         let (tx, rx) = mpsc::channel();
@@ -1186,13 +1360,12 @@ mod tests {
     #[test]
     fn short_bulk_read_delivers_nothing_but_keeps_streaming() {
         use crate::commands::SampleType;
-        use crate::device::Device;
         use crate::transport::mock::{BulkRead, MockTransport};
         use std::sync::mpsc;
 
         let transport = Arc::new(MockTransport::default());
         transport.script_bulk(vec![BulkRead::Short(100), BulkRead::WaitForStop]);
-        let mut device = Device::from_transport(transport as Arc<_>);
+        let mut device = transport.open_device();
         device.set_sample_type(SampleType::Raw).expect("set type");
 
         let (tx, rx) = mpsc::channel::<()>();

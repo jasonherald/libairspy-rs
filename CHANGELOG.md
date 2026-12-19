@@ -16,6 +16,13 @@ by crates.io publishes of `libairspy-rs`.
 
 ### Fixed
 
+- **Restore unpacked samples when reopening an Airspy** ([#73](https://github.com/jasonherald/libairspy-rs/issues/73)).
+  An R2 can retain packing after an application exits. The next capture
+  could look like broadband noise even at the expected sample rate.
+  Both open paths now disable packing as the C driver does. If the
+  request fails transiently, RX retries before selecting a buffer size.
+  The reader also requests receiver OFF after a terminal USB error or
+  callback exit, even when the caller keeps the device open.
 - **RX stops if the USB endpoint goes silent** ([#72](https://github.com/jasonherald/libairspy-rs/issues/72)).
   Each 500 ms wait without a completion now counts toward the same 64
   retries as short reads and transient USB errors. A full transfer resets
