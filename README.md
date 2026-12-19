@@ -85,6 +85,32 @@ cargo test -p libairspy-rs --test device --release -- --ignored --test-threads=1
 cargo test -p airspy-tools --bin airspy_rx --release -- --ignored --test-threads=1
 ```
 
+## Backing up and updating firmware
+
+**A failed or interrupted update can leave the radio unable to boot.**
+Close radio applications, connect only the intended Airspy and check its
+serial with `airspy_info`. Pass that serial to `airspy_spiflash` with `-s`
+and a `0x` prefix for hexadecimal values.
+
+1. Save two full reads with `-r <new-file> -l 0x100000`. Use a different
+   unused filename each time. Check that both files are 1,048,576 bytes
+   and compare them byte for byte. Keep the matching backups with the
+   serial number so you retain the board's calibration.
+2. Obtain the complete raw `airspy_rom_to_ram.bin` for your hardware from
+   the [Airspy firmware releases](https://github.com/airspy/airspyone_firmware/releases).
+   Check its source and integrity independently. The tool checks size,
+   stack pointer and reset vector. A truncated or incorrect image can
+   still pass those checks.
+3. Use `-w` only for a firmware replacement starting at zero, up to 65,536
+   bytes. Archives, fragments and full flash backups are unsuitable.
+   `-l` applies only to reads. **`--force` authorizes immediate erasure**
+   of the entire first 64 KiB, including any bytes beyond the image.
+   The tool prints the opened board's serial and both ranges before
+   erasing. There is no second prompt.
+4. Keep power and USB connected throughout. Before reconnecting the
+   radio, read the programmed range into a new file and compare it with
+   the image. The tool does not yet verify writes automatically.
+
 ## Contributing
 
 Protected `main`; all changes land via feature-branch pull requests,

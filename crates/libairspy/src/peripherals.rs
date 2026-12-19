@@ -103,10 +103,13 @@ impl Device {
         self.in_byte(Command::GpiodirRead, port_pin(port, pin))
     }
 
-    /// Erase the entire SPI flash (`airspy_spiflash_erase`).
+    /// Request a firmware erase (`airspy_spiflash_erase`).
     ///
-    /// **Destructive**: this wipes the firmware image; only meaningful
-    /// as part of a firmware-update flow with a new image ready.
+    /// **Destructive.** The command carries no address or length. The
+    /// [Airspy rc10-6 firmware](https://github.com/airspy/airspyone_firmware/blob/v1.0.0-rc10-6/airspy_m0/airspy_usb_req.c#L217-L227)
+    /// erases the first 64 KiB, including any bytes beyond the image.
+    /// Confirm the installed firmware's behavior and prepare the complete
+    /// replacement image and a backup before issuing this command.
     pub fn spiflash_erase(&self) -> Result<()> {
         self.out_setter(Command::SpiflashErase, NO_WVALUE, NO_WINDEX, &[])
     }

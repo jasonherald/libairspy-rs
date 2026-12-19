@@ -11,6 +11,10 @@ by crates.io publishes of `libairspy-rs`.
 
 ### Fixed
 
+- `airspy_spiflash` now restricts firmware replacements to address zero
+  and the first 64 KiB. It checks the image layout and displays the
+  target serial, erase range and program range before erasing. Reads
+  still cover the full 1 MiB ([#93](https://github.com/jasonherald/libairspy-rs/issues/93)).
 - Ordinary tests and coverage runs use simulated device discovery. USB
   enumeration and receiver setup are confined to opt-in hardware tests
   ([#98](https://github.com/jasonherald/libairspy-rs/issues/98)).

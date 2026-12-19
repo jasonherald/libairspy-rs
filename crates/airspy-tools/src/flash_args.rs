@@ -24,8 +24,13 @@ fn parse_flash_u32(s: &str) -> Result<u32, crate::ParseU64Error> {
 /// firmware flash).
 pub fn flash_command() -> clap::Command {
     clap::Command::new("airspy_spiflash")
-        .about("Read and write the Airspy SPI flash")
+        .about("Read Airspy SPI flash or replace the firmware in the first 64 KiB")
         .disable_help_flag(true)
+        .group(
+            clap::ArgGroup::new("operation")
+                .args(["read", "write"])
+                .required(true),
+        )
         .args(range_args())
         .args(control_args())
 }
@@ -40,13 +45,14 @@ fn range_args() -> Vec<clap::Arg> {
             .long("address")
             .value_name("n")
             .value_parser(parse_flash_u32)
-            .help("starting address (default: 0)"),
+            .help("Starting address (default 0, only 0 allowed for writes)"),
         clap::Arg::new("length")
             .short('l')
             .long("length")
             .value_name("n")
             .value_parser(parse_flash_u32)
-            .help("number of bytes to read (default: 0)"),
+            .conflicts_with("write")
+            .help("Number of bytes to read (read only)"),
         clap::Arg::new("read")
             .short('r')
             .long("read")
@@ -56,7 +62,8 @@ fn range_args() -> Vec<clap::Arg> {
             .short('w')
             .long("write")
             .value_name("filename")
-            .help("Write data from file"),
+            .requires("force")
+            .help("Replace firmware with a complete raw Airspy image (up to 64 KiB, requires --force)"),
     ]
 }
 
@@ -71,6 +78,6 @@ fn control_args() -> Vec<clap::Arg> {
         clap::Arg::new("force")
             .long("force")
             .action(clap::ArgAction::SetTrue)
-            .help("confirm flash writes (-w) — they erase and rewrite the firmware"),
+            .help("Confirm erasing the entire first 64 KiB, including any bytes after the image"),
     ]
 }
