@@ -9,11 +9,12 @@
 //! # Before writing or erasing
 //!
 //! Back up the radio and keep exclusive access to the [`Device`] for the
-//! entire erase, program and readback sequence. After RX, call
-//! [`Device::stop_rx`] and check its result, even if the callback stopped
-//! or [`Device::is_streaming`] is false. Writes and erases return
-//! [`Error::Busy`] while the device still owns RX workers or the last
-//! receiver OFF failed. Retry [`Device::stop_rx`] to confirm shutdown.
+//! entire erase, program and readback sequence. Call [`Device::stop_rx`]
+//! and check its result **on each new handle** and again after RX, even
+//! when [`Device::is_streaming`] is false. Opening a device cannot confirm
+//! that a previous process switched the receiver off. Writes and erases
+//! return [`Error::Busy`] until OFF succeeds and RX workers are joined.
+//! If OFF fails, retry [`Device::stop_rx`] before programming.
 //! Flash reads remain available during RX.
 //!
 //! Only one flash request can run at a time on a given handle. After
@@ -101,7 +102,7 @@ impl Device {
     fn flash_out(&self, command: Command, value: u16, index: u16, data: &[u8]) -> Result<()> {
         // RX transitions require &mut self. Workers can clear the running
         // flag concurrently, but only the owner can join and remove them.
-        if self.stream_workers().is_some() || self.rx_stop_failed {
+        if self.stream_workers().is_some() || !self.rx_off_confirmed {
             return Err(Error::Busy);
         }
         let _guard = self.try_lock_flash()?;

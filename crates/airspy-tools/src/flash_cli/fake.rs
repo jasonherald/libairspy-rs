@@ -35,6 +35,7 @@ pub(super) fn image(len: usize) -> Vec<u8> {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Fault {
+    ReceiverOff,
     Erase,
     Write(u32),
     ShortRead(u32),
@@ -50,6 +51,7 @@ pub(super) enum Step {
 }
 
 pub(super) struct FakeFlash {
+    pub rx_off: bool,
     pub on_step: Box<dyn FnMut(Step)>,
     pub erases: usize,
     pub writes: Vec<(u32, usize)>,
@@ -62,6 +64,7 @@ pub(super) struct FakeFlash {
 impl FakeFlash {
     pub fn new() -> Self {
         Self {
+            rx_off: false,
             on_step: Box::new(|_| {}),
             erases: 0,
             writes: Vec::new(),
@@ -74,7 +77,16 @@ impl FakeFlash {
 }
 
 impl Flash for &mut FakeFlash {
+    fn confirm_rx_off(&mut self) -> libairspy_rs::Result<()> {
+        if self.fault == Some(Fault::ReceiverOff) {
+            return Err(Error::Other);
+        }
+        self.rx_off = true;
+        Ok(())
+    }
+
     fn erase(&mut self, target: Target) -> libairspy_rs::Result<()> {
+        assert!(self.rx_off, "erase without confirmed receiver OFF");
         self.erases += 1;
         assert_eq!(self.erases, 1, "unexpected erase retry");
         if self.fault == Some(Fault::Erase) {

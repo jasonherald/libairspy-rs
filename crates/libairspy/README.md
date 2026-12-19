@@ -39,14 +39,14 @@ Numbered erases are limited to sectors 2 through 13 on supported firmware.
 Sector 2 holds calibration. Back up the radio before programming and
 verify writes by reading the bytes back.
 
-If you used RX, call `device.stop_rx()?` before writing or erasing, even
-after an automatic stop. Keep exclusive access to the handle throughout
-programming and verification.
+Call `device.stop_rx()?` before writing or erasing on each new handle
+and again after RX, even after an automatic stop. Keep exclusive access
+to the handle throughout programming and verification.
 
 Version 0.3.1 leaves these checks to the caller. The development branch
 adds [range validation and a chunked read example](https://github.com/jasonherald/libairspy-rs/blob/main/crates/libairspy/src/spiflash.rs)
 and returns `Error::Busy` for overlapping flash requests or attempts to
-modify flash before RX shutdown completes.
+modify flash before the driver confirms RX shutdown.
 
 ## License
 

@@ -24,7 +24,24 @@ fn invalid_lengths_never_erase() {
     ] {
         let mut flash = FakeFlash::new();
         assert!(replace(&mut flash, target, &vec![0; size], || Ok(())).is_err());
+        assert!(!flash.rx_off);
         assert_eq!(flash.erases, 0);
+    }
+}
+
+#[test]
+fn receiver_off_failure_prevents_either_erase() {
+    for (target, data) in [
+        (Target::Firmware, image(IMAGE_LEN)),
+        (Target::Calibration, record().to_vec()),
+    ] {
+        let mut flash = FakeFlash::new();
+        flash.fault = Some(Fault::ReceiverOff);
+        let error = replace(&mut flash, target, &data, || Ok(())).expect_err("OFF failed");
+        assert!(error.contains("cannot confirm receiver OFF"));
+        assert_eq!(flash.erases, 0);
+        assert_eq!(flash.writes, []);
+        assert_eq!(flash.reads, []);
     }
 }
 

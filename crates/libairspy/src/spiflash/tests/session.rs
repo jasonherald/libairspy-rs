@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use nusb::transfer::TransferError;
 
+use super::idle_device;
 use crate::commands::SampleType;
 use crate::control::tests::mock_device;
 use crate::transport::mock::{BulkRead, wire};
@@ -16,6 +17,33 @@ fn assert_mutations_busy(device: &Device) {
     assert!(matches!(device.spiflash_erase(), Err(Error::Busy)));
     assert!(matches!(device.spiflash_erase_sector(2), Err(Error::Busy)));
     assert!(matches!(device.spiflash_write(0, &[1]), Err(Error::Busy)));
+}
+
+#[test]
+fn newly_opened_handle_needs_its_own_successful_off_before_mutation() {
+    let (transport, mut device) = mock_device();
+    assert_mutations_busy(&device);
+    assert_eq!(transport.take_recorded(), []);
+    transport.script_writes(vec![Err(TransferError::Fault)]);
+    assert!(device.stop_rx().is_err());
+    assert_mutations_busy(&device);
+    device.stop_rx().expect("confirm OFF");
+    device.spiflash_erase().expect("idle");
+    let calls = transport.take_recorded();
+    assert_eq!(calls.len(), 3);
+    for off in &calls[..2] {
+        assert_eq!(
+            (off.request, off.value),
+            (wire::RECEIVER_MODE, wire::RECEIVER_MODE_OFF)
+        );
+    }
+    assert_eq!(calls[2].request, wire::SPIFLASH_ERASE);
+
+    drop(device);
+    let reopened = transport.open_device();
+    transport.take_recorded();
+    assert_mutations_busy(&reopened);
+    assert_eq!(transport.take_recorded(), []);
 }
 
 #[test]
@@ -134,7 +162,7 @@ fn failed_rx_enable_requires_successful_rollback_or_stop() {
 
 #[test]
 fn flash_transfer_errors_release_the_device_for_another_request() {
-    let (transport, device) = mock_device();
+    let (transport, device) = idle_device();
     transport.script_writes(vec![Err(TransferError::Fault)]);
     assert!(matches!(
         device.spiflash_write(0, &[1]),
@@ -151,7 +179,7 @@ fn flash_transfer_errors_release_the_device_for_another_request() {
 
 #[test]
 fn poisoned_flash_lock_fails_closed() {
-    let (transport, device) = mock_device();
+    let (transport, device) = idle_device();
     let lock = &device.flash_lock;
     let result = std::panic::catch_unwind(|| {
         let _guard = lock.lock().expect("initial lock");
@@ -176,8 +204,8 @@ fn only_one_flash_request_per_device_can_reach_usb_at_a_time() {
         (wire::SPIFLASH_READ, |d| d.spiflash_read(0, &mut [0])),
     ];
     for (request, operation) in operations {
-        let (transport, device) = mock_device();
-        let (_, other) = mock_device();
+        let (transport, device) = idle_device();
+        let (_, other) = idle_device();
         transport.script_reads(vec![Ok(vec![1])]);
         std::thread::scope(|scope| {
             let (entered, resume) = transport.pause_next_control();

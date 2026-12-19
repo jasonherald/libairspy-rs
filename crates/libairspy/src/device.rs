@@ -176,8 +176,9 @@ pub struct Device {
     handle: Arc<dyn UsbTransport>,
     supported_samplerates: Vec<u32>,
     workers: Option<StreamWorkers>,
-    /// A failed OFF can leave the receiver active even without workers.
-    pub(crate) rx_stop_failed: bool,
+    /// Opening a handle cannot rule out RX left on by a previous process.
+    /// Only an acknowledged OFF and completed teardown establish idle RX.
+    pub(crate) rx_off_confirmed: bool,
     /// Serialize flash requests from callers sharing this handle.
     pub(crate) flash_lock: Mutex<()>,
     sample_type: SampleType,
@@ -246,7 +247,7 @@ impl Device {
             handle,
             supported_samplerates: Vec::new(),
             workers: None,
-            rx_stop_failed: false,
+            rx_off_confirmed: false,
             flash_lock: Mutex::new(()),
             sample_type: SampleType::Float32Iq,
             packing_enabled: None,

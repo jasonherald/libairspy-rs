@@ -331,6 +331,27 @@ pub(crate) struct StreamWorkers {
     consumer: Option<JoinHandle<()>>,
 }
 
+/// Allow tests to fail either spawn without exhausting system resources.
+trait WorkerSpawner {
+    fn spawn(
+        &self,
+        name: &str,
+        run: impl FnOnce() + Send + 'static,
+    ) -> std::io::Result<JoinHandle<()>>;
+}
+
+struct SystemThreads;
+
+impl WorkerSpawner for SystemThreads {
+    fn spawn(
+        &self,
+        name: &str,
+        run: impl FnOnce() + Send + 'static,
+    ) -> std::io::Result<JoinHandle<()>> {
+        std::thread::Builder::new().name(name.into()).spawn(run)
+    }
+}
+
 /// `airspy_set_receiver_mode` sends the mode in wValue and no payload.
 /// Both the owning Device and the reader can end an RX session.
 fn set_receiver_mode(handle: &dyn UsbTransport, mode: ReceiverMode) -> Result<()> {
@@ -371,9 +392,18 @@ impl Device {
         &mut self,
         callback: impl FnMut(Transfer<'_>) -> bool + Send + 'static,
     ) -> Result<()> {
+        self.start_rx_with(callback, &SystemThreads)
+    }
+
+    fn start_rx_with(
+        &mut self,
+        callback: impl FnMut(Transfer<'_>) -> bool + Send + 'static,
+        threads: &impl WorkerSpawner,
+    ) -> Result<()> {
         let packing_enabled = self.prepare_receiver()?;
+        self.rx_off_confirmed = false;
         let workers = set_receiver_mode(self.usb_handle(), ReceiverMode::Rx)
-            .and_then(|()| self.spawn_workers(callback, packing_enabled))
+            .and_then(|()| self.spawn_workers(callback, packing_enabled, threads))
             .inspect_err(|_| {
                 // RX may be on even if the status stage or a thread spawn
                 // failed. Record the OFF result and keep the original error.
@@ -407,6 +437,7 @@ impl Device {
         &self,
         callback: impl FnMut(Transfer<'_>) -> bool + Send + 'static,
         packing_enabled: bool,
+        threads: &impl WorkerSpawner,
     ) -> Result<StreamWorkers> {
         let sample_type = self.sample_type();
         let shared = Arc::new(StreamShared::new(SampleQueue::for_streaming(
@@ -416,26 +447,25 @@ impl Device {
 
         let consumer_shared = Arc::clone(&shared);
         let mut cb = callback;
-        let consumer = std::thread::Builder::new()
-            .name("airspy-consumer".into())
-            .spawn(move || run_consumer(&consumer_shared, sample_type, packing_enabled, &mut cb))
+        let consumer = threads
+            .spawn("airspy-consumer", move || {
+                run_consumer(&consumer_shared, sample_type, packing_enabled, &mut cb);
+            })
             .map_err(|_| Error::Thread)?;
 
         let reader_shared = Arc::clone(&shared);
         let reader_handle = self.usb_handle_arc();
         let buffer_size = buffer_size_for(packing_enabled);
-        let spawn_result = std::thread::Builder::new()
-            .name("airspy-reader".into())
-            .spawn(move || {
-                reader_handle.run_bulk_stream(BULK_ENDPOINT, &reader_shared, buffer_size);
-                // A terminal transfer error or a callback returning false
-                // can end RX long before the caller stops or drops Device.
-                if !reader_shared.stop_requested.load(Ordering::SeqCst)
-                    && let Err(err) = reader_shared.stop_receiver(reader_handle.as_ref())
-                {
-                    tracing::warn!(?err, "could not switch receiver off after stream ended");
-                }
-            });
+        let spawn_result = threads.spawn("airspy-reader", move || {
+            reader_handle.run_bulk_stream(BULK_ENDPOINT, &reader_shared, buffer_size);
+            // A terminal transfer error or a callback returning false
+            // can end RX long before the caller stops or drops Device.
+            if !reader_shared.stop_requested.load(Ordering::SeqCst)
+                && let Err(err) = reader_shared.stop_receiver(reader_handle.as_ref())
+            {
+                tracing::warn!(?err, "could not switch receiver off after stream ended");
+            }
+        });
         let Ok(reader) = spawn_result else {
             // Don't orphan the already-running consumer.
             shared.streaming.store(false, Ordering::SeqCst);
@@ -477,11 +507,11 @@ impl Device {
     /// An automatic stop may already have switched the receiver off.
     /// Retry a failed OFF here. As in C, a call with no workers still
     /// sends OFF to recover a receiver left in RX by a failed start.
-    /// After an automatic stop or an OFF error, call this successfully
-    /// before attempting a flash write or erase.
+    /// Call this successfully before the first flash write or erase on
+    /// a new handle and again after RX, even after an automatic stop.
     pub fn stop_rx(&mut self) -> Result<()> {
         let result = self.stop_and_join();
-        self.rx_stop_failed = result.is_err();
+        self.rx_off_confirmed = result.is_ok();
         result
     }
 
@@ -1116,6 +1146,62 @@ mod tests {
             .start_rx(|_| true)
             .expect("unpacked mode still works");
         device.stop_rx().expect("stop");
+    }
+
+    #[test]
+    fn worker_start_failures_preserve_the_error_and_require_confirmed_off() {
+        use crate::control::tests::mock_device;
+        use crate::transport::mock::wire;
+        use nusb::transfer::TransferError;
+
+        struct FailSpawn(&'static str);
+
+        impl WorkerSpawner for FailSpawn {
+            fn spawn(
+                &self,
+                name: &str,
+                run: impl FnOnce() + Send + 'static,
+            ) -> std::io::Result<JoinHandle<()>> {
+                if name == self.0 {
+                    return Err(std::io::Error::other("scripted thread creation failure"));
+                }
+                SystemThreads.spawn(name, run)
+            }
+        }
+
+        for worker in ["airspy-consumer", "airspy-reader"] {
+            for rollback in [Ok(vec![]), Err(TransferError::Fault)] {
+                let failed = rollback.is_err();
+                let (transport, mut device) = mock_device();
+                transport.script_writes(vec![Ok(vec![]), Ok(vec![]), rollback]);
+                // When reader creation fails, the consumer must have
+                // exited and released its callback before start returns.
+                let owner = Arc::new(());
+                let held = Arc::clone(&owner);
+                let start = device.start_rx_with(
+                    move |_| {
+                        let _ = &held;
+                        true
+                    },
+                    &FailSpawn(worker),
+                );
+                assert!(matches!(start, Err(Error::Thread)));
+                assert!(device.stream_workers().is_none());
+                assert_eq!(Arc::strong_count(&owner), 1);
+                let calls = transport.take_recorded();
+                assert_eq!(calls.len(), 4);
+                assert_eq!(
+                    (calls[3].request, calls[3].value),
+                    (wire::RECEIVER_MODE, wire::RECEIVER_MODE_OFF)
+                );
+                if failed {
+                    assert!(matches!(device.spiflash_erase(), Err(Error::Busy)));
+                    assert_eq!(transport.take_recorded(), []);
+                    device.stop_rx().expect("retry OFF");
+                }
+                device.spiflash_erase().expect("confirmed OFF");
+            }
+        }
     }
 
     #[test]

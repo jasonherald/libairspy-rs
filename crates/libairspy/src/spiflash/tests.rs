@@ -5,9 +5,20 @@ use nusb::transfer::TransferError;
 
 mod session;
 
+/// Establish an idle receiver for tests of individual flash requests.
+fn idle_device() -> (
+    std::sync::Arc<crate::transport::mock::MockTransport>,
+    Device,
+) {
+    let (transport, mut device) = mock_device();
+    device.stop_rx().expect("confirm receiver OFF");
+    transport.take_recorded();
+    (transport, device)
+}
+
 #[test]
 fn spiflash_erase_variants() {
-    let (transport, device) = mock_device();
+    let (transport, device) = idle_device();
     device.spiflash_erase().expect("erase");
     device.spiflash_erase_sector(5).expect("sector");
     let calls = transport.take_recorded();
@@ -25,7 +36,7 @@ fn spiflash_erase_variants() {
 
 #[test]
 fn spiflash_write_splits_address_and_validates() {
-    let (transport, device) = mock_device();
+    let (transport, device) = idle_device();
     device.spiflash_write(0x0A_BCDE, &[1, 2, 3]).expect("write");
     let calls = transport.take_recorded();
     assert_eq!(calls.len(), 1);
@@ -135,7 +146,7 @@ fn invalid_reads_and_writes_never_reach_usb() {
 
 #[test]
 fn last_byte_final_page_and_unaligned_page_each_use_one_request() {
-    let (transport, device) = mock_device();
+    let (transport, device) = idle_device();
     // The reference firmware handles an unaligned start inside
     // w25q80bv_program. The limit is the USB payload, even across pages.
     for (address, size, value, index) in [
@@ -163,7 +174,7 @@ fn last_byte_final_page_and_unaligned_page_each_use_one_request() {
 
 #[test]
 fn sector_erase_obeys_both_inclusive_firmware_limits() {
-    let (transport, device) = mock_device();
+    let (transport, device) = idle_device();
     // MIN_SECTOR and MAX_SECTOR in usb_vendor_request_erase_sector_spiflash.
     for sector in [0, 1, 14, 15, u16::MAX] {
         assert!(matches!(
@@ -184,7 +195,7 @@ fn sector_erase_obeys_both_inclusive_firmware_limits() {
 
 #[test]
 fn unsupported_sector_command_does_not_fall_back_to_firmware_erase() {
-    let (transport, device) = mock_device();
+    let (transport, device) = idle_device();
     transport.script_writes(vec![Err(TransferError::Stall)]);
     assert!(matches!(
         device.spiflash_erase_sector(2),
@@ -197,7 +208,7 @@ fn unsupported_sector_command_does_not_fall_back_to_firmware_erase() {
 
 #[test]
 fn short_flash_transfers_remain_errors_without_retries() {
-    let (transport, device) = mock_device();
+    let (transport, device) = idle_device();
     transport.script_reads(vec![Ok(vec![1])]);
     transport.script_writes(vec![Ok(vec![1])]);
     let mut buf = [0; 2];
