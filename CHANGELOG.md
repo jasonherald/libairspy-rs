@@ -23,6 +23,11 @@ by crates.io publishes of `libairspy-rs`.
 
 ### Fixed
 
+- `airspy_spiflash -r` preserves existing backups on USB or file errors.
+  It saves the complete range to a temporary file in the destination
+  directory before publishing it. Replacing a regular file requires
+  `--overwrite`. The firmware confirmation flag `--force` is rejected for
+  reads ([#97](https://github.com/jasonherald/libairspy-rs/issues/97)).
 - Both flash writers flush the plan before erase and protect programming
   and verification from closed pipes and Ctrl+C. On Unix this includes
   SIGTERM and SIGHUP ([#106](https://github.com/jasonherald/libairspy-rs/issues/106)).

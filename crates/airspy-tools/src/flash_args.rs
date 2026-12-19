@@ -86,7 +86,7 @@ fn range_args() -> Vec<clap::Arg> {
             .short('r')
             .long("read")
             .value_name("filename")
-            .help("Read data into file (SPIFI@0x80000000)"),
+            .help("Save flash to a new backup file (use --overwrite to replace an existing file)"),
         clap::Arg::new("write")
             .short('w')
             .long("write")
@@ -96,16 +96,22 @@ fn range_args() -> Vec<clap::Arg> {
     ]
 }
 
-/// `-s`, `--help`, and the `--force` confirmation deviation.
+/// `-s`, `--help` and separate confirmation for file and flash replacement.
 fn control_args() -> Vec<clap::Arg> {
     vec![
         flash_serial_arg(),
+        clap::Arg::new("overwrite")
+            .long("overwrite")
+            .conflicts_with("write")
+            .action(clap::ArgAction::SetTrue)
+            .help("Allow -r to replace a regular file after the complete backup has been saved"),
         clap::Arg::new("help")
             .long("help")
             .action(clap::ArgAction::Help)
             .help("Print help"),
         clap::Arg::new("force")
             .long("force")
+            .conflicts_with("read")
             .action(clap::ArgAction::SetTrue)
             .help("Confirm erasing the entire first 64 KiB, including any bytes after the image"),
     ]

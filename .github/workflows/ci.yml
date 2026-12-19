@@ -182,11 +182,14 @@ jobs:
       - name: Test (lib only — no hardware)
         env:
           VCPKGRS_DYNAMIC: 0
-        # `--lib` excludes integration tests in `tests/` (those are
-        # all `#[ignore]`-gated and need real hardware anyway). Doc
-        # tests run via `--doc` separately so any platform-specific
-        # codegen quirks surface in their own step.
+        # Exclude the driver's opt-in hardware suite. Run the offline
+        # backup CLI tests separately so they also exercise the binary.
         run: cargo test --workspace --lib --all-features --locked
+
+      - name: Test flash backup CLI (no hardware)
+        env:
+          VCPKGRS_DYNAMIC: 0
+        run: cargo test -p airspy-tools --test flash_backup --all-features --locked
 
       - name: Doctests (all features)
         env:

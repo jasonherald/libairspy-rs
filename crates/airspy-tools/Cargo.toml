@@ -14,9 +14,7 @@ clap.workspace = true
 jiff.workspace = true
 ctrlc.workspace = true
 libc.workspace = true
-
-[dev-dependencies]
-tempfile = "3"
+tempfile.workspace = true
 
 [lints]
 workspace = true
