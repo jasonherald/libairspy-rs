@@ -164,6 +164,21 @@ mod tests {
 
     #[test]
     #[ignore = "requires Airspy hardware"]
+    fn open_with_unknown_serial_reports_not_found() {
+        let serials = list_devices().expect("list_devices");
+        assert!(!serials.is_empty(), "no Airspy enumerated");
+        // Zero selects the first device, so use a missing nonzero serial.
+        let unknown = (1..=u64::MAX)
+            .find(|serial| !serials.contains(serial))
+            .expect("a serial absent from the attached devices");
+        assert!(matches!(
+            Device::open_serial(unknown),
+            Err(libairspy_rs::Error::NotFound)
+        ));
+    }
+
+    #[test]
+    #[ignore = "requires Airspy hardware"]
     fn identity_reads_match_an_airspy() {
         let device = Device::open().expect("open");
         let board_id = device.board_id().expect("board_id");
