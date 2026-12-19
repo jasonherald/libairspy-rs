@@ -37,21 +37,73 @@ fn read_calibration(device: &Device) -> Result<(), ()> {
 
 fn main() -> ExitCode {
     let matches = calib_command().get_matches();
+    run(
+        &matches,
+        || {
+            airspy_tools::reset_sigpipe();
+            let device = open_flash_reader(&matches).ok_or(())?;
+            read_calibration(&device)
+        },
+        || write_calibration(&matches),
+        &mut std::io::stderr(),
+    )
+}
+
+fn run(
+    matches: &clap::ArgMatches,
+    read: impl FnOnce() -> Result<(), ()>,
+    write: impl FnOnce() -> Result<(), String>,
+    errors: &mut impl Write,
+) -> ExitCode {
     if matches.get_flag("read") {
-        airspy_tools::reset_sigpipe();
-        let Some(device) = open_flash_reader(&matches) else {
-            return ExitCode::FAILURE;
-        };
-        return match read_calibration(&device) {
+        return match read() {
             Ok(()) => ExitCode::SUCCESS,
             Err(()) => ExitCode::FAILURE,
         };
     }
-    match write_calibration(&matches) {
+    match write() {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            let _ = writeln!(std::io::stderr().lock(), "Calibration failed: {error}");
+            let _ = writeln!(errors, "Calibration failed: {error}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn read_and_confirmed_write_return_the_selected_result() {
+        let read = calib_command()
+            .try_get_matches_from(["t", "-r"])
+            .expect("read");
+        let write = calib_command()
+            .try_get_matches_from(["t", "-w", "-1500", "--force"])
+            .expect("write");
+        let mut full = std::io::Cursor::new([0_u8; 0]);
+        assert_eq!(
+            run(
+                &read,
+                || Ok(()),
+                || Err("unexpected write".into()),
+                &mut full
+            ),
+            ExitCode::SUCCESS
+        );
+        assert_eq!(
+            run(&write, || Err(()), || Ok(()), &mut full),
+            ExitCode::SUCCESS
+        );
+        assert_eq!(
+            run(
+                &write,
+                || Ok(()),
+                || Err("verification failed".into()),
+                &mut full
+            ),
+            ExitCode::FAILURE
+        );
     }
 }

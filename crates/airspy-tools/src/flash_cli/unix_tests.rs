@@ -19,14 +19,39 @@ fn writers_handle_closed_pipes_and_interrupts() {
         std::process::exit(0);
     }
     for writer in ["firmware", "calibration"] {
-        for stage in ["before", "handler", "during", "mismatch"] {
+        for stage in ["before", "handler", "repeat", "during", "mismatch"] {
             run_parent(&format!("{writer}-{stage}"));
         }
     }
 }
 
+fn test_command() -> Command {
+    // Linux can execute the running image directly even if its pathname
+    // has been replaced since Cargo launched the test.
+    #[cfg(target_os = "linux")]
+    {
+        Command::new("/proc/self/exe")
+    }
+    // Elsewhere use the absolute test path supplied by Cargo. Do not
+    // search PATH or accept an arbitrary executable from the test case.
+    #[cfg(not(target_os = "linux"))]
+    {
+        let path = std::path::PathBuf::from(std::env::args_os().next().expect("Cargo test path"));
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .expect("test name");
+        let hash = name
+            .strip_prefix(concat!(env!("CARGO_CRATE_NAME"), "-"))
+            .expect("test crate");
+        assert!(path.is_absolute() && path.is_file());
+        assert!(!hash.is_empty() && hash.bytes().all(|b| b.is_ascii_hexdigit()));
+        Command::new(path)
+    }
+}
+
 fn run_parent(case: &str) {
-    let mut child = Command::new(std::env::current_exe().expect("test executable"))
+    let mut child = test_command()
         .args([
             "--exact",
             "flash_cli::unix_tests::writers_handle_closed_pipes_and_interrupts",
@@ -104,7 +129,16 @@ fn run_child(case: &str) {
     let firmware = writer == "firmware";
     match stage {
         "before" => close_output(),
-        "handler" => protect_write().expect("reserve the process-wide handler"),
+        "handler" => ctrlc::set_handler(|| {}).expect("reserve the process-wide handler"),
+        "repeat" => {
+            run_writer(&mut flash, firmware).expect("first write");
+            let mut other = FakeFlash::new();
+            run_writer(&mut other, !firmware).expect("reuse handler in second writer");
+            assert_eq!(flash.erases, 1);
+            assert_eq!(other.erases, 1);
+            close_output();
+            return;
+        }
         _ => flash.on_step = interrupt_write,
     }
     if stage == "mismatch" {
@@ -118,7 +152,7 @@ fn run_child(case: &str) {
                 .contains("cannot display")
         );
         assert_eq!(flash.erases, 0);
-        protect_write().expect("failed plan must leave signal handlers alone");
+        ctrlc::set_handler(|| {}).expect("failed plan must leave signal handlers alone");
         return;
     }
     if stage == "handler" {
