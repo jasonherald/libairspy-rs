@@ -1,5 +1,5 @@
-//! Peripheral register and flash access, ported from `airspy.c`:
-//! si5351c / R820T register I/O, the GPIO surface, and SPI flash.
+//! Peripheral register access, ported from `airspy.c`:
+//! si5351c / R820T register I/O and the GPIO surface.
 //!
 //! The `airspy_config_read` / `airspy_config_write` declarations in
 //! `airspy.h` have **no implementation anywhere in the reference
@@ -9,24 +9,12 @@
 use crate::commands::{Command, GpioPin, GpioPort};
 use crate::device::Device;
 use crate::error::{Error, Result};
-use crate::transfer::{NO_WINDEX, NO_WVALUE};
-
-/// `airspy_spiflash_write`'s address bound: `address > 0x0FFFFF` is
-/// `AIRSPY_ERROR_INVALID_PARAM` (airspy.c).
-const SPIFLASH_MAX_ADDRESS: u32 = 0x000F_FFFF;
+use crate::transfer::NO_WVALUE;
 
 /// Bits the port number occupies above the pin in the `port_pin`
 /// packing — the `((uint8_t)port) << 5` shift shared by every GPIO
 /// function in airspy.c.
 const GPIO_PORT_SHIFT: u8 = 5;
-
-/// Bits the low half of a SPI-flash address occupies in `wIndex` —
-/// the `address >> 16` / `address & 0xFFFF` split in
-/// `airspy_spiflash_write` and `airspy_spiflash_read` (airspy.c).
-const SPIFLASH_ADDR_LOW_BITS: u32 = 16;
-/// Mask selecting that low half (`address & 0xFFFF` in the same C
-/// functions).
-const SPIFLASH_ADDR_LOW_MASK: u32 = 0xFFFF;
 
 /// Pack `port << 5 | pin` (the `port_pin` computation shared by every
 /// GPIO function in airspy.c).
@@ -101,73 +89,6 @@ impl Device {
     /// Read a GPIO direction (`airspy_gpiodir_read`).
     pub fn gpiodir_read(&self, port: GpioPort, pin: GpioPin) -> Result<u8> {
         self.in_byte(Command::GpiodirRead, port_pin(port, pin))
-    }
-
-    /// Request a firmware erase (`airspy_spiflash_erase`).
-    ///
-    /// **Destructive.** The command carries no address or length. The
-    /// [Airspy rc10-6 firmware](https://github.com/airspy/airspyone_firmware/blob/v1.0.0-rc10-6/airspy_m0/airspy_usb_req.c#L217-L227)
-    /// erases the first 64 KiB, including any bytes beyond the image.
-    /// Confirm the installed firmware's behavior and prepare the complete
-    /// replacement image and a backup before issuing this command.
-    pub fn spiflash_erase(&self) -> Result<()> {
-        self.out_setter(Command::SpiflashErase, NO_WVALUE, NO_WINDEX, &[])
-    }
-
-    /// Erase one SPI-flash sector (`airspy_spiflash_erase_sector`).
-    ///
-    /// **Destructive**. The C header documents sectors 2–13 as valid
-    /// (0 and 1 are reserved) but the library does not validate, and
-    /// neither does this port — the caller owns that judgment.
-    pub fn spiflash_erase_sector(&self, sector: u16) -> Result<()> {
-        self.out_setter(Command::SpiflashEraseSector, sector, NO_WINDEX, &[])
-    }
-
-    /// Write SPI flash (`airspy_spiflash_write`): the 20-bit address
-    /// splits across `wValue` (high) and `wIndex` (low); addresses
-    /// above `0x0FFFFF` are `InvalidParam` like C.
-    ///
-    /// **Destructive**: can corrupt firmware or calibration if
-    /// misused.
-    pub fn spiflash_write(&self, address: u32, data: &[u8]) -> Result<()> {
-        if address > SPIFLASH_MAX_ADDRESS {
-            return Err(Error::InvalidParam);
-        }
-        // C's length parameter is uint16_t; a larger slice cannot be
-        // expressed on the wire.
-        if u16::try_from(data.len()).is_err() {
-            return Err(Error::InvalidParam);
-        }
-        #[allow(clippy::cast_possible_truncation)]
-        self.out_setter(
-            Command::SpiflashWrite,
-            (address >> SPIFLASH_ADDR_LOW_BITS) as u16,
-            (address & SPIFLASH_ADDR_LOW_MASK) as u16,
-            data,
-        )
-    }
-
-    /// Read SPI flash (`airspy_spiflash_read`) into `buf` (same
-    /// address packing as the write; C performs no address check on
-    /// reads and neither does this port).
-    pub fn spiflash_read(&self, address: u32, buf: &mut [u8]) -> Result<()> {
-        if u16::try_from(buf.len()).is_err() {
-            return Err(Error::InvalidParam);
-        }
-        #[allow(clippy::cast_possible_truncation)]
-        let n = self.vendor_in(
-            Command::SpiflashRead,
-            (address >> SPIFLASH_ADDR_LOW_BITS) as u16,
-            (address & SPIFLASH_ADDR_LOW_MASK) as u16,
-            buf,
-        )?;
-        if n < buf.len() {
-            return Err(Error::TransferLengthMismatch {
-                expected: buf.len(),
-                actual: n,
-            });
-        }
-        Ok(())
     }
 }
 
@@ -260,94 +181,5 @@ mod tests {
         assert_eq!((calls[2].value, calls[2].index), (1, 31));
         assert_eq!(calls[3].request, wire::GPIODIR_READ);
         assert_eq!((calls[3].value, calls[3].index), (0, 31));
-    }
-
-    #[test]
-    fn spiflash_erase_variants() {
-        let (transport, device) = mock_device();
-        device.spiflash_erase().expect("erase");
-        device.spiflash_erase_sector(5).expect("sector");
-        let calls = transport.take_recorded();
-        assert_eq!(calls.len(), 2);
-        for c in &calls {
-            assert_eq!(c.request_type, wire::VENDOR_OUT);
-            assert_eq!(c.timeout, wire::CTRL_TIMEOUT);
-            assert_eq!(c.data, []);
-        }
-        assert_eq!(calls[0].request, wire::SPIFLASH_ERASE);
-        assert_eq!((calls[0].value, calls[0].index), (0, 0));
-        assert_eq!(calls[1].request, wire::SPIFLASH_ERASE_SECTOR);
-        assert_eq!((calls[1].value, calls[1].index), (5, 0));
-    }
-
-    #[test]
-    fn spiflash_write_splits_address_and_validates() {
-        let (transport, device) = mock_device();
-        device.spiflash_write(0x0A_BCDE, &[1, 2, 3]).expect("write");
-        let calls = transport.take_recorded();
-        assert_eq!(calls.len(), 1);
-        let c = &calls[0];
-        assert_eq!(c.request_type, wire::VENDOR_OUT);
-        assert_eq!(c.request, wire::SPIFLASH_WRITE);
-        assert_eq!(c.timeout, wire::CTRL_TIMEOUT);
-        // address >> 16 = 0x0A; address & 0xFFFF = 0xBCDE.
-        assert_eq!((c.value, c.index), (0x0A, 0xBCDE));
-        assert_eq!(c.data, vec![1, 2, 3]);
-
-        // C: address > 0x0FFFFF → AIRSPY_ERROR_INVALID_PARAM, checked
-        // before any transfer — nothing may reach the wire.
-        assert!(matches!(
-            device.spiflash_write(0x10_0000, &[0]),
-            Err(crate::Error::InvalidParam)
-        ));
-        assert_eq!(transport.take_recorded(), []);
-    }
-
-    #[test]
-    fn spiflash_read_splits_address_and_fills() {
-        let (transport, device) = mock_device();
-        transport.script_reads(vec![Ok(vec![9, 8, 7, 6])]);
-        let mut buf = [0u8; 4];
-        device.spiflash_read(0x01_0002, &mut buf).expect("read");
-        assert_eq!(buf, [9, 8, 7, 6]);
-        let calls = transport.take_recorded();
-        assert_eq!(calls.len(), 1);
-        let c = &calls[0];
-        assert_eq!(c.request_type, wire::VENDOR_IN);
-        assert_eq!(c.request, wire::SPIFLASH_READ);
-        assert_eq!(c.timeout, wire::CTRL_TIMEOUT);
-        assert_eq!((c.value, c.index), (0x01, 0x0002));
-        assert_eq!(c.data.len(), 4);
-    }
-
-    #[test]
-    fn spiflash_length_boundary() {
-        let (transport, device) = mock_device();
-        // The largest length C's uint16_t parameter can express goes
-        // through unchanged for both directions...
-        let max_len = usize::from(u16::MAX);
-        device
-            .spiflash_write(0, &vec![0u8; max_len])
-            .expect("max write");
-        transport.script_reads(vec![Ok(vec![0xEE; max_len])]);
-        let mut buf = vec![0u8; max_len];
-        device.spiflash_read(0, &mut buf).expect("max read");
-        let calls = transport.take_recorded();
-        assert_eq!(calls.len(), 2);
-        assert_eq!(calls[0].data.len(), max_len);
-        assert_eq!(calls[1].data.len(), max_len);
-        // ...and one byte past it is unrepresentable on the wire:
-        // InvalidParam with nothing recorded (documented deviation —
-        // the C API cannot express this length at all).
-        assert!(matches!(
-            device.spiflash_write(0, &vec![0u8; max_len + 1]),
-            Err(crate::Error::InvalidParam)
-        ));
-        let mut over = vec![0u8; max_len + 1];
-        assert!(matches!(
-            device.spiflash_read(0, &mut over),
-            Err(crate::Error::InvalidParam)
-        ));
-        assert_eq!(transport.take_recorded(), []);
     }
 }

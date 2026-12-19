@@ -4,7 +4,8 @@
 use std::fs::File;
 use std::io::{Read, Write};
 
-use super::program::{Flash, SECTOR_SIZE, Target, protect_write, replace};
+use super::program::{Flash, Target, protect_write, replace};
+use libairspy_rs::spiflash::SECTOR_SIZE;
 use libairspy_rs::{Device, SelectionError};
 
 // common/LPC4370_M4_rom_to_ram.ld, MEMORY: rom and ram_local2.

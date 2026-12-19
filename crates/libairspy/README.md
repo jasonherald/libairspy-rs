@@ -31,6 +31,17 @@ to disable both AGCs and apply the three gains. The linearity and
 sensitivity presets also disable both AGCs. Individual gain setters
 leave the AGC modes unchanged.
 
+## SPI flash
+
+Keep raw reads and writes to 1–256 bytes per request, entirely within
+the 1 MiB flash. Check the full range before splitting a larger buffer.
+Numbered erases are limited to sectors 2 through 13 on supported firmware.
+Sector 2 holds calibration. Back up the radio before programming and
+verify writes by reading the bytes back.
+
+Version 0.3.1 leaves these checks to the caller. The development branch
+adds [range validation and a chunked read example](https://github.com/jasonherald/libairspy-rs/blob/main/crates/libairspy/src/spiflash.rs).
+
 ## License
 
 `BSD-3-Clause AND MIT` — BSD-3-Clause matching upstream
