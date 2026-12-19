@@ -7,15 +7,17 @@
 //! scope (see the design spec).
 
 mod discovery;
+mod samplerate;
 
 use std::sync::{Arc, Mutex};
 
-use crate::commands::{Command, SampleType};
+use crate::commands::SampleType;
 use crate::error::{Error, Result};
 use crate::stream::StreamWorkers;
 use crate::transport::UsbTransport;
 
 pub use discovery::{SelectionError, list_devices};
+pub use samplerate::MIN_SAMPLERATE_BY_VALUE;
 
 /// USB vendor id (`airspy_usb_vid` in airspy.c).
 pub const AIRSPY_USB_VID: u16 = 0x1d50;
@@ -68,32 +70,6 @@ fn predates_packing(version: &str) -> bool {
         None => tag,
     };
     matches!(release, "v1.0.0-rc3" | "v1.0.0-rc4" | "v1.0.0-rc5")
-}
-
-/// Fallback rate table from `airspy_open_init` (airspy.c), used when
-/// the firmware `AIRSPY_GET_SAMPLERATES` query fails.
-const FALLBACK_SAMPLERATES: [u32; 2] = [10_000_000, 2_500_000];
-
-/// Smallest value treated as literal Hz by [`Device::set_samplerate`].
-/// Smaller values are table indices (`MIN_SAMPLERATE_BY_VALUE` in `airspy.c`).
-pub const MIN_SAMPLERATE_BY_VALUE: u32 = 1_000_000;
-
-/// The non-IQ rate multiplier in `airspy_get_samplerates`'s
-/// `buffer[i] *= 2` (airspy.c).
-const NON_IQ_RATE_FACTOR: u32 = 2;
-
-/// Cap on the firmware-reported rate count: a control transfer's
-/// wLength is a `u16`, so more than `u16::MAX / 4` words cannot
-/// arrive in one read (`airspy_read_samplerates_from_fw` in airspy.c
-/// passes `count * sizeof(uint32_t)` through that cast, truncating).
-const MAX_SAMPLERATE_COUNT: u32 = (u16::MAX as u32) / 4;
-
-/// Decode little-endian `u32` sample rates from the bytes actually
-/// transferred, dropping any partial trailing word (C leaves the tail
-/// of its buffer uninitialized on a short read; we simply omit it).
-fn samplerates_from_le_bytes(raw: &[u8]) -> Vec<u32> {
-    let (words, _) = raw.as_chunks::<4>();
-    words.iter().copied().map(u32::from_le_bytes).collect()
 }
 
 /// Parse an Airspy serial-number string descriptor into its `u64`
@@ -188,58 +164,6 @@ impl core::fmt::Debug for Device {
 }
 
 impl Device {
-    /// The supported sample rates for the currently selected sample
-    /// type (`airspy_get_samplerates`; the C length/count two-call
-    /// protocol collapses into a Vec).
-    ///
-    /// Like C, every non-IQ type — including RAW — reports the cached
-    /// firmware rates doubled (`!SAMPLE_TYPE_IS_IQ` in airspy.c). Select
-    /// the sample type first. Pass a listed rate or its zero-based index
-    /// to [`Device::set_samplerate`] while that type is selected.
-    #[must_use]
-    pub fn samplerates(&self) -> Vec<u32> {
-        self.output_rates().collect()
-    }
-
-    /// Listing rates and resolving literal Hz must use the same units
-    /// and table order. Iterate directly to avoid allocating on a set.
-    pub(crate) fn output_rates(&self) -> impl Iterator<Item = u32> {
-        let iq = self.sample_type.is_iq();
-        self.supported_samplerates.iter().map(move |&rate| {
-            if iq {
-                rate
-            } else {
-                // Preserve airspy_get_samplerates' uint32_t arithmetic.
-                rate.wrapping_mul(NON_IQ_RATE_FACTOR)
-            }
-        })
-    }
-
-    /// `airspy_read_samplerates_from_fw`: a 4-byte count query
-    /// (wIndex = 0) followed by a count-word read (wIndex = count).
-    fn read_samplerates_from_fw(&self) -> Result<Vec<u32>> {
-        let mut count_raw = [0u8; 4];
-        let n = self.vendor_in(Command::GetSamplerates, 0, 0, &mut count_raw)?;
-        if n < 1 {
-            // C: result < 1 → AIRSPY_ERROR_OTHER.
-            return Err(Error::Other);
-        }
-        let count = u32::from_le_bytes(count_raw).min(MAX_SAMPLERATE_COUNT);
-        if count == 0 {
-            return Ok(Vec::new());
-        }
-        let mut raw = vec![0u8; count as usize * 4];
-        // count ≤ MAX_SAMPLERATE_COUNT < u16::MAX, so the fallback is
-        // unreachable — it exists only to keep this conversion
-        // panic-free without an unwrap.
-        let index = u16::try_from(count).unwrap_or(u16::MAX);
-        let n = self.vendor_in(Command::GetSamplerates, 0, index, &mut raw)?;
-        if n < 1 {
-            return Err(Error::Other);
-        }
-        Ok(samplerates_from_le_bytes(&raw[..n]))
-    }
-
     /// Complete construction over an already-configured transport:
     /// `airspy_open_init`'s post-open half — defaults, then the
     /// samplerate cache with its fixed fallback pair. Test builds use
@@ -256,9 +180,7 @@ impl Device {
         };
         // airspy_open_init caches the firmware rate table at open,
         // falling back to a fixed pair when the query fails.
-        device.supported_samplerates = device
-            .read_samplerates_from_fw()
-            .unwrap_or_else(|_| FALLBACK_SAMPLERATES.to_vec());
+        device.supported_samplerates = device.load_samplerates();
         // Like airspy_open_init, disable packing after reading the rate
         // table. The R2 keeps this setting across handles (#73). Leave
         // non-streaming uses available even if the request failed.
@@ -509,52 +431,5 @@ mod tests {
         // opens the first device instead of matching serial 0.
         assert_eq!(serial_filter(0), None);
         assert_eq!(serial_filter(0x6440_64DC), Some(0x6440_64DC));
-    }
-
-    #[test]
-    fn fallback_table_matches_c() {
-        // airspy_open_init's fallback when the firmware rate query
-        // fails: {10000000, 2500000}.
-        assert_eq!(FALLBACK_SAMPLERATES, [10_000_000, 2_500_000]);
-    }
-
-    #[test]
-    fn non_iq_types_double_the_rates_like_c() {
-        let (_, mut device) = crate::control::tests::mock_device();
-        for t in [SampleType::Float32Iq, SampleType::Int16Iq] {
-            device.set_sample_type(t).expect("IQ");
-            assert_eq!(device.samplerates(), [10_000_000, 2_500_000]);
-        }
-        for t in [
-            SampleType::Float32Real,
-            SampleType::Int16Real,
-            SampleType::Uint16Real,
-            SampleType::Raw,
-        ] {
-            device.set_sample_type(t).expect("non-IQ");
-            assert_eq!(
-                device.samplerates(),
-                vec![20_000_000, 5_000_000],
-                "non-IQ type {t:?} must double"
-            );
-        }
-    }
-
-    #[test]
-    fn samplerate_words_parse_little_endian() {
-        let mut raw = Vec::new();
-        raw.extend_from_slice(&10_000_000u32.to_le_bytes());
-        raw.extend_from_slice(&2_500_000u32.to_le_bytes());
-        assert_eq!(samplerates_from_le_bytes(&raw), vec![10_000_000, 2_500_000]);
-    }
-
-    #[test]
-    fn partial_trailing_word_is_dropped() {
-        // Only complete words actually transferred are surfaced; C
-        // would leave the tail of its malloc'd buffer uninitialized.
-        let mut raw = Vec::new();
-        raw.extend_from_slice(&6_000_000u32.to_le_bytes());
-        raw.extend_from_slice(&[0x01, 0x02]);
-        assert_eq!(samplerates_from_le_bytes(&raw), vec![6_000_000]);
     }
 }

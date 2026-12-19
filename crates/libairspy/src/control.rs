@@ -1,9 +1,8 @@
 //! Device control-surface setters, ported from `airspy.c`.
 
 use crate::commands::{Command, GpioPin, GpioPort};
-use crate::device::{Device, MIN_SAMPLERATE_BY_VALUE};
+use crate::device::Device;
 use crate::error::{Error, Result};
-use crate::stream::BULK_ENDPOINT;
 use crate::transfer::{NO_WINDEX, NO_WVALUE};
 
 /// `GAIN_COUNT` (airspy.c) — entries in each composite-gain table.
@@ -77,7 +76,7 @@ impl Device {
     /// The IN-with-status pattern most C setters share: a 1-byte read
     /// with the value in `wIndex`, `result < 1` mapping to the libusb
     /// error.
-    fn in_setter(&self, command: Command, index: u16) -> Result<()> {
+    pub(crate) fn in_setter(&self, command: Command, index: u16) -> Result<()> {
         let mut status = [0u8; 1];
         let n = self.vendor_in(command, NO_WVALUE, index, &mut status)?;
         if n < status.len() {
@@ -87,46 +86,6 @@ impl Device {
             });
         }
         Ok(())
-    }
-
-    /// Select a zero-based table index or an output rate in Hz.
-    /// Values at or above [`MIN_SAMPLERATE_BY_VALUE`] are literal Hz.
-    /// Call [`Device::set_sample_type`] first.
-    ///
-    /// Literal Hz select the first matching entry in [`Device::samplerates`]
-    /// for the active type. C's `airspy_set_samplerate` always searches the
-    /// undoubled IQ table, which can select twice the requested rate for
-    /// real or RAW output. To select a particular firmware entry across
-    /// sample types, pass its index.
-    ///
-    /// Rates absent from the active table use the firmware's kHz request.
-    /// This uses twice the output rate for IQ and the output rate itself
-    /// for real and RAW. Support for these requests depends on firmware.
-    pub fn set_samplerate(&self, samplerate: u32) -> Result<()> {
-        let mut value = samplerate;
-        if value >= MIN_SAMPLERATE_BY_VALUE {
-            if let Some(i) = self.output_rates().position(|rate| rate == value) {
-                value = u32::try_from(i).map_err(|_| Error::InvalidParam)?;
-            } else {
-                if self.sample_type().is_iq() {
-                    value = value.wrapping_mul(2);
-                }
-                value /= 1000;
-            }
-        }
-        // C clears the bulk endpoint halt before the request and ignores
-        // the result. nusb's Endpoint::clear_halt claims the endpoint and
-        // must NOT run while transfers are in flight on it, so we skip the
-        // clear while streaming: a running stream is not halted, and
-        // resetting its host data toggle mid-flight would corrupt it
-        // (issue #75, finding #2). The common case — set the rate before
-        // start_rx — is unaffected. Like C, the clear's result is ignored.
-        if !self.is_streaming() {
-            let _ = self.usb_handle().clear_halt(BULK_ENDPOINT);
-        }
-        // C passes the u32 into libusb's u16 wIndex — same truncation.
-        #[allow(clippy::cast_possible_truncation)]
-        self.in_setter(Command::SetSamplerate, value as u16)
     }
 
     /// `airspy_set_lna_gain` (0–14; larger values clamp, like C).
@@ -348,176 +307,18 @@ pub(crate) mod tests {
         assert_eq!(c.timeout, wire::CTRL_TIMEOUT);
     }
 
-    fn device_with_rates(rates: &[u32]) -> (Arc<MockTransport>, Device) {
-        let transport = Arc::new(MockTransport::default());
-        // Count query (4 bytes LE) then the rate list.
-        let count = u32::try_from(rates.len()).expect("test table size");
-        transport.script_reads(vec![
-            Ok(count.to_le_bytes().to_vec()),
-            Ok(rates.iter().flat_map(|r| r.to_le_bytes()).collect()),
-            Ok(vec![0]),
-        ]);
-        let device = Device::from_transport(Arc::clone(&transport) as Arc<_>);
-        (transport, device)
-    }
-
-    #[test]
-    fn from_transport_caches_scripted_samplerates() {
-        let (transport, device) = device_with_rates(&[6_000_000, 3_000_000]);
-        let calls = transport.take_recorded();
-        assert_eq!(calls.len(), 3);
-        assert_eq!(calls[0].request, wire::GET_SAMPLERATES);
-        assert_eq!(calls[1].request, wire::GET_SAMPLERATES);
-        assert_in_setter(&calls[2], wire::SET_PACKING, 0);
-        // Default type is Float32Iq: rates undoubled.
-        assert_eq!(device.samplerates(), vec![6_000_000, 3_000_000]);
-    }
-
-    #[test]
-    fn from_transport_falls_back_when_query_fails() {
-        // Construct directly so the construction-time recording is
-        // retained: the fallback must be reached BECAUSE the firmware
-        // query failed, not silently.
-        let transport = Arc::new(MockTransport::default());
-        let device = transport.open_device();
-        let calls = transport.take_recorded();
-        assert_eq!(calls.len(), 2);
-        assert_in_setter(&calls[1], wire::SET_PACKING, 0);
-        assert_eq!(calls[0].request, wire::GET_SAMPLERATES);
-        // The C fallback pair, undoubled for the IQ default; asserted
-        // against the independent wire transcription so production
-        // drift is caught.
-        assert_eq!(device.samplerates(), wire::FALLBACK_SAMPLERATES.to_vec());
-    }
-
     /// The IN-with-status pattern most setters use: one `read_control`
     /// with the value in wIndex and a 1-byte status buffer.
-    fn assert_in_setter(c: &crate::transport::mock::ControlCall, request: u8, index: u16) {
+    pub(crate) fn assert_in_setter(
+        c: &crate::transport::mock::ControlCall,
+        request: u8,
+        index: u16,
+    ) {
         assert_eq!(c.request_type, wire::VENDOR_IN);
         assert_eq!(c.request, request);
         assert_eq!((c.value, c.index), (0, index));
         assert_eq!(c.data.len(), 1);
         assert_eq!(c.timeout, wire::CTRL_TIMEOUT);
-    }
-
-    /// `airspy_set_samplerate` clears the bulk-endpoint halt (host-toggle
-    /// reset, issue #75) BEFORE the `SET_SAMPLERATE` control transfer. The
-    /// mock records that clear as a sentinel so its presence and ordering
-    /// are observable.
-    fn assert_clear_halt(c: &crate::transport::mock::ControlCall) {
-        assert_eq!(c.request, wire::CLEAR_HALT_MARKER);
-        assert_eq!(c.index, u16::from(crate::stream::BULK_ENDPOINT));
-    }
-
-    #[test]
-    fn advertised_rates_and_indices_select_the_same_firmware_entry() {
-        use crate::commands::SampleType;
-
-        // The first IQ rate is also the second real/RAW rate. Check
-        // literal Hz before and after changing formats on the same handle.
-        let iq = [6_000_000, 3_000_000];
-        let real = [12_000_000, 6_000_000];
-        let (transport, mut device) = device_with_rates(&iq);
-        transport.take_recorded();
-        let cases = [
-            (SampleType::Float32Iq, iq),
-            (SampleType::Int16Real, real),
-            (SampleType::Int16Iq, iq),
-            (SampleType::Float32Real, real),
-            (SampleType::Uint16Real, real),
-            (SampleType::Raw, real),
-        ];
-        assert_eq!(cases.len(), usize::from(SampleType::COUNT));
-        for (format, expected) in cases {
-            device.set_sample_type(format).expect("sample type");
-            let advertised = device.samplerates();
-            assert_eq!(advertised, expected);
-            // Check the overlapping 6 MHz real rate first.
-            for (slot, hz) in advertised.into_iter().enumerate().rev() {
-                let index = u16::try_from(slot).expect("rate index");
-                for request in [u32::from(index), hz] {
-                    transport.script_reads(vec![Ok(vec![1])]);
-                    device.set_samplerate(request).expect("select rate");
-                    let calls = transport.take_recorded();
-                    assert_eq!(calls.len(), 2);
-                    assert_clear_halt(&calls[0]);
-                    assert_eq!(calls[1].index, index, "{format:?} {request} ({hz} Hz)");
-                    assert_in_setter(&calls[1], wire::SET_SAMPLERATE, index);
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn advertised_one_million_hz_uses_its_index_at_the_literal_threshold() {
-        let (transport, device) = device_with_rates(&[6_000_000, 1_000_000]);
-        transport.take_recorded();
-        transport.script_reads(vec![Ok(vec![1])]);
-        device.set_samplerate(1_000_000).expect("1 MHz");
-        let calls = transport.take_recorded();
-        assert_eq!(calls.len(), 2);
-        assert_clear_halt(&calls[0]);
-        assert_in_setter(&calls[1], wire::SET_SAMPLERATE, 1);
-    }
-
-    #[test]
-    fn real_rate_matching_only_an_iq_entry_uses_literal_khz() {
-        let (transport, mut device) = device_with_rates(&[6_000_000, 3_000_000]);
-        transport.take_recorded();
-        device
-            .set_sample_type(crate::commands::SampleType::Int16Real)
-            .expect("real");
-        // 3 MHz is absent from [12 MHz, 6 MHz]. Index 1 would select 6 MHz.
-        transport.script_reads(vec![Ok(vec![1])]);
-        device.set_samplerate(3_000_000).expect("off-table rate");
-        let calls = transport.take_recorded();
-        assert_eq!(calls.len(), 2);
-        assert_clear_halt(&calls[0]);
-        assert_in_setter(&calls[1], wire::SET_SAMPLERATE, 3_000);
-    }
-
-    #[test]
-    fn set_samplerate_by_index_matches_table() {
-        let (transport, device) = mock_device();
-        transport.script_reads(vec![Ok(vec![0u8])]);
-        // 2_500_000 is index 1 of the fallback table.
-        device.set_samplerate(2_500_000).expect("set");
-        let calls = transport.take_recorded();
-        // clear_halt first, then the samplerate setter (C order).
-        assert_clear_halt(&calls[0]);
-        assert_in_setter(&calls[1], wire::SET_SAMPLERATE, 1);
-    }
-
-    #[test]
-    fn set_samplerate_by_value_scales_for_iq() {
-        let (transport, mut device) = mock_device();
-        // Default type is Float32Iq: an off-table rate doubles then
-        // divides by 1000 (6 MHz -> 12000).
-        transport.script_reads(vec![Ok(vec![0u8])]);
-        device.set_samplerate(6_000_000).expect("set");
-        let calls = transport.take_recorded();
-        assert_clear_halt(&calls[0]);
-        assert_in_setter(&calls[1], wire::SET_SAMPLERATE, 12_000);
-
-        // A real (non-IQ) type skips the doubling (6 MHz -> 6000).
-        device
-            .set_sample_type(crate::commands::SampleType::Int16Real)
-            .expect("type");
-        transport.script_reads(vec![Ok(vec![0u8])]);
-        device.set_samplerate(6_000_000).expect("set");
-        let calls = transport.take_recorded();
-        assert_clear_halt(&calls[0]);
-        assert_in_setter(&calls[1], wire::SET_SAMPLERATE, 6_000);
-    }
-
-    #[test]
-    fn set_samplerate_small_values_are_raw_indices() {
-        let (transport, device) = mock_device();
-        transport.script_reads(vec![Ok(vec![0u8])]);
-        device.set_samplerate(0).expect("set");
-        let calls = transport.take_recorded();
-        assert_clear_halt(&calls[0]);
-        assert_in_setter(&calls[1], wire::SET_SAMPLERATE, 0);
     }
 
     #[test]

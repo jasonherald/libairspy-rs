@@ -115,18 +115,43 @@ fn main() {
     std::process::exit(run(&config));
 }
 
-/// Use the active sample type's table for the WAV and display rate.
-/// Pass the original request through so an explicit index stays an index.
-fn configure_samplerate(
-    requested: u32,
-    rates: &[u32],
-    set: impl FnOnce(u32) -> Result<(), Error>,
-) -> Result<u32, ()> {
-    let Some(rate) = resolve_display_rate(requested, rates) else {
+/// The rate table depends on the format selected on this receiver.
+trait RateDevice {
+    fn set_sample_type(&mut self, format: SampleType) -> Result<(), Error>;
+    fn samplerates(&self) -> Vec<u32>;
+    fn set_samplerate(&mut self, requested: u32) -> Result<(), Error>;
+}
+
+impl RateDevice for Device {
+    fn set_sample_type(&mut self, format: SampleType) -> Result<(), Error> {
+        Device::set_sample_type(self, format)
+    }
+
+    fn samplerates(&self) -> Vec<u32> {
+        Device::samplerates(self)
+    }
+
+    fn set_samplerate(&mut self, requested: u32) -> Result<(), Error> {
+        Device::set_samplerate(self, requested)
+    }
+}
+
+/// Select the type before looking up the WAV and display rate. Pass the
+/// original request through so an explicit index stays an index.
+fn configure_samplerate(device: &mut impl RateDevice, config: &Config) -> Result<u32, ()> {
+    device
+        .set_sample_type(config.sample_type)
+        .map_err(|err| print_error("airspy_set_sample_type()", &err))?;
+    let Some(rate) = resolve_display_rate(config.sample_rate_val, &device.samplerates()) else {
         eprintln!("argument error: unsupported sample rate");
         return Err(());
     };
-    set(requested).map_err(|err| print_error("airspy_set_samplerate()", &err))?;
+    device
+        .set_samplerate(config.sample_rate_val)
+        .map_err(|err| print_error("airspy_set_samplerate()", &err))?;
+    if config.verbose {
+        eprintln!("{}", format_samplerate(config, rate));
+    }
     Ok(rate)
 }
 
@@ -178,19 +203,7 @@ fn open_configured_device(config: &Config) -> Result<(Device, u32), ()> {
         }
     };
 
-    if let Err(err) = device.set_sample_type(config.sample_type) {
-        print_error("airspy_set_sample_type()", &err);
-        return Err(());
-    }
-
-    let wav_sample_per_sec =
-        configure_samplerate(config.sample_rate_val, &device.samplerates(), |rate| {
-            device.set_samplerate(rate)
-        })?;
-    if config.verbose {
-        eprintln!("{}", format_samplerate(config, wav_sample_per_sec));
-    }
-
+    let wav_sample_per_sec = configure_samplerate(&mut device, config)?;
     print_device_serial(&device)?;
 
     if config.call_set_packing
@@ -526,8 +539,9 @@ fn rewrite_wav_header(config: &Config, wav_sample_per_sec: u32) -> Result<(), St
 #[cfg(test)]
 mod tests {
     use super::{
-        Args, Config, TunerSetting, build_config, capture_status, configure_samplerate,
-        configure_tuner, format_samplerate, rewrite_wav_header, wav_header_placeholder,
+        Args, Config, Error, RateDevice, SampleType, TunerSetting, build_config, capture_status,
+        configure_samplerate, configure_tuner, format_samplerate, rewrite_wav_header,
+        wav_header_placeholder,
     };
     use clap::Parser;
 
@@ -539,6 +553,39 @@ mod tests {
         )
         .expect("parse");
         build_config(&args, "").expect("configuration")
+    }
+
+    #[derive(Default)]
+    struct ScriptedRates {
+        format: Option<SampleType>,
+        request: Option<u32>,
+        fail_type: bool,
+        fail_rate: bool,
+    }
+
+    impl RateDevice for ScriptedRates {
+        fn set_sample_type(&mut self, format: SampleType) -> Result<(), Error> {
+            if self.fail_type {
+                return Err(Error::Busy);
+            }
+            self.format = Some(format);
+            Ok(())
+        }
+
+        fn samplerates(&self) -> Vec<u32> {
+            match self.format.expect("set sample type before querying rates") {
+                SampleType::Float32Iq | SampleType::Int16Iq => vec![6_000_000, 3_000_000],
+                _ => vec![12_000_000, 6_000_000],
+            }
+        }
+
+        fn set_samplerate(&mut self, requested: u32) -> Result<(), Error> {
+            assert_eq!(self.request.replace(requested), None);
+            if self.fail_rate {
+                return Err(Error::Other);
+            }
+            Ok(())
+        }
     }
 
     fn check_wav_rate(
@@ -586,13 +633,10 @@ mod tests {
                         Args::try_parse_from(options.into_iter().chain(output.iter().copied()))
                             .expect("parse");
                     let mut config = build_config(&args, "").expect("config");
-                    let mut sent = None;
-                    let selected = configure_samplerate(config.sample_rate_val, &rates, |arg| {
-                        sent = Some(arg);
-                        Ok(())
-                    })
-                    .expect("set");
-                    assert_eq!(sent, Some(request));
+                    let mut device = ScriptedRates::default();
+                    let selected = configure_samplerate(&mut device, &config).expect("set");
+                    assert_eq!(device.format, Some(config.sample_type));
+                    assert_eq!(device.request, Some(request));
                     assert_eq!(selected, hz);
                     assert_eq!(
                         format_samplerate(&config, selected),
@@ -612,17 +656,25 @@ mod tests {
 
     #[test]
     fn failed_selection_does_not_supply_a_capture_rate() {
-        let rates = [12_000_000, 6_000_000];
-        let mut sent = false;
-        assert!(
-            configure_samplerate(2, &rates, |_| {
-                sent = true;
-                Ok(())
-            })
-            .is_err()
-        );
-        assert!(!sent);
-        assert!(configure_samplerate(1, &rates, |_| Err(super::Error::Other)).is_err());
+        let config = capture_config(&["-t", "3", "-a", "1"]);
+        let mut busy = ScriptedRates {
+            fail_type: true,
+            ..Default::default()
+        };
+        assert!(configure_samplerate(&mut busy, &config).is_err());
+        assert_eq!(busy.request, None);
+
+        let mut invalid = ScriptedRates::default();
+        let bad_index = capture_config(&["-t", "3", "-a", "2"]);
+        assert!(configure_samplerate(&mut invalid, &bad_index).is_err());
+        assert_eq!(invalid.request, None);
+
+        let mut rejected = ScriptedRates {
+            fail_rate: true,
+            ..Default::default()
+        };
+        assert!(configure_samplerate(&mut rejected, &config).is_err());
+        assert_eq!(rejected.request, Some(1));
     }
 
     #[test]
