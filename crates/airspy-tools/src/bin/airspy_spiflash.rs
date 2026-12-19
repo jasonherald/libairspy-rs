@@ -51,15 +51,16 @@ fn read_flash(device: &Device, path: &str, address: u32, length: u32) -> Result<
 }
 
 fn main() -> ExitCode {
-    airspy_tools::reset_sigpipe();
     let matches = flash_command().get_matches();
     run(
         &matches,
         |path, address, length| {
+            airspy_tools::reset_sigpipe();
             let device = open_flash_reader(&matches).ok_or(())?;
             read_flash(&device, path, address, length)
         },
         || write_firmware(&matches),
+        &mut std::io::stderr(),
     )
 }
 
@@ -67,12 +68,13 @@ fn run(
     matches: &clap::ArgMatches,
     read: impl FnOnce(&str, u32, u32) -> Result<(), ()>,
     write: impl FnOnce() -> Result<(), String>,
+    errors: &mut impl Write,
 ) -> ExitCode {
     let Some(path) = matches.get_one::<String>("read") else {
         return match write() {
             Ok(()) => ExitCode::SUCCESS,
             Err(error) => {
-                eprintln!("Firmware update failed: {error}");
+                let _ = writeln!(errors, "Firmware update failed: {error}");
                 ExitCode::FAILURE
             }
         };
@@ -106,6 +108,7 @@ mod tests {
                 Ok(())
             },
             || Err("unexpected write".into()),
+            &mut Vec::new(),
         );
         assert_eq!(result, ExitCode::SUCCESS);
     }
@@ -117,7 +120,7 @@ mod tests {
                 .try_get_matches_from(["t", "-r", "dump", "-a", "0xfffff", "-l", length])
                 .expect("parse read");
             assert_eq!(
-                run(&matches, |_, _, _| Ok(()), || Ok(())),
+                run(&matches, |_, _, _| Ok(()), || Ok(()), &mut Vec::new()),
                 ExitCode::FAILURE
             );
         }
@@ -129,11 +132,16 @@ mod tests {
             .try_get_matches_from(["t", "-w", "fw.bin", "--force"])
             .expect("parse write");
         assert_eq!(
-            run(&matches, |_, _, _| Err(()), || Ok(())),
+            run(&matches, |_, _, _| Err(()), || Ok(()), &mut Vec::new()),
             ExitCode::SUCCESS
         );
         assert_eq!(
-            run(&matches, |_, _, _| Ok(()), || Err("rejected".into())),
+            run(
+                &matches,
+                |_, _, _| Ok(()),
+                || Err("rejected".into()),
+                &mut std::io::Cursor::new([0_u8; 0])
+            ),
             ExitCode::FAILURE
         );
     }

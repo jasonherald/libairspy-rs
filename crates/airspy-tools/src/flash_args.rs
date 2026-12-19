@@ -41,6 +41,9 @@ pub(crate) fn flash_serial_arg() -> clap::Arg {
         .help("Nonzero board serial (0x for hex). Required for writes with multiple radios")
 }
 
+pub(crate) const WRITE_NOTICE: &str = "Once erase starts, Ctrl+C will not cancel programming or verification. \
+     Keep power and USB connected and wait for exit status zero.";
+
 /// The `airspy_spiflash` clap command — C's `getopt_long(argc, argv,
 /// "a:l:r:w:s:", long_options, ...)`. The C table's `--reset` entry
 /// is omitted: it has no `case 't'` and no optstring letter, so it
@@ -50,6 +53,7 @@ pub(crate) fn flash_serial_arg() -> clap::Arg {
 pub fn flash_command() -> clap::Command {
     clap::Command::new("airspy_spiflash")
         .about("Read Airspy SPI flash or replace the firmware in the first 64 KiB")
+        .after_help(WRITE_NOTICE)
         .disable_help_flag(true)
         .group(
             clap::ArgGroup::new("operation")
@@ -88,7 +92,7 @@ fn range_args() -> Vec<clap::Arg> {
             .long("write")
             .value_name("filename")
             .requires("force")
-            .help("Replace firmware with a complete raw Airspy image (up to 64 KiB, requires --force)"),
+            .help("Write and verify a complete raw Airspy firmware image (up to 64 KiB, requires --force)"),
     ]
 }
 
