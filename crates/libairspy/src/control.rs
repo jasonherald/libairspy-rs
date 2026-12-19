@@ -135,11 +135,14 @@ impl Device {
     }
 
     /// `airspy_set_lna_gain` (0–14; larger values clamp, like C).
+    /// Leaves LNA AGC unchanged. Use [`Device::set_manual_gain`] to
+    /// disable both AGCs and set all three gains after opening a device.
     pub fn set_lna_gain(&self, value: u8) -> Result<()> {
         self.in_setter(Command::SetLnaGain, u16::from(value.min(LNA_GAIN_MAX)))
     }
 
     /// `airspy_set_mixer_gain` (0–15; larger values clamp, like C).
+    /// Leaves mixer AGC unchanged. See [`Device::set_manual_gain`].
     pub fn set_mixer_gain(&self, value: u8) -> Result<()> {
         self.in_setter(
             Command::SetMixerGain,
@@ -165,6 +168,21 @@ impl Device {
         self.in_setter(Command::SetMixerAgc, u16::from(enabled))
     }
 
+    /// Disable automatic gain control on both tuner stages and set the
+    /// LNA (0–14), mixer (0–15) and VGA (0–15) gains. Larger values clamp.
+    ///
+    /// The R2 can retain AGC across opens. Writing individual gain values
+    /// alone leaves those mode bits unchanged. This uses the same sequence
+    /// as the linearity and sensitivity presets. A failed USB request stops
+    /// the sequence and can leave earlier changes in effect.
+    pub fn set_manual_gain(&self, lna: u8, mixer: u8, vga: u8) -> Result<()> {
+        self.set_mixer_agc(false)?;
+        self.set_lna_agc(false)?;
+        self.set_vga_gain(vga)?;
+        self.set_mixer_gain(mixer)?;
+        self.set_lna_gain(lna)
+    }
+
     /// The shared composite-gain sequence of `airspy_set_linearity_gain`
     /// and `airspy_set_sensitivity_gain`: clamp, reverse the index,
     /// disable both AGCs, then write the three table gains.
@@ -177,11 +195,7 @@ impl Device {
     ) -> Result<()> {
         let clamped = usize::from(value).min(GAIN_COUNT - 1);
         let idx = GAIN_COUNT - 1 - clamped;
-        self.set_mixer_agc(false)?;
-        self.set_lna_agc(false)?;
-        self.set_vga_gain(vga[idx])?;
-        self.set_mixer_gain(mixer[idx])?;
-        self.set_lna_gain(lna[idx])
+        self.set_manual_gain(lna[idx], mixer[idx], vga[idx])
     }
 
     /// `airspy_set_linearity_gain` (0–21).
@@ -464,6 +478,37 @@ pub(crate) mod tests {
         let calls = transport.take_recorded();
         assert_in_setter(&calls[0], wire::SET_LNA_AGC, 1);
         assert_in_setter(&calls[1], wire::SET_MIXER_AGC, 0);
+    }
+
+    #[test]
+    fn manual_gain_disables_both_agcs_before_setting_individual_gains() {
+        let (transport, device) = mock_device();
+        transport.script_reads(vec![Ok(vec![0]); 5]);
+        device.set_manual_gain(9, 6, 10).expect("manual");
+        let calls = transport.take_recorded();
+        assert_eq!(calls.len(), 5);
+        assert_in_setter(&calls[0], wire::SET_MIXER_AGC, 0);
+        assert_in_setter(&calls[1], wire::SET_LNA_AGC, 0);
+        assert_in_setter(&calls[2], wire::SET_VGA_GAIN, 10);
+        assert_in_setter(&calls[3], wire::SET_MIXER_GAIN, 6);
+        assert_in_setter(&calls[4], wire::SET_LNA_GAIN, 9);
+    }
+
+    #[test]
+    fn manual_gain_stops_at_the_first_failed_request() {
+        use nusb::transfer::TransferError;
+
+        for failed in 0..5 {
+            let (transport, device) = mock_device();
+            let mut replies = vec![Ok(vec![0]); 5];
+            replies[failed] = Err(TransferError::Stall);
+            transport.script_reads(replies);
+            assert!(matches!(
+                device.set_manual_gain(9, 6, 10),
+                Err(crate::Error::Transfer(TransferError::Stall))
+            ));
+            assert_eq!(transport.take_recorded().len(), failed + 1);
+        }
     }
 
     #[test]

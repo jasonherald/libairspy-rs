@@ -147,10 +147,9 @@ fn print_device_serial(device: &Device) -> Result<(), ()> {
     }
 }
 
-/// Open the device and apply the pre-stream configuration in C
-/// `main()`'s exact order: sample type, sample-rate resolution and
-/// set, serial-number print, packing, bias-T. Returns the device and
-/// the resolved WAV/display rate; every failure prints C's message.
+/// Configure the device before creating the output. A failed gain
+/// request can leave the tuner in automatic mode, so check gains before
+/// enabling bias power or truncating a capture file.
 fn open_configured_device(config: &Config) -> Result<(Device, u32), ()> {
     let open_result = match config.serial_number {
         Some(serial) => (Device::open_serial(serial), "airspy_open_sn()"),
@@ -194,6 +193,7 @@ fn open_configured_device(config: &Config) -> Result<(Device, u32), ()> {
         return Err(());
     }
 
+    apply_gains(&device, config)?;
     if let Err(err) = device.set_rf_bias(config.biast) {
         print_error("airspy_set_rf_bias()", &err);
         return Err(());
@@ -221,32 +221,32 @@ fn open_output(config: &Config) -> Result<Box<dyn Write + Send>, ()> {
     }
 }
 
-/// The gain selection before `airspy_start_rx` — C prints failures
-/// but does not abort.
-#[allow(clippy::cast_possible_truncation)]
-fn apply_gains(device: &Device, config: &Config) {
-    if config.linearity_gain.is_none() && config.sensitivity_gain.is_none() {
-        if let Err(err) = device.set_vga_gain(config.vga_gain as u8) {
-            print_error("airspy_set_vga_gain()", &err);
-        }
-        if let Err(err) = device.set_mixer_gain(config.mixer_gain as u8) {
-            print_error("airspy_set_mixer_gain()", &err);
-        }
-        if let Err(err) = device.set_lna_gain(config.lna_gain as u8) {
-            print_error("airspy_set_lna_gain()", &err);
-        }
+/// Unlike the C tool, always select manual mode for individual gains
+/// (including the defaults) and stop on failure. An R2 can retain both
+/// AGCs from a previous session even after a process exits (#73).
+#[allow(clippy::cast_possible_truncation)] // build_config validates all gain ranges.
+fn apply_gains(device: &Device, config: &Config) -> Result<(), ()> {
+    let (context, result) = if let Some(gain) = config.linearity_gain {
+        (
+            "airspy_set_linearity_gain()",
+            device.set_linearity_gain(gain as u8),
+        )
+    } else if let Some(gain) = config.sensitivity_gain {
+        (
+            "airspy_set_sensitivity_gain()",
+            device.set_sensitivity_gain(gain as u8),
+        )
     } else {
-        if let Some(gain) = config.linearity_gain
-            && let Err(err) = device.set_linearity_gain(gain as u8)
-        {
-            print_error("airspy_set_linearity_gain()", &err);
-        }
-        if let Some(gain) = config.sensitivity_gain
-            && let Err(err) = device.set_sensitivity_gain(gain as u8)
-        {
-            print_error("airspy_set_sensitivity_gain()", &err);
-        }
-    }
+        (
+            "set_manual_gain()",
+            device.set_manual_gain(
+                config.lna_gain as u8,
+                config.mixer_gain as u8,
+                config.vga_gain as u8,
+            ),
+        )
+    };
+    result.map_err(|err| print_error(context, &err))
 }
 
 /// The 1 Hz status loop from C `main()`: print the smoothed rate,
@@ -349,8 +349,7 @@ fn abort_stream(
     1
 }
 
-/// The device-facing half of C `main()`: open, configure, stream, and
-/// report, in C's exact order.
+/// Open, configure, stream and report the result.
 #[allow(clippy::cast_precision_loss)]
 fn run(config: &Config) -> i32 {
     let Ok((mut device, wav_sample_per_sec)) = open_configured_device(config) else {
@@ -381,7 +380,6 @@ fn run(config: &Config) -> i32 {
         return 1;
     }
     install_signal_handler();
-    apply_gains(&device, config);
 
     let started = Instant::now();
     let callback_shared = Arc::clone(&shared);
@@ -498,6 +496,53 @@ fn rewrite_wav_header(config: &Config, wav_sample_per_sec: u32) -> Result<(), St
 #[cfg(test)]
 mod tests {
     use super::capture_status;
+
+    /// In standby the R2 firmware reads the R820T register cache. This
+    /// checks the next capture's settings without depending on an antenna.
+    /// See `airspyone_firmware` rc10-6, `common/r820t.c`, `r820t_set_*_agc`.
+    #[test]
+    #[ignore = "requires an Airspy R2 with standby register readback"]
+    fn manual_capture_after_agc_restores_both_gain_stages() {
+        use super::{Args, Device, build_config, open_configured_device};
+        use clap::Parser;
+
+        const LNA: u8 = 0x05;
+        const MIXER: u8 = 0x07;
+        const VGA: u8 = 0x0c;
+        const GAIN: u8 = 0x0f;
+        // Bit 4 selects manual gain for the LNA and AGC for the mixer.
+        const MODE: u8 = 0x10;
+        let serial = *libairspy_rs::list_devices()
+            .expect("list")
+            .first()
+            .expect("Airspy");
+        for (options, expected) in [
+            (&["-l", "9", "-m", "6", "-v", "10"][..], [MODE | 9, 6, 10]),
+            (&[][..], [MODE | 1, 5, 5]),
+        ] {
+            let mut device = Device::open_serial(serial).expect("open");
+            device.stop_rx().expect("standby");
+            device.set_lna_agc(true).expect("enable LNA AGC");
+            device.set_mixer_agc(true).expect("enable mixer AGC");
+            drop(device);
+
+            let args = Args::try_parse_from(
+                ["airspy_rx", "-s", &serial.to_string(), "-r", "-", "-b", "0"]
+                    .into_iter()
+                    .chain(options.iter().copied()),
+            )
+            .expect("parse");
+            let config = build_config(&args, "").expect("configuration");
+            let (device, _) = open_configured_device(&config).expect("reopen");
+            let actual = [
+                device.r820t_read(LNA).expect("LNA") & (MODE | GAIN),
+                device.r820t_read(MIXER).expect("mixer") & (MODE | GAIN),
+                device.r820t_read(VGA).expect("VGA") & GAIN,
+            ];
+            device.set_linearity_gain(14).expect("restore manual mode");
+            assert_eq!(actual, expected, "manual gains after AGC with {options:?}");
+        }
+    }
 
     #[test]
     fn unexpected_stop_fails_continuous_and_unfinished_captures() {
