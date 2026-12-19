@@ -6,9 +6,9 @@ mod calibration;
 #[cfg(test)]
 mod fake;
 mod firmware;
+#[cfg(test)]
+mod pipe_tests;
 mod program;
-#[cfg(all(test, unix))]
-mod unix_tests;
 
 pub use calibration::write_calibration;
 pub use firmware::write_firmware;
