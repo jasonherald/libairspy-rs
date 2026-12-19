@@ -188,7 +188,7 @@ mod tests {
             assert_eq!(c.request_type, wire::VENDOR_OUT);
             assert_eq!(c.request, req);
             assert_eq!((c.value, c.index), (val, reg));
-            assert!(c.data.is_empty());
+            assert_eq!(c.data, []);
             assert_eq!(c.timeout, wire::CTRL_TIMEOUT);
         }
     }
@@ -269,7 +269,7 @@ mod tests {
         for c in &calls {
             assert_eq!(c.request_type, wire::VENDOR_OUT);
             assert_eq!(c.timeout, wire::CTRL_TIMEOUT);
-            assert!(c.data.is_empty());
+            assert_eq!(c.data, []);
         }
         assert_eq!(calls[0].request, wire::SPIFLASH_ERASE);
         assert_eq!((calls[0].value, calls[0].index), (0, 0));
@@ -297,7 +297,7 @@ mod tests {
             device.spiflash_write(0x10_0000, &[0]),
             Err(crate::Error::InvalidParam)
         ));
-        assert!(transport.take_recorded().is_empty());
+        assert_eq!(transport.take_recorded(), []);
     }
 
     #[test]
@@ -345,6 +345,6 @@ mod tests {
             device.spiflash_read(0, &mut over),
             Err(crate::Error::InvalidParam)
         ));
-        assert!(transport.take_recorded().is_empty());
+        assert_eq!(transport.take_recorded(), []);
     }
 }

@@ -81,6 +81,11 @@ jobs:
       - name: Build (single feature)
         run: cargo build -p libairspy-rs --locked --no-default-features --features "$FEATURE"
 
+      - name: Build docs (single feature)
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc -p libairspy-rs --locked --no-deps --no-default-features --features "$FEATURE"
+
       - name: Test (single feature)
         run: cargo test -p libairspy-rs --locked --no-default-features --features "$FEATURE"
 
@@ -100,6 +105,9 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y libusb-1.0-0-dev pkg-config
+      - name: Build docs (default features)
+        run: cargo doc -p libairspy-rs --no-deps --locked
+
       - name: Build docs (all features, like docs.rs)
         # Only libairspy-rs is published; airspy-tools never reaches docs.rs.
         run: cargo doc -p libairspy-rs --all-features --no-deps --locked
@@ -127,7 +135,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libusb-1.0-0-dev pkg-config
       - name: Build (all features, MSRV pin)
-        run: cargo build --workspace --all-features --locked
+        run: cargo +1.95.0 build --workspace --all-features --locked
 
   cross-platform:
     name: Cross-platform build (${{ matrix.os }})
@@ -213,7 +221,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libusb-1.0-0-dev pkg-config
       - name: Install cargo-llvm-cov
-        run: cargo install --locked cargo-llvm-cov --version 0.8.5
+        run: cargo install --locked cargo-llvm-cov --version 0.9.4
       - name: Workspace coverage (LCOV)
         run: cargo llvm-cov --locked --workspace --all-features --lcov --output-path lcov.info
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2

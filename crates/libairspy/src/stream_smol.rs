@@ -52,7 +52,7 @@ impl Drop for SmolTransferStream<'_> {
 impl Device {
     /// Start streaming and return a runtime-agnostic async `Stream`
     /// of owned sample blocks — the smol counterpart of
-    /// [`Device::rx_stream_tokio`], with identical backpressure and
+    /// [`Device::rx_blocks`], with identical backpressure and
     /// drop accounting.
     pub fn rx_stream_smol(&mut self) -> Result<SmolTransferStream<'_>> {
         let (tx, rx) = async_channel::bounded(RAW_BUFFER_COUNT);

@@ -27,21 +27,17 @@ const SAMPLES_PER_GROUP: usize = 8;
 // 0xFFF), but clippy cannot prove it through the shift-or pairs.
 #[allow(clippy::cast_possible_truncation)]
 pub(crate) fn unpack_samples(input: &[u8], output: &mut [u16]) -> usize {
-    let groups = core::cmp::min(
-        input.len() / BYTES_PER_GROUP,
-        output.len() / SAMPLES_PER_GROUP,
-    );
+    let (byte_groups, _) = input.as_chunks::<BYTES_PER_GROUP>();
+    let (sample_groups, _) = output.as_chunks_mut::<SAMPLES_PER_GROUP>();
+    let groups = byte_groups.len().min(sample_groups.len());
     let word = |chunk: &[u8], i: usize| -> u32 {
-        // Infallible: chunks_exact guarantees 12 bytes per group.
+        // Full groups have three words. Tail reads are length-checked below.
         chunk
             .get(i * 4..i * 4 + 4)
             .and_then(|b| b.try_into().ok())
             .map_or(0, u32::from_le_bytes)
     };
-    for (bytes, samples) in input
-        .chunks_exact(BYTES_PER_GROUP)
-        .zip(output.chunks_exact_mut(SAMPLES_PER_GROUP))
-    {
+    for (bytes, samples) in byte_groups.iter().zip(sample_groups) {
         let (w0, w1, w2) = (word(bytes, 0), word(bytes, 1), word(bytes, 2));
         // Bit expressions transcribed 1:1 from the C loop body; the
         // literal masks/shifts keep the side-by-side parity audit
@@ -297,11 +293,10 @@ fn prepare_words(packing_enabled: bool, bytes: &[u8], scratch: &mut Scratch) -> 
         // C casts the buffer to uint16_t*; we copy into the reusable
         // scratch through from_le_bytes.
         scratch.words.clear();
-        scratch.words.extend(
-            bytes
-                .chunks_exact(2)
-                .map(|b| u16::from_le_bytes([b[0], b[1]])),
-        );
+        let (words, _) = bytes.as_chunks::<2>();
+        scratch
+            .words
+            .extend(words.iter().copied().map(u16::from_le_bytes));
         scratch.words.len()
     }
 }

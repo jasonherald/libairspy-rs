@@ -191,11 +191,11 @@ impl IqConverterFloat {
 
     /// `translate_fs_4` (scalar path): phases `[-1, -hbc, +1, +hbc]`
     /// per 4 samples. C's `i < len / 4` loop simply skips a partial
-    /// tail (no overrun here, unlike the int16 twin) — `chunks_exact`
-    /// reproduces that.
+    /// tail (no overrun here, unlike the int16 twin).
     fn translate_fs_4(&mut self, samples: &mut [f32]) {
         let hbc = self.hbc;
-        for chunk in samples.chunks_exact_mut(4) {
+        let (chunks, _) = samples.as_chunks_mut::<4>();
+        for chunk in chunks {
             chunk[0] = -chunk[0];
             chunk[1] = -chunk[1] * hbc;
             // chunk[2] unchanged

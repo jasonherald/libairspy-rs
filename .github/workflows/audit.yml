@@ -24,11 +24,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     env:
-      # rustsec/audit-check compiles cargo-audit with the repo's active
-      # toolchain, and the rust-toolchain.toml MSRV pin (1.95.0) is older
-      # than what cargo-audit's dep tree requires (kstring 2.0.4 needs
-      # rustc 1.96+). Overriding to stable here only affects building the
-      # audit tool itself — the audit still checks our Cargo.lock.
+      # Build cargo-audit with current stable independently of the
+      # development pin. The audit still checks our Cargo.lock.
       RUSTUP_TOOLCHAIN: stable
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2

@@ -111,9 +111,8 @@ const MAX_SAMPLERATE_COUNT: u32 = (u16::MAX as u32) / 4;
 /// transferred, dropping any partial trailing word (C leaves the tail
 /// of its buffer uninitialized on a short read; we simply omit it).
 fn samplerates_from_le_bytes(raw: &[u8]) -> Vec<u32> {
-    raw.chunks_exact(4)
-        .filter_map(|chunk| chunk.try_into().ok().map(u32::from_le_bytes))
-        .collect()
+    let (words, _) = raw.as_chunks::<4>();
+    words.iter().copied().map(u32::from_le_bytes).collect()
 }
 
 /// Parse an Airspy serial-number string descriptor into its `u64`

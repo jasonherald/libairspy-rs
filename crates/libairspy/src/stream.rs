@@ -774,7 +774,7 @@ mod tests {
         // The unpacked end-to-end stream must record the unpacked
         // transfer geometry for every delivery.
         let bulk = transport.bulk_calls.lock().expect("mock lock").clone();
-        assert!(!bulk.is_empty());
+        assert_ne!(bulk, []);
         for call in &bulk {
             assert_eq!(call.endpoint, BULK_ENDPOINT);
             assert_eq!(call.buf_len, BUFFER_SIZE);
@@ -822,7 +822,7 @@ mod tests {
         // EVENT_TIMEOUT constants, so asserting them here would be
         // self-referential; `constants_match_c` pins their values.)
         let bulk = transport.bulk_calls.lock().expect("mock lock").clone();
-        assert!(!bulk.is_empty());
+        assert_ne!(bulk, []);
         for call in &bulk {
             assert_eq!(call.endpoint, BULK_ENDPOINT);
         }
@@ -876,7 +876,7 @@ mod tests {
         device.stop_rx().expect("stop");
 
         let bulk = transport.bulk_calls.lock().expect("mock lock").clone();
-        assert!(!bulk.is_empty());
+        assert_ne!(bulk, []);
         for call in &bulk {
             assert_eq!(call.endpoint, BULK_ENDPOINT);
             assert_eq!(call.buf_len, PACKED_BUFFER_SIZE);
