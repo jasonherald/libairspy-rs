@@ -6,7 +6,7 @@ mod linux;
 
 use std::io::{self, Write};
 
-use super::fake::{FakeFlash, Step, image};
+use super::fake::{FakeFlash, IMAGE_LEN, IMAGE_TRANSFERS, RECORD_TRANSFER, Step, image};
 use super::program::Target;
 use super::{calibration, firmware};
 
@@ -18,7 +18,15 @@ fn run_writer(
 ) -> Result<(), String> {
     let open = move |_| Ok((device, 42));
     if target == Target::Firmware {
-        firmware::update(0, 513, image(513).as_slice(), None, open, output, protect)
+        firmware::update(
+            0,
+            IMAGE_LEN as u64,
+            image(IMAGE_LEN).as_slice(),
+            None,
+            open,
+            output,
+            protect,
+        )
     } else {
         let args = crate::calib_args::calib_command()
             .try_get_matches_from(["t", "-w", "-1500", "--force"])
@@ -30,9 +38,9 @@ fn run_writer(
 fn assert_complete(flash: &FakeFlash, target: Target) {
     assert_eq!(flash.erases, 1);
     if target == Target::Firmware {
-        assert_eq!(flash.writes, [(0, 256), (256, 256), (512, 1)]);
+        assert_eq!(flash.writes, IMAGE_TRANSFERS);
     } else {
-        assert_eq!(flash.writes, [(0x20000, 12)]);
+        assert_eq!(flash.writes, [RECORD_TRANSFER]);
     }
     assert_eq!(flash.reads, flash.writes);
 }

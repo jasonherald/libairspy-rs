@@ -1,5 +1,5 @@
 use super::*;
-use crate::flash_cli::fake::{FakeFlash, Fault, SECTOR, image};
+use crate::flash_cli::fake::{FakeFlash, Fault, PAGE, SECTOR, image};
 use libairspy_rs::Error;
 
 const SERIAL: u64 = 0x1234_5678_90AB_CDEF;
@@ -256,8 +256,8 @@ fn sector_sized_image_ends_at_last_byte_of_sector_zero() {
     )
     .expect("update");
     assert_eq!(flash.erases, 1);
-    assert_eq!(flash.writes.len(), 256);
-    assert_eq!(flash.writes.last(), Some(&(0xff00, 256)));
+    assert_eq!(flash.writes.len(), SECTOR / PAGE as usize);
+    assert_eq!(flash.writes.last(), Some(&(0xff00, PAGE as usize)));
     assert_eq!(flash.reads, flash.writes);
     assert_eq!(&flash.memory[..SECTOR], data.as_slice());
     assert!(flash.memory[SECTOR..].iter().all(|&b| b == 0x55));
@@ -289,7 +289,7 @@ fn erase_failure_blocks_programming_and_failed_page_stops_the_update() {
     assert_eq!(flash.writes, []);
 
     let mut flash = FakeFlash::new();
-    flash.fault = Some(Fault::Write(256));
+    flash.fault = Some(Fault::Write(PAGE));
     let error = update(
         0,
         768,
@@ -302,5 +302,5 @@ fn erase_failure_blocks_programming_and_failed_page_stops_the_update() {
     .expect_err("write");
     assert!(error.contains("0x000100"));
     assert_eq!(flash.erases, 1);
-    assert_eq!(flash.writes, [(0, 256), (256, 256)]);
+    assert_eq!(flash.writes, [(0, PAGE as usize), (PAGE, PAGE as usize)]);
 }

@@ -4,7 +4,27 @@
 use super::program::{Flash, Target};
 use libairspy_rs::Error;
 
-pub(super) const SECTOR: usize = 65_536;
+// Airspy firmware v1.0.0-rc10-6, common/w25q80bv.h: W25Q80BV_PAGE_LEN.
+// The host caps xfer_len at this size in airspy_spiflash.c.
+pub(super) const PAGE: u32 = 256;
+// airspy_m0/airspy_usb_req.c: MAX_SECTOR_SIZE_64KB in
+// usb_vendor_request_erase_sector_spiflash.
+pub(super) const SECTOR: usize = 64 * 1024;
+
+// airspy-tools/src/airspy_calibrate.c: airspy_spiflash_erase_sector(device, 2),
+// AIRSPY_FLASH_CALIB_OFFSET and sizeof(airspy_calib_t). Keep the sector
+// and byte address separate to catch a write to the wrong sector.
+const CALIBRATION_SECTOR: usize = 2;
+pub(super) const RECORD_ADDRESS: u32 = 0x20000;
+pub(super) const RECORD_LEN: usize = 12;
+pub(super) const RECORD: std::ops::Range<usize> =
+    RECORD_ADDRESS as usize..RECORD_ADDRESS as usize + RECORD_LEN;
+pub(super) const RECORD_TRANSFER: (u32, usize) = (RECORD_ADDRESS, RECORD_LEN);
+
+// Exercise the shortest possible final page after two complete pages.
+pub(super) const IMAGE_LEN: usize = 2 * PAGE as usize + 1;
+pub(super) const IMAGE_TRANSFERS: [(u32, usize); 3] =
+    [(0, PAGE as usize), (PAGE, PAGE as usize), (2 * PAGE, 1)];
 
 pub(super) fn image(len: usize) -> Vec<u8> {
     let mut data = vec![0xa5; len];
@@ -46,7 +66,7 @@ impl FakeFlash {
             erases: 0,
             writes: Vec::new(),
             reads: Vec::new(),
-            memory: vec![0x55; 3 * SECTOR],
+            memory: vec![0x55; (CALIBRATION_SECTOR + 1) * SECTOR],
             fault: None,
             region: 0..0,
         }
@@ -62,7 +82,7 @@ impl Flash for &mut FakeFlash {
         }
         self.region = match target {
             Target::Firmware => 0..SECTOR,
-            Target::Calibration => 2 * SECTOR..3 * SECTOR,
+            Target::Calibration => CALIBRATION_SECTOR * SECTOR..(CALIBRATION_SECTOR + 1) * SECTOR,
         };
         self.memory[self.region.clone()].fill(0xff);
         (self.on_step)(Step::Erased(target));
@@ -74,8 +94,8 @@ impl Flash for &mut FakeFlash {
             self.reads.is_empty(),
             "programmed after verification started"
         );
-        assert_eq!(address % 256, 0);
-        assert!((1..=256).contains(&page.len()));
+        assert_eq!(address % PAGE, 0);
+        assert!((1..=PAGE as usize).contains(&page.len()));
         let start = address as usize;
         assert!(self.region.contains(&start) && start + page.len() <= self.region.end);
         self.writes.push((address, page.len()));

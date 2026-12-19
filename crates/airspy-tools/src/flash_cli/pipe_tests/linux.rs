@@ -5,7 +5,7 @@ use std::io::{self, BufRead, Read, Write};
 use std::process::{Command, Stdio};
 
 use super::{assert_complete, run_writer};
-use crate::flash_cli::fake::{FakeFlash, Fault, Step};
+use crate::flash_cli::fake::{FakeFlash, Fault, IMAGE_LEN, RECORD, Step};
 use crate::flash_cli::program::{Target, protect_write};
 
 const CASE: &str = "AIRSPY_TEST_FLASH_PIPE";
@@ -95,9 +95,9 @@ fn run_child(case: &str) {
     let (writer, stage) = case.split_once('-').expect("writer and stage");
     let mut flash = FakeFlash::new();
     let (target, last_byte) = if writer == "firmware" {
-        (Target::Firmware, 512)
+        (Target::Firmware, IMAGE_LEN - 1)
     } else {
-        (Target::Calibration, 0x2000b)
+        (Target::Calibration, RECORD.end - 1)
     };
     match stage {
         "before" => close_output(),

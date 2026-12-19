@@ -59,7 +59,7 @@ pub(super) fn write_from_args<T: Flash>(
 mod tests {
     use super::*;
     use crate::calib_args::calib_command;
-    use crate::flash_cli::fake::FakeFlash;
+    use crate::flash_cli::fake::{FakeFlash, RECORD, RECORD_TRANSFER};
 
     #[test]
     fn serial_and_signed_correction_reach_the_selected_board() {
@@ -78,8 +78,8 @@ mod tests {
             || Ok(()),
         )
         .expect("calibration");
-        assert_eq!(flash.reads, [(0x20000, 12)]);
-        let raw = flash.memory[0x20000..0x2000c].try_into().expect("record");
+        assert_eq!(flash.reads, [RECORD_TRANSFER]);
+        let raw = flash.memory[RECORD].try_into().expect("record");
         let record = Calib::from_le_bytes(&raw);
         assert_eq!(record.correction_ppb, -1500);
         assert!(record.header_valid());
@@ -123,7 +123,7 @@ mod tests {
         write_from_args(&matches, |_| Ok((&mut flash, 42)), &mut &pipe, || Ok(()))
             .expect("programming result");
         assert!(pipe.closed.get());
-        assert_eq!(flash.reads, [(0x20000, 12)]);
+        assert_eq!(flash.reads, [RECORD_TRANSFER]);
         assert_eq!(pipe.late_writes.get(), 0);
     }
 
