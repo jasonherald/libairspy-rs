@@ -46,16 +46,12 @@ const COMPOSITE_GAIN_MAX: u8 = 21;
 /// 12-bit stream uses every nibble.
 const ADC_WORD_LIMIT: u16 = 1 << 12;
 
-/// How long a capture may run before the suite declares the device
-/// stalled. The library's reader tolerates bulk timeouts exactly as
-/// C's event loop does, so a silent device would otherwise block a
-/// blocking iterator read forever.
+/// Fail a stalled hardware test independently of the reader's retry
+/// limit, including when a worker is stuck inside a USB call.
 const STALL_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Run a device-borrowing capture on a worker thread, failing the
-/// test if it does not finish within [`STALL_TIMEOUT`] — a silent
-/// device keeps the reader polling (C event-loop semantics), which
-/// would otherwise hang a blocking iterator read forever. The device
+/// test if it does not finish within [`STALL_TIMEOUT`]. The device
 /// moves through the worker and back so a timed-out capture cannot
 /// race a reopened handle.
 fn with_stall_guard<T: Send + 'static>(

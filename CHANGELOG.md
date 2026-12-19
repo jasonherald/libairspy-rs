@@ -16,6 +16,14 @@ by crates.io publishes of `libairspy-rs`.
 
 ### Fixed
 
+- **RX stops if the USB endpoint goes silent** ([#72](https://github.com/jasonherald/libairspy-rs/issues/72)).
+  Each 500 ms wait without a completion now counts toward the same 64
+  retries as short reads and transient USB errors. A full transfer resets
+  the count. With no completions at all, the reader stops after about
+  32.5 seconds and releases waiting consumers. If RX stops unexpectedly,
+  `airspy_rx` now reports an incomplete capture and exits with status 1.
+  Ctrl-C, the requested sample count and the WAV size limit still end
+  captures normally.
 - **Packed (`-p 1`) captures now match the C library's transfer size.**
   Each packed USB transfer carries 147,456 bytes, yielding 98,304 scalar
   samples (49,152 IQ pairs). Previously, packed captures used 262,144

@@ -5,7 +5,7 @@
 //!
 //! ## The transfer pool
 //!
-//! C queues `TRANSFER_COUNT` asynchronous 256 KiB URBs and swaps
+//! C queues `TRANSFER_COUNT` asynchronous transfers and swaps
 //! completed buffers into the ring from libusb's event loop. The reader
 //! side of that model lives behind the transport
 //! (`UsbTransport::run_bulk_stream`): the nusb backend keeps
@@ -335,6 +335,11 @@ impl Device {
     ///
     /// The callback runs on the consumer thread; return `true` to
     /// keep streaming, `false` to stop (C's nonzero-return stop).
+    ///
+    /// The reader retries up to 64 consecutive short reads, transient
+    /// transfer errors or 500 ms waits with no completion. A full transfer
+    /// resets the count. Disconnects, endpoint stalls and invalid requests
+    /// stop RX immediately.
     pub fn start_rx(
         &mut self,
         callback: impl FnMut(Transfer<'_>) -> bool + Send + 'static,
@@ -653,6 +658,7 @@ mod tests {
         assert!(!shared.streaming.load(Ordering::SeqCst));
     }
 
+    /// Full blocks on either side of a timeout arrive in order.
     #[test]
     fn end_to_end_stream_over_mock_transport() {
         use crate::commands::SampleType;
@@ -661,12 +667,12 @@ mod tests {
         use std::sync::mpsc;
 
         let transport = Arc::new(MockTransport::default());
-        // Three full buffers; the exhausted script then times out,
-        // keeping the stream alive until the test stops it.
         transport.script_bulk(vec![
             BulkRead::Fill(0xAB),
+            BulkRead::Timeout,
             BulkRead::Fill(0xCD),
             BulkRead::Fill(0xEF),
+            BulkRead::WaitForStop,
         ]);
         let mut device = Device::from_transport(Arc::clone(&transport) as Arc<_>);
         device.set_sample_type(SampleType::Raw).expect("set type");
@@ -692,8 +698,7 @@ mod tests {
             assert_eq!(dropped, 0);
         }
 
-        // The stream is still alive on timeouts; stop_rx tears it
-        // down and joins cleanly.
+        // The stream survived the timeout and can still be stopped cleanly.
         assert!(device.is_streaming());
         device.stop_rx().expect("stop");
         assert!(!device.is_streaming());
@@ -731,7 +736,7 @@ mod tests {
         use crate::transport::mock::{BulkRead, MockTransport};
 
         let transport = Arc::new(MockTransport::default());
-        transport.script_bulk(vec![BulkRead::Fill(0x11)]);
+        transport.script_bulk(vec![BulkRead::Fill(0x11), BulkRead::WaitForStop]);
         let mut device = Device::from_transport(Arc::clone(&transport) as Arc<_>);
         device.set_sample_type(SampleType::Raw).expect("set type");
         device.start_rx(|_| true).expect("start_rx");
@@ -767,7 +772,7 @@ mod tests {
         use crate::transport::mock::{BulkRead, MockTransport};
         use std::sync::mpsc;
         let transport = Arc::new(MockTransport::default());
-        transport.script_bulk(vec![BulkRead::Fill(0x33)]);
+        transport.script_bulk(vec![BulkRead::Fill(0x33), BulkRead::WaitForStop]);
         let mut device = Device::from_transport(Arc::clone(&transport) as Arc<_>);
         // Drain the open-time samplerate-query traffic before
         // scripting the IN-with-status status byte set_packing needs.
@@ -812,14 +817,13 @@ mod tests {
         }
     }
 
+    /// A disconnect stops the reader immediately, regardless of budget.
     #[test]
     fn disconnect_stops_stream() {
         use crate::commands::SampleType;
         use crate::device::Device;
         use crate::transport::mock::{BulkRead, MockTransport};
 
-        // Disconnected is the ONLY fatal transfer error: the device is
-        // really gone, so the stream must stop.
         let transport = Arc::new(MockTransport::default());
         transport.script_bulk(vec![BulkRead::Fail(
             nusb::transfer::TransferError::Disconnected,
@@ -880,7 +884,7 @@ mod tests {
         // OFF and RX commands (issue #75, finding #3), not deferred into
         // the reader.
         let transport = Arc::new(MockTransport::default());
-        transport.script_bulk(vec![BulkRead::Fill(0x11)]);
+        transport.script_bulk(vec![BulkRead::Fill(0x11), BulkRead::WaitForStop]);
         let mut device = Device::from_transport(Arc::clone(&transport) as Arc<_>);
         device.set_sample_type(SampleType::Raw).expect("set type");
         device.start_rx(|_| true).expect("start_rx");
@@ -903,35 +907,183 @@ mod tests {
         );
     }
 
+    /// Run through a complete failure streak. The callback must be
+    /// released before the sentinel block, then a new session must work.
+    fn assert_retry_limit(mut script: Vec<crate::transport::mock::BulkRead>) {
+        use crate::transport::MAX_BULK_RETRIES;
+        use crate::transport::mock::{BulkRead, MockTransport};
+        use std::sync::mpsc;
+
+        let transport = Arc::new(MockTransport::default());
+        assert_eq!(script.len(), MAX_BULK_RETRIES + 1);
+        // The terminal attempt must never be resubmitted. A timeout
+        // also leaves the original transfer pending.
+        let resubmissions = script[..MAX_BULK_RETRIES]
+            .iter()
+            .filter(|read| !matches!(read, BulkRead::Timeout))
+            .count();
+        script.push(BulkRead::Fill(0xAB));
+        transport.script_bulk(script);
+        let mut device = Device::from_transport(Arc::clone(&transport) as Arc<_>);
+        device.set_sample_type(SampleType::Raw).expect("set type");
+        let (tx, rx) = mpsc::channel();
+        device
+            .start_rx(move |_| tx.send(()).is_ok())
+            .expect("start_rx");
+
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(5)),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        );
+        assert!(!device.is_streaming());
+        assert_eq!(
+            transport.bulk_calls.lock().expect("mock lock").len(),
+            MAX_BULK_RETRIES + 1
+        );
+
+        assert_eq!(
+            transport.resubmissions.load(Ordering::SeqCst),
+            resubmissions
+        );
+
+        // Restart without an intervening stop_rx. The first wait times out
+        // again, which would stop the reader if the old counter survived.
+        transport.script_bulk(vec![
+            BulkRead::Timeout,
+            BulkRead::Fill(0xAB),
+            BulkRead::WaitForStop,
+        ]);
+        let (tx, rx) = mpsc::channel();
+        device
+            .start_rx(move |_| tx.send(()).is_ok())
+            .expect("restart");
+        rx.recv_timeout(Duration::from_secs(5))
+            .expect("delivery after restart");
+        device.stop_rx().expect("stop");
+    }
+
+    #[test]
+    fn only_completed_transfers_are_resubmitted() {
+        use crate::transport::UsbTransport;
+        use crate::transport::mock::{BulkRead, MockTransport};
+        use nusb::transfer::TransferError;
+
+        let transport = MockTransport::default();
+        transport.script_bulk(vec![
+            BulkRead::Timeout,
+            BulkRead::Fill(0xAB),
+            BulkRead::Timeout,
+            BulkRead::Short(0),
+            BulkRead::Fail(TransferError::Fault),
+            BulkRead::Fail(TransferError::Disconnected),
+        ]);
+        let shared = StreamShared::new(make_queue());
+        shared.streaming.store(true, Ordering::SeqCst);
+        transport.run_bulk_stream(BULK_ENDPOINT, &shared, BUFFER_SIZE);
+        assert!(!shared.running());
+        assert_eq!(transport.bulk_calls.lock().expect("mock lock").len(), 6);
+        // Only the full, short and transiently faulted buffers returned.
+        assert_eq!(transport.resubmissions.load(Ordering::SeqCst), 3);
+    }
+
+    #[test]
+    fn full_usb_transfer_resets_retries_even_when_dropped() {
+        use crate::transport::mock::{BulkRead, MockTransport};
+        use crate::transport::{MAX_BULK_RETRIES, UsbTransport};
+        use nusb::transfer::TransferError;
+
+        // No consumer. The first transfer uses the only queue buffer,
+        // so the second transfer must reset the count without delivery.
+        let shared = StreamShared::new(SampleQueue::with_pool(1, 1, BUFFER_SIZE));
+        let transport = MockTransport::default();
+        let mut script = vec![BulkRead::Fill(0xAB)];
+        script.extend(std::iter::repeat_n(BulkRead::Timeout, MAX_BULK_RETRIES));
+        script.push(BulkRead::Fill(0xCD));
+        script.push(BulkRead::Timeout);
+        script.push(BulkRead::Fail(TransferError::Disconnected));
+        let waits = script.len();
+        transport.script_bulk(script);
+        shared.streaming.store(true, Ordering::SeqCst);
+        transport.run_bulk_stream(BULK_ENDPOINT, &shared, BUFFER_SIZE);
+        assert_eq!(transport.bulk_calls.lock().expect("mock lock").len(), waits);
+        assert_eq!(shared.queue.state.lock().expect("queue").dropped, 1);
+    }
+
+    /// A silent endpoint must release the callback even without a USB completion.
+    #[test]
+    fn pending_transfer_timeouts_stop_at_the_retry_limit() {
+        use crate::transport::{MAX_BULK_RETRIES, mock::BulkRead};
+        // Keep the documented retry window independent of the implementation.
+        assert_eq!(MAX_BULK_RETRIES, 64);
+        assert_retry_limit(vec![BulkRead::Timeout; MAX_BULK_RETRIES + 1]);
+    }
+
+    /// A persistent fault must stop the reader even if the device stays connected.
     #[test]
     fn persistent_fault_stops_stream() {
-        use crate::commands::SampleType;
-        use crate::device::Device;
-        use crate::transport::MAX_CONSECUTIVE_TRANSFER_ERRORS;
-        use crate::transport::mock::{BulkRead, MockTransport};
+        use crate::transport::{MAX_BULK_RETRIES, mock::BulkRead};
+        use nusb::transfer::TransferError;
+        assert_retry_limit(vec![
+            BulkRead::Fail(TransferError::Fault);
+            MAX_BULK_RETRIES + 1
+        ]);
+    }
 
-        // A single Fault is tolerated (see transient_error_does_not_stop_stream),
-        // but a PERSISTENT storm with no good transfer in between must stop
-        // the reader rather than spin forever (issue #75, finding #5).
-        // Script more consecutive faults than the cap so the stream stops
-        // on its own.
+    /// Changing failure modes must not extend the retry budget.
+    #[test]
+    fn mixed_failures_share_one_retry_limit() {
+        use crate::transport::{MAX_BULK_RETRIES, mock::BulkRead};
+        use nusb::transfer::TransferError;
+        let failures = [
+            BulkRead::Timeout,
+            BulkRead::Short(0),
+            BulkRead::Short(100),
+            BulkRead::Fail(TransferError::Fault),
+            BulkRead::Fail(TransferError::Cancelled),
+            BulkRead::Fail(TransferError::Unknown(1)),
+        ];
+        assert_retry_limit(
+            failures
+                .into_iter()
+                .cycle()
+                .take(MAX_BULK_RETRIES + 1)
+                .collect(),
+        );
+    }
+
+    /// A full block can arrive on the last retry and restore the entire budget.
+    #[test]
+    fn full_transfer_resets_the_retry_limit() {
+        use crate::transport::MAX_BULK_RETRIES;
+        use crate::transport::mock::{BulkRead, MockTransport};
+        use std::sync::mpsc;
+
         let transport = Arc::new(MockTransport::default());
-        let faults: Vec<BulkRead> = (0..(MAX_CONSECUTIVE_TRANSFER_ERRORS + 5))
-            .map(|_| BulkRead::Fail(nusb::transfer::TransferError::Fault))
-            .collect();
-        transport.script_bulk(faults);
+        let mut script = vec![BulkRead::Timeout; MAX_BULK_RETRIES];
+        script.push(BulkRead::Fill(0xAB));
+        script.extend(std::iter::repeat_n(BulkRead::Short(0), MAX_BULK_RETRIES));
+        script.push(BulkRead::Fill(0xCD));
+        script.push(BulkRead::WaitForStop);
+        transport.script_bulk(script);
         let mut device = Device::from_transport(transport as Arc<_>);
         device.set_sample_type(SampleType::Raw).expect("set type");
-        device.start_rx(|_| true).expect("start_rx");
+        let (tx, rx) = mpsc::channel();
+        device
+            .start_rx(move |transfer| {
+                let Samples::Raw(bytes) = transfer.samples else {
+                    unreachable!("RAW stream");
+                };
+                tx.send((bytes[0], bytes.len())).is_ok()
+            })
+            .expect("start_rx");
 
-        let deadline = std::time::Instant::now() + core::time::Duration::from_secs(10);
-        while device.is_streaming() && std::time::Instant::now() < deadline {
-            std::thread::sleep(core::time::Duration::from_millis(10));
+        for expected in [0xAB, 0xCD] {
+            assert_eq!(
+                rx.recv_timeout(Duration::from_secs(5)).expect("full block"),
+                (expected, BUFFER_SIZE)
+            );
         }
-        assert!(
-            !device.is_streaming(),
-            "a persistent fault storm must stop the stream, not spin",
-        );
+        assert!(device.is_streaming());
         device.stop_rx().expect("stop");
     }
 
@@ -950,6 +1102,7 @@ mod tests {
             BulkRead::Fail(nusb::transfer::TransferError::Fault),
             BulkRead::Fill(0xAB),
             BulkRead::Fill(0xCD),
+            BulkRead::WaitForStop,
         ]);
         let mut device = Device::from_transport(Arc::clone(&transport) as Arc<_>);
         device.set_sample_type(SampleType::Raw).expect("set type");
@@ -995,7 +1148,8 @@ mod tests {
         let transport = Arc::new(MockTransport::default());
         // Far more full buffers than the SampleQueue pool can hold at
         // once, so try_acquire_free must return None (→ drop) for many.
-        let fills: Vec<BulkRead> = (0..40).map(|_| BulkRead::Fill(0x5A)).collect();
+        let mut fills = vec![BulkRead::Fill(0x5A); 40];
+        fills.push(BulkRead::WaitForStop);
         transport.script_bulk(fills);
         let mut device = Device::from_transport(Arc::clone(&transport) as Arc<_>);
         device.set_sample_type(SampleType::Raw).expect("set type");
@@ -1037,7 +1191,7 @@ mod tests {
         use std::sync::mpsc;
 
         let transport = Arc::new(MockTransport::default());
-        transport.script_bulk(vec![BulkRead::Short(100)]);
+        transport.script_bulk(vec![BulkRead::Short(100), BulkRead::WaitForStop]);
         let mut device = Device::from_transport(transport as Arc<_>);
         device.set_sample_type(SampleType::Raw).expect("set type");
 

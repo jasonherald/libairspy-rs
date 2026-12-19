@@ -501,7 +501,7 @@ pub(crate) mod tests {
     fn set_packing_busy_while_streaming() {
         use crate::transport::mock::BulkRead;
         let (transport, mut device) = mock_device();
-        transport.script_bulk(vec![BulkRead::Fill(0)]);
+        transport.script_bulk(vec![BulkRead::WaitForStop]);
         device
             .set_sample_type(crate::commands::SampleType::Raw)
             .expect("type");

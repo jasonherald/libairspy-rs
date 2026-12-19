@@ -405,6 +405,7 @@ fn run(config: &Config) -> i32 {
     eprintln!("Stop with Ctrl-C");
     std::thread::sleep(LOOP_SLEEP);
     stream_loop(&device, &shared);
+    let exit_requested = DO_EXIT.load(Ordering::SeqCst);
     // C's is_streaming stays true after the callback stops the
     // stream, so its loop always leaves via the budget branch and a
     // completed -n capture prints "User cancel, exiting...". Our
@@ -422,10 +423,24 @@ fn run(config: &Config) -> i32 {
     drop(device);
 
     let output_ok = finalize_output(config, &shared, wav_sample_per_sec);
+    // Check after joining the consumer so the final write is accounted for.
+    let remaining = lock_shared(&shared).remaining;
+    let status = capture_status(output_ok, remaining, exit_requested);
     eprintln!("done");
-    // Deviation: C returns EXIT_SUCCESS even for truncated or
-    // unfinalized captures; a failed output surfaces as status 1.
-    i32::from(!output_ok)
+    status
+}
+
+/// Normal stops are a signal, the `-n` limit or the WAV size cap.
+/// An open-ended capture has no byte limit and should run until signalled.
+fn capture_status(output_ok: bool, remaining: Option<u64>, exit_requested: bool) -> i32 {
+    if !output_ok {
+        return 1;
+    }
+    if !exit_requested && remaining != Some(0) {
+        eprintln!("Capture incomplete: RX stopped unexpectedly");
+        return 1;
+    }
+    0
 }
 
 /// The end-of-main file handling: flush and close the stream, then
@@ -478,4 +493,29 @@ fn rewrite_wav_header(config: &Config, wav_sample_per_sec: u32) -> Result<(), St
     file.seek(SeekFrom::Start(0)).map_err(|_| fail())?;
     file.write_all(&header).map_err(|_| fail())?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::capture_status;
+
+    #[test]
+    fn unexpected_stop_fails_continuous_and_unfinished_captures() {
+        assert_eq!(capture_status(true, None, false), 1);
+        assert_eq!(capture_status(true, Some(1), false), 1);
+    }
+
+    #[test]
+    fn reaching_sample_count_or_wav_cap_is_successful() {
+        assert_eq!(capture_status(true, Some(0), false), 0);
+        assert_eq!(capture_status(true, Some(0), true), 0);
+    }
+
+    #[test]
+    fn cancellation_allows_partial_capture_but_never_masks_output_failure() {
+        assert_eq!(capture_status(true, None, true), 0);
+        assert_eq!(capture_status(true, Some(8192), true), 0);
+        assert_eq!(capture_status(false, Some(8192), true), 1);
+        assert_eq!(capture_status(false, Some(0), false), 1);
+    }
 }
