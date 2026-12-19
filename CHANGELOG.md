@@ -16,8 +16,9 @@ by crates.io publishes of `libairspy-rs`.
   methods retain their behavior.
 - Firmware and calibration writes stop on ambiguous, unreadable, busy
   or mismatched targets. Both tools accept `-s` and `--serial` and require
-  a unique serial for writes with multiple radios connected. Explicit
-  serial zero is rejected for reads and writes
+  a unique serial for writes with multiple radios connected. Reads by
+  serial also verify board identity. Both tools reject explicit serial
+  zero for reads and writes
   ([#96](https://github.com/jasonherald/libairspy-rs/issues/96)).
 
 ### Fixed

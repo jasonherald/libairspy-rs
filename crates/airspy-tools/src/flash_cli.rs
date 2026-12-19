@@ -5,6 +5,7 @@
 
 mod firmware;
 pub use firmware::write_firmware;
+use libairspy_rs::{Device, SelectionError};
 
 /// `MAX_LENGTH` in `airspy_spiflash.c` — "8 Mbit flash" (1 MiB).
 pub const MAX_LENGTH: u32 = 0x0010_0000;
@@ -13,6 +14,32 @@ pub const MAX_LENGTH: u32 = 0x0010_0000;
 /// `main()` (`xfer_len = (tmp_length > 256) ? 256 : tmp_length` in
 /// `airspy_spiflash.c`).
 const XFER_CHUNK: u32 = 256;
+
+/// Open a radio for calibration or flash reads. Only unfiltered reads
+/// may use the first available radio. A requested serial must be verified
+/// before displaying a record or creating a backup file.
+pub fn open_flash_reader(matches: &clap::ArgMatches) -> Option<Device> {
+    match open_reader_with(matches, Device::open, Device::open_verified) {
+        Ok(device) => Some(device),
+        Err(error) => {
+            eprintln!("Cannot open Airspy for reading: {error}");
+            None
+        }
+    }
+}
+
+fn open_reader_with<T>(
+    matches: &clap::ArgMatches,
+    first: impl FnOnce() -> libairspy_rs::Result<T>,
+    verified: impl FnOnce(Option<u64>) -> Result<(T, u64), SelectionError>,
+) -> Result<T, SelectionError> {
+    let Some(&requested) = matches.get_one::<u64>("serial") else {
+        return Ok(first()?);
+    };
+    let (device, serial) = verified(Some(requested))?;
+    println!("Target Airspy serial 0x{serial:016X}");
+    Ok(device)
+}
 
 /// Why a requested range is invalid.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -98,6 +125,51 @@ mod tests {
             validate_range(u32::MAX, u32::MAX),
             Err(FlashRangeError::ExceedsFlash)
         );
+    }
+
+    #[test]
+    fn unfiltered_read_still_opens_the_first_available_radio() {
+        let args = crate::calib_args::calib_command()
+            .try_get_matches_from(["t", "-r"])
+            .expect("parse");
+        let result = open_reader_with(&args, || Ok("first"), |_| Err(SelectionError::Ambiguous));
+        assert_eq!(result.expect("unfiltered read"), "first");
+    }
+
+    #[test]
+    fn board_specific_reads_require_a_verified_match_without_fallback() {
+        let calibration = crate::calib_args::calib_command()
+            .try_get_matches_from(["t", "-r", "--serial", "42"])
+            .expect("calibration");
+        let flash = flash_command()
+            .try_get_matches_from(["t", "-r", "backup", "-l", "12", "-s", "42"])
+            .expect("flash");
+        for args in [calibration, flash] {
+            let mut fallback = false;
+            for error in [
+                SelectionError::Ambiguous,
+                SelectionError::Mismatch {
+                    descriptor: 42,
+                    board: 7,
+                },
+            ] {
+                let result = open_reader_with(
+                    &args,
+                    || {
+                        fallback = true;
+                        Ok("wrong")
+                    },
+                    |requested| {
+                        assert_eq!(requested, Some(42));
+                        Err(error)
+                    },
+                );
+                assert!(result.is_err());
+            }
+            assert!(!fallback);
+            let selected = open_reader_with(&args, || Ok("first"), |_| Ok(("selected", 42)));
+            assert_eq!(selected.expect("verified read"), "selected");
+        }
     }
 
     #[test]

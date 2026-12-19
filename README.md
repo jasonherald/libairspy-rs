@@ -99,7 +99,13 @@ one board. Every connected Airspy must have a readable, valid USB serial.
 If a radio cannot be identified, disconnect the other radios and check USB
 permissions. A busy target stops the write. The tools compare the selected
 USB serial with the opened board's identity and print the verified serial
-before erasing. Reads without a serial still use the first available board.
+before erasing. Reads by serial use the same identity checks before
+displaying a record or opening a backup file. Reads without a serial
+still use the first available board.
+
+The calibration writer prints the planned timestamp and correction
+before erasing. Check its exit status and read the calibration back to
+confirm the stored values.
 
 ## Backing up and updating firmware
 

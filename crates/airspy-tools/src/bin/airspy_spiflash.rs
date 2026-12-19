@@ -4,8 +4,9 @@ use std::io::Write;
 use std::process::ExitCode;
 
 use airspy_tools::flash_args::flash_command;
-use airspy_tools::flash_cli::{FlashRangeError, transfer_chunks, validate_range, write_firmware};
-use airspy_tools::gpio_cli::open_from_matches;
+use airspy_tools::flash_cli::{
+    FlashRangeError, open_flash_reader, transfer_chunks, validate_range, write_firmware,
+};
 use libairspy_rs::Device;
 
 /// Print a range error with C's stderr messages.
@@ -55,7 +56,7 @@ fn main() -> ExitCode {
     run(
         &matches,
         |path, address, length| {
-            let device = open_from_matches(&matches).ok_or(())?;
+            let device = open_flash_reader(&matches).ok_or(())?;
             read_flash(&device, path, address, length)
         },
         || write_firmware(&matches),

@@ -1,7 +1,6 @@
 //! Port of `airspy_calibrate.c`: read or write the calibration
 //! record stored in the SPI flash (offset 0x20000, sector 2).
-//! Output streams and formats track the C tool so the two are
-//! diffable.
+//! The writer prints and flushes the complete plan before erasing.
 
 use std::io::Write;
 use std::process::ExitCode;
@@ -10,17 +9,17 @@ use airspy_tools::calib_args::calib_command;
 use airspy_tools::calib_cli::{
     CALIB_HEADER, CALIB_LEN, CALIB_OFFSET, CALIB_SECTOR, Calib, format_calib_time,
 };
-use airspy_tools::gpio_cli::open_from_matches;
+use airspy_tools::flash_cli::open_flash_reader;
 use jiff::{Timestamp, tz::TimeZone};
 use libairspy_rs::{Device, SelectionError};
 
-/// The shared timestamp + ppb print of the C read and write paths.
-fn print_calib(calib: &Calib) {
-    println!(
+/// The timestamp and correction fields shared by reads and write plans.
+fn format_calib(calib: &Calib) -> String {
+    format!(
         "Calibration timestamp: {}\nCalibration correction in ppb: {}",
         format_calib_time(calib.timestamp, TimeZone::system()),
         calib.correction_ppb
-    );
+    )
 }
 
 /// The `-r` path: one 12-byte flash read, then the display.
@@ -44,7 +43,7 @@ fn read_calibration(device: &Device) -> Result<(), ()> {
             calib.header
         );
     }
-    print_calib(&calib);
+    println!("{}", format_calib(&calib));
     Ok(())
 }
 
@@ -63,7 +62,7 @@ fn write_calibration<T>(
     open: impl FnOnce(Option<u64>) -> Result<(T, u64), SelectionError>,
     program: impl FnOnce(&T, &Calib) -> Result<(), String>,
     output: &mut impl Write,
-) -> Result<Calib, String> {
+) -> Result<(), String> {
     let correction_ppb = *matches
         .get_one::<i32>("write")
         .ok_or("missing calibration")?;
@@ -82,20 +81,21 @@ fn write_calibration<T>(
     writeln!(
         output,
         "Target Airspy serial 0x{serial:016X}\n\
-         Erase sector {CALIB_SECTOR} and write {CALIB_LEN} calibration bytes \
-         at 0x{CALIB_OFFSET:06x} ({correction_ppb} ppb)."
+         Planned erase of sector {CALIB_SECTOR} and write of {CALIB_LEN} calibration bytes \
+         at 0x{CALIB_OFFSET:06x}.\n{}",
+        format_calib(&calib)
     )
     .and_then(|()| output.flush())
     .map_err(|e| format!("cannot display the calibration plan: {e}"))?;
-    program(&device, &calib)?;
-    Ok(calib)
+    // A closed progress pipe must never mask a completed write.
+    program(&device, &calib)
 }
 
 fn main() -> ExitCode {
     airspy_tools::reset_sigpipe();
     let matches = calib_command().get_matches();
     if matches.get_flag("read") {
-        let Some(device) = open_from_matches(&matches) else {
+        let Some(device) = open_flash_reader(&matches) else {
             return ExitCode::FAILURE;
         };
         return match read_calibration(&device) {
@@ -109,10 +109,7 @@ fn main() -> ExitCode {
         program,
         &mut std::io::stdout(),
     ) {
-        Ok(calib) => {
-            print_calib(&calib);
-            ExitCode::SUCCESS
-        }
+        Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("Calibration failed: {error}");
             ExitCode::FAILURE
@@ -149,8 +146,54 @@ mod tests {
         assert!(programmed);
         let message = String::from_utf8(output).expect("plan");
         assert!(message.contains("0x0000000000001234"));
-        assert!(message.contains("Erase sector 2"));
-        assert!(message.contains("-1500 ppb"));
+        assert!(message.contains("erase of sector 2"));
+        assert!(message.contains("Calibration timestamp:"));
+        assert!(message.contains("Calibration correction in ppb: -1500"));
+    }
+
+    #[test]
+    fn closing_the_output_after_the_plan_does_not_mask_success() {
+        use std::cell::Cell;
+
+        #[derive(Default)]
+        struct Pipe {
+            closed: Cell<bool>,
+            late_writes: Cell<usize>,
+        }
+
+        impl Write for &Pipe {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                if self.closed.get() {
+                    self.late_writes.update(|n| n + 1);
+                    return Err(std::io::ErrorKind::BrokenPipe.into());
+                }
+                Ok(bytes.len())
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                self.closed.set(true);
+                Ok(())
+            }
+        }
+
+        let matches = calib_command()
+            .try_get_matches_from(["t", "-w", "42", "--force"])
+            .expect("parse calibration");
+        let pipe = Pipe::default();
+        let mut programmed = false;
+        write_calibration(
+            &matches,
+            |_| Ok(((), 42)),
+            |(), _| {
+                assert!(pipe.closed.get(), "flush must precede erase");
+                programmed = true;
+                Ok(())
+            },
+            &mut &pipe,
+        )
+        .expect("programming result");
+        assert!(programmed);
+        assert_eq!(pipe.late_writes.get(), 0);
     }
 
     #[test]
