@@ -99,8 +99,10 @@ and a `0x` prefix for hexadecimal values.
 2. Obtain the complete raw `airspy_rom_to_ram.bin` for your hardware from
    the [Airspy firmware releases](https://github.com/airspy/airspyone_firmware/releases).
    Check its source and integrity independently. The tool checks size,
-   stack pointer and reset vector. A truncated or incorrect image can
-   still pass those checks.
+   stack pointer and reset vector. It supports the
+   [zero-based M4 ROM layout](https://github.com/airspy/airspyone_firmware/blob/v1.0.0-rc10-6/common/LPC4370_M4_rom_to_ram.ld#L23-L31)
+   with a Thumb reset handler inside the image. A truncated or
+   incorrect image can still pass those checks.
 3. Use `-w` only for a firmware replacement starting at zero, up to 65,536
    bytes. Archives, fragments and full flash backups are unsuitable.
    `-l` applies only to reads. **`--force` authorizes immediate erasure**

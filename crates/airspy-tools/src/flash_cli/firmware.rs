@@ -173,10 +173,20 @@ fn check_vectors(image: &[u8]) -> Result<(), String> {
     if !(0x1008_0001..=0x1009_2000).contains(&sp) || !sp.is_multiple_of(8) {
         return Err("invalid Airspy firmware stack pointer".into());
     }
-    // The Thumb bit is set, so the vector points one byte into the
-    // first halfword. It must fit after the 16 core exception vectors.
-    let entry = u32::from_le_bytes(*reset);
-    if entry & 1 == 0 || entry < 16 * 4 || entry as usize >= image.len() {
+    check_reset_vector(u32::from_le_bytes(*reset), image.len())
+}
+
+/// Only support the raw `airspy_rom_to_ram.bin` format. The linker
+/// places the vector table and code in the M4's zero-based `rom`
+/// shadow. The physical `rom_flash` address 0x80000000 and the local
+/// RAM address 0x10000000 are copy addresses, invalid as reset PCs.
+fn check_reset_vector(entry: u32, image_len: usize) -> Result<(), String> {
+    const ROM_ORIGIN: usize = 0x0000_0000;
+    const CODE_START: usize = ROM_ORIGIN + 16 * 4; // skip the core exception vectors
+    // Clear the Thumb bit and require a complete first halfword.
+    let handler = (entry & !1) as usize;
+    let last_start = ROM_ORIGIN + image_len.saturating_sub(2);
+    if entry & 1 == 0 || !(CODE_START..=last_start).contains(&handler) {
         return Err("invalid or missing firmware reset handler".into());
     }
     Ok(())

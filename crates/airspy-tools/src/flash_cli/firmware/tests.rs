@@ -83,12 +83,9 @@ fn assert_rejected(address: u32, size: u64, input: impl Read) {
 
 #[test]
 fn parsed_write_options_reach_the_plan_before_open() {
-    let path = std::env::temp_dir().join(format!("airspy-plan-{}.bin", std::process::id()));
+    let mut fixture = tempfile::NamedTempFile::new().expect("new fixture");
     let data = image(512);
-    File::create_new(&path)
-        .expect("new fixture")
-        .write_all(&data)
-        .expect("fixture");
+    fixture.write_all(&data).expect("fixture");
     let mut flash = FakeFlash::new();
     let mut opens = 0;
     let mut run = |address: &str, serial: &str| {
@@ -96,7 +93,7 @@ fn parsed_write_options_reach_the_plan_before_open() {
             .try_get_matches_from([
                 "t",
                 "-w",
-                path.to_str().expect("path"),
+                fixture.path().to_str().expect("path"),
                 "--force",
                 "-a",
                 address,
@@ -116,13 +113,35 @@ fn parsed_write_options_reach_the_plan_before_open() {
     let offset = run("0x10000", "0x1234567890abcdef");
     let wrong_board = run("0", "0x1234");
     let valid = run("0", "0x1234567890abcdef");
-    std::fs::remove_file(path).expect("remove fixture");
     assert!(offset.is_err());
     assert!(wrong_board.is_err());
     valid.expect("replace firmware");
     assert_eq!(opens, 2);
     assert_eq!(flash.erases, 1);
     assert_eq!(&flash.memory[..512], data.as_slice());
+}
+
+#[test]
+fn reject_missing_and_non_regular_inputs_before_open() {
+    let dir = tempfile::tempdir().expect("fixture directory");
+    for path in [dir.path().to_owned(), dir.path().join("missing.bin")] {
+        let matches = crate::flash_args::flash_command()
+            .try_get_matches_from(["t", "-w", path.to_str().expect("path"), "--force"])
+            .expect("parse write");
+        let mut flash = FakeFlash::new();
+        let mut opened = false;
+        let result = write_from_args(
+            &matches,
+            || {
+                opened = true;
+                Some(&mut flash)
+            },
+            &mut Vec::new(),
+        );
+        assert!(result.is_err());
+        assert!(!opened);
+        assert_eq!(flash.erases, 0);
+    }
 }
 
 #[test]
@@ -164,6 +183,19 @@ fn reject_missing_or_implausible_vectors_before_open() {
     }
     // A Thumb instruction at offset 128 needs at least two bytes.
     assert_rejected(0, 129, &image(512)[..129]);
+}
+
+#[test]
+fn reset_handler_must_fit_in_the_zero_based_m4_rom_shadow() {
+    // rc10-6 links the reset handler at 0x13a8 in the shadow region.
+    assert!(check_reset_vector(0x13a9, 21_556).is_ok());
+    for entry in [0x8000_13a9, 0x1000_13a9, 0x13a8, 0x3f] {
+        assert!(check_reset_vector(entry, 21_556).is_err());
+    }
+    assert!(check_reset_vector(0x13a9, 0x13a9).is_err());
+    assert!(check_reset_vector(0x13a9, 0x13aa).is_ok());
+    assert!(check_reset_vector(0xffff, SECTOR).is_ok());
+    assert!(check_reset_vector(0x1_0001, SECTOR).is_err());
 }
 
 #[test]

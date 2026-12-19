@@ -52,8 +52,23 @@ fn read_flash(device: &Device, path: &str, address: u32, length: u32) -> Result<
 fn main() -> ExitCode {
     airspy_tools::reset_sigpipe();
     let matches = flash_command().get_matches();
+    run(
+        &matches,
+        |path, address, length| {
+            let device = open_from_matches(&matches).ok_or(())?;
+            read_flash(&device, path, address, length)
+        },
+        || write_firmware(&matches),
+    )
+}
+
+fn run(
+    matches: &clap::ArgMatches,
+    read: impl FnOnce(&str, u32, u32) -> Result<(), ()>,
+    write: impl FnOnce() -> Result<(), String>,
+) -> ExitCode {
     let Some(path) = matches.get_one::<String>("read") else {
-        return match write_firmware(&matches) {
+        return match write() {
             Ok(()) => ExitCode::SUCCESS,
             Err(error) => {
                 eprintln!("Firmware update failed: {error}");
@@ -68,11 +83,57 @@ fn main() -> ExitCode {
         print_range_error(error, address, u64::from(length));
         return ExitCode::FAILURE;
     }
-    let Some(device) = open_from_matches(&matches) else {
-        return ExitCode::FAILURE;
-    };
-    match read_flash(&device, path, address, length) {
+    match read(path, address, length) {
         Ok(()) => ExitCode::SUCCESS,
         Err(()) => ExitCode::FAILURE,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_can_reach_the_last_flash_byte_without_entering_the_writer() {
+        let matches = flash_command()
+            .try_get_matches_from(["t", "-r", "dump", "-a", "0xfffff", "-l", "1"])
+            .expect("parse read");
+        let result = run(
+            &matches,
+            |path, address, length| {
+                assert_eq!((path, address, length), ("dump", 0xfffff, 1));
+                Ok(())
+            },
+            || Err("unexpected write".into()),
+        );
+        assert_eq!(result, ExitCode::SUCCESS);
+    }
+
+    #[test]
+    fn invalid_reads_reach_neither_device_operation() {
+        for length in ["0", "2"] {
+            let matches = flash_command()
+                .try_get_matches_from(["t", "-r", "dump", "-a", "0xfffff", "-l", length])
+                .expect("parse read");
+            assert_eq!(
+                run(&matches, |_, _, _| Ok(()), || Ok(())),
+                ExitCode::FAILURE
+            );
+        }
+    }
+
+    #[test]
+    fn confirmed_write_propagates_the_firmware_result() {
+        let matches = flash_command()
+            .try_get_matches_from(["t", "-w", "fw.bin", "--force"])
+            .expect("parse write");
+        assert_eq!(
+            run(&matches, |_, _, _| Err(()), || Ok(())),
+            ExitCode::SUCCESS
+        );
+        assert_eq!(
+            run(&matches, |_, _, _| Ok(()), || Err("rejected".into())),
+            ExitCode::FAILURE
+        );
     }
 }

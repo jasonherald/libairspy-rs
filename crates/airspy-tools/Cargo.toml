@@ -15,5 +15,8 @@ jiff.workspace = true
 ctrlc.workspace = true
 libc.workspace = true
 
+[dev-dependencies]
+tempfile = "3"
+
 [lints]
 workspace = true
