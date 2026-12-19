@@ -6,6 +6,7 @@
 
 use libairspy_rs::Samples;
 use libairspy_rs::commands::SampleType;
+pub use libairspy_rs::device::MIN_SAMPLERATE_BY_VALUE;
 
 use crate::wav::WavParams;
 
@@ -39,9 +40,6 @@ pub const SENSITIVITY_GAIN_MAX: u32 = 21;
 pub const BIAST_MAX: u32 = 1;
 /// `SAMPLES_TO_XFER_MAX_U64` in `airspy_rx.c`.
 pub const SAMPLES_TO_XFER_MAX: u64 = 0x8000_0000_0000_0000;
-/// `MIN_SAMPLERATE_BY_VALUE` in `airspy_rx.c` — `-a` values at or below
-/// this are sample-rate-table indices, larger values are literal Hz.
-pub const MIN_SAMPLERATE_BY_VALUE: u32 = 1_000_000;
 /// `FD_BUFFER_SIZE` in `airspy_rx.c` — the `setvbuf` output buffer.
 pub const FD_BUFFER_SIZE: usize = 16 * 1024;
 
@@ -247,12 +245,11 @@ pub fn bytes_to_xfer(
         / 8
 }
 
-/// The sample-rate resolution in `airspy_rx.c` `main()`: values at or
-/// below [`MIN_SAMPLERATE_BY_VALUE`] index the supported-rate table
-/// (`None` when out of range — C errors out), larger values are
-/// literal Hz.
+/// Resolve the display and WAV rate from the active sample type's table.
+/// Use the driver's inclusive Hz threshold. The C tool incorrectly treats
+/// exactly 1 MHz as an index even though the driver accepts it as Hz.
 pub fn resolve_display_rate(sample_rate_val: u32, rates: &[u32]) -> Option<u32> {
-    if sample_rate_val <= MIN_SAMPLERATE_BY_VALUE {
+    if sample_rate_val < MIN_SAMPLERATE_BY_VALUE {
         rates.get(sample_rate_val as usize).copied()
     } else {
         Some(sample_rate_val)
@@ -514,14 +511,12 @@ mod tests {
 
     #[test]
     fn resolve_display_rate_treats_small_values_as_indices() {
-        // main() in airspy_rx.c: sample_rate_val <=
-        // MIN_SAMPLERATE_BY_VALUE selects supported_samplerates[val]
-        // (val >= count is an error); larger values are literal Hz.
         let rates = [10_000_000, 2_500_000];
         assert_eq!(resolve_display_rate(0, &rates), Some(10_000_000));
         assert_eq!(resolve_display_rate(1, &rates), Some(2_500_000));
         assert_eq!(resolve_display_rate(2, &rates), None);
-        assert_eq!(resolve_display_rate(1_000_000, &rates), None);
+        assert_eq!(resolve_display_rate(999_999, &rates), None);
+        assert_eq!(resolve_display_rate(1_000_000, &rates), Some(1_000_000));
         assert_eq!(resolve_display_rate(1_000_001, &rates), Some(1_000_001));
         assert_eq!(resolve_display_rate(6_000_000, &rates), Some(6_000_000));
     }

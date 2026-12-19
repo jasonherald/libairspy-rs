@@ -31,6 +31,17 @@ to disable both AGCs and apply the three gains. The linearity and
 sensitivity presets also disable both AGCs. Individual gain setters
 leave the AGC modes unchanged.
 
+## Selecting a sample rate
+
+Choose the sample type first, then read `device.samplerates()`. Each
+entry gives the output rate for that format. Real and RAW rates are
+twice the IQ rates at the same index.
+
+With 0.3.1, pass the zero-based index to `device.set_samplerate()` for
+real and RAW formats. Its literal lookup uses the undoubled IQ table.
+The development branch matches literal Hz against the active format's
+rates. Index selection stays the same.
+
 ## SPI flash
 
 Keep raw reads and writes to 1–256 bytes per request, entirely within

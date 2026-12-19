@@ -63,6 +63,18 @@ and sensitivity presets disable LNA and mixer AGC. For custom gains,
 mixer and VGA to the same values as linearity 14.
 See the [R2 measurements](https://github.com/jasonherald/libairspy-rs/issues/73#issuecomment-7873329925).
 
+### Selecting a sample rate
+
+Set the sample type before calling `device.samplerates()`. A firmware
+entry that produces 3 million IQ samples per second produces 6 million
+real or RAW samples per second. Its zero-based index stays the same.
+
+On the development branch, `device.set_samplerate()` and `airspy_rx -a`
+interpret values from 1,000,000 upward as output Hz for the selected
+type. With IQ rates of 6 and 3 MHz, `-t 3 -a 6000000` and `-t 3 -a 1`
+both select 6 MHz real output. In version 0.3.1, use the index for
+real and RAW output to avoid matching an undoubled IQ rate.
+
 ## Building
 
 The minimum supported Rust version is 1.95. For development, rustup uses

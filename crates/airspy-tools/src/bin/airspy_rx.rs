@@ -115,9 +115,24 @@ fn main() {
     std::process::exit(run(&config));
 }
 
+/// Use the active sample type's table for the WAV and display rate.
+/// Pass the original request through so an explicit index stays an index.
+fn configure_samplerate(
+    requested: u32,
+    rates: &[u32],
+    set: impl FnOnce(u32) -> Result<(), Error>,
+) -> Result<u32, ()> {
+    let Some(rate) = resolve_display_rate(requested, rates) else {
+        eprintln!("argument error: unsupported sample rate");
+        return Err(());
+    };
+    set(requested).map_err(|err| print_error("airspy_set_samplerate()", &err))?;
+    Ok(rate)
+}
+
 /// The verbose `sample_rate -a` line from C `main()`.
-fn print_samplerate(config: &Config, wav_sample_per_sec: u32) {
-    eprintln!(
+fn format_samplerate(config: &Config, wav_sample_per_sec: u32) -> String {
+    format!(
         "sample_rate -a {} ({:.6} MSPS {})",
         config.sample_rate_val,
         f64::from(wav_sample_per_sec) * HZ_TO_MSPS,
@@ -126,7 +141,7 @@ fn print_samplerate(config: &Config, wav_sample_per_sec: u32) {
         } else {
             "IQ"
         }
-    );
+    )
 }
 
 /// The `airspy_board_partid_serialno_read` call and serial print
@@ -168,20 +183,12 @@ fn open_configured_device(config: &Config) -> Result<(Device, u32), ()> {
         return Err(());
     }
 
-    // C: airspy_get_samplerates count + table read, then the index-
-    // or-literal resolution for the WAV/display rate.
-    let rates = device.samplerates();
-    let Some(wav_sample_per_sec) = resolve_display_rate(config.sample_rate_val, &rates) else {
-        eprintln!("argument error: unsupported sample rate");
-        return Err(());
-    };
-
-    if let Err(err) = device.set_samplerate(config.sample_rate_val) {
-        print_error("airspy_set_samplerate()", &err);
-        return Err(());
-    }
+    let wav_sample_per_sec =
+        configure_samplerate(config.sample_rate_val, &device.samplerates(), |rate| {
+            device.set_samplerate(rate)
+        })?;
     if config.verbose {
-        print_samplerate(config, wav_sample_per_sec);
+        eprintln!("{}", format_samplerate(config, wav_sample_per_sec));
     }
 
     print_device_serial(&device)?;
@@ -518,7 +525,10 @@ fn rewrite_wav_header(config: &Config, wav_sample_per_sec: u32) -> Result<(), St
 
 #[cfg(test)]
 mod tests {
-    use super::{Args, Config, TunerSetting, build_config, capture_status, configure_tuner};
+    use super::{
+        Args, Config, TunerSetting, build_config, capture_status, configure_samplerate,
+        configure_tuner, format_samplerate, rewrite_wav_header, wav_header_placeholder,
+    };
     use clap::Parser;
 
     fn capture_config(options: &[&str]) -> Config {
@@ -529,6 +539,90 @@ mod tests {
         )
         .expect("parse");
         build_config(&args, "").expect("configuration")
+    }
+
+    fn check_wav_rate(
+        config: &mut Config,
+        path: &std::path::Path,
+        selected: u32,
+        expected_hz: u32,
+        frame_bytes: u32,
+    ) {
+        config.path = path.to_str().expect("fixture path").to_owned();
+        std::fs::write(path, wav_header_placeholder()).expect("placeholder");
+        rewrite_wav_header(config, selected).expect("finalize");
+        let header = std::fs::read(path).expect("header");
+        // t_FormatChunk.dwSamplesPerSec and dwAvgBytesPerSec.
+        assert_eq!(header[24..28], expected_hz.to_le_bytes());
+        assert_eq!(header[28..32], (expected_hz * frame_bytes).to_le_bytes());
+    }
+
+    #[test]
+    fn overlapping_rates_agree_in_setup_display_and_final_wav() {
+        let directory = tempfile::tempdir().expect("output directory");
+        let path = directory.path().join("capture.wav");
+        // The same firmware entries yield different frame rates in IQ
+        // and real modes. RAW uses the real rates and disallows WAV.
+        let iq = [6_000_000_u32, 3_000_000];
+        let real = [12_000_000_u32, 6_000_000];
+        for (format, rates, label, frame_bytes) in [
+            ("0", iq, "IQ", Some(8)),
+            ("1", real, "Real", Some(4)),
+            ("2", iq, "IQ", Some(4)),
+            ("3", real, "Real", Some(2)),
+            ("4", real, "Real", Some(2)),
+            ("5", real, "Real", None),
+        ] {
+            let output: &[&str] = if frame_bytes.is_some() {
+                &["-w"]
+            } else {
+                &["-r", "-"]
+            };
+            for (index, hz) in (0_u32..).zip(rates) {
+                for request in [index, hz] {
+                    let value = request.to_string();
+                    let options = ["airspy_rx", "-d", "-t", format, "-a", &value];
+                    let args =
+                        Args::try_parse_from(options.into_iter().chain(output.iter().copied()))
+                            .expect("parse");
+                    let mut config = build_config(&args, "").expect("config");
+                    let mut sent = None;
+                    let selected = configure_samplerate(config.sample_rate_val, &rates, |arg| {
+                        sent = Some(arg);
+                        Ok(())
+                    })
+                    .expect("set");
+                    assert_eq!(sent, Some(request));
+                    assert_eq!(selected, hz);
+                    assert_eq!(
+                        format_samplerate(&config, selected),
+                        format!(
+                            "sample_rate -a {request} ({}.000000 MSPS {label})",
+                            hz / 1_000_000
+                        )
+                    );
+                    assert_eq!(config.receive_wav, frame_bytes.is_some());
+                    if let Some(bytes) = frame_bytes {
+                        check_wav_rate(&mut config, &path, selected, hz, bytes);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn failed_selection_does_not_supply_a_capture_rate() {
+        let rates = [12_000_000, 6_000_000];
+        let mut sent = false;
+        assert!(
+            configure_samplerate(2, &rates, |_| {
+                sent = true;
+                Ok(())
+            })
+            .is_err()
+        );
+        assert!(!sent);
+        assert!(configure_samplerate(1, &rates, |_| Err(super::Error::Other)).is_err());
     }
 
     #[test]

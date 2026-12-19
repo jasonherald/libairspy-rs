@@ -106,6 +106,12 @@ pub enum SampleType {
 impl SampleType {
     /// Number of supported sample types (`AIRSPY_SAMPLE_END`).
     pub const COUNT: u8 = 6;
+
+    /// `SAMPLE_TYPE_IS_IQ` in `airspy.c`. IQ conversion produces one
+    /// complex sample per pair of real samples.
+    pub(crate) const fn is_iq(self) -> bool {
+        matches!(self, Self::Float32Iq | Self::Int16Iq)
+    }
 }
 
 /// Board identifier (`enum airspy_board_id`).

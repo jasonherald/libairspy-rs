@@ -23,6 +23,12 @@ by crates.io publishes of `libairspy-rs`.
 
 ### Fixed
 
+- `Device::set_samplerate` now matches literal Hz against the rates
+  advertised for the selected sample type. Previously, a real or RAW
+  rate could select an IQ table entry and double the requested capture
+  rate. Pass an index to select a specific firmware entry. `airspy_rx`
+  also treats exactly 1,000,000 as Hz, matching the driver
+  ([#99](https://github.com/jasonherald/libairspy-rs/issues/99)).
 - SPI flash writes and erases now require a successful `Device::stop_rx`
   on each new handle and after RX. Both CLI writers confirm receiver OFF
   before erasing. Unconfirmed shutdown, unjoined workers and overlapping

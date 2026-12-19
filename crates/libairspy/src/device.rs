@@ -74,27 +74,13 @@ fn predates_packing(version: &str) -> bool {
 /// the firmware `AIRSPY_GET_SAMPLERATES` query fails.
 const FALLBACK_SAMPLERATES: [u32; 2] = [10_000_000, 2_500_000];
 
-/// `airspy_get_samplerates` (airspy.c): non-IQ sample types — RAW
-/// included — see the firmware rates doubled
-/// (`!SAMPLE_TYPE_IS_IQ(device->sample_type)` → `buffer[i] *= 2`).
+/// Smallest value treated as literal Hz by [`Device::set_samplerate`].
+/// Smaller values are table indices (`MIN_SAMPLERATE_BY_VALUE` in `airspy.c`).
+pub const MIN_SAMPLERATE_BY_VALUE: u32 = 1_000_000;
+
 /// The non-IQ rate multiplier in `airspy_get_samplerates`'s
 /// `buffer[i] *= 2` (airspy.c).
 const NON_IQ_RATE_FACTOR: u32 = 2;
-
-fn rates_for_sample_type(rates: &[u32], sample_type: SampleType) -> Vec<u32> {
-    let is_iq = matches!(sample_type, SampleType::Float32Iq | SampleType::Int16Iq);
-    rates
-        .iter()
-        // wrapping_mul: C's uint32_t multiply wraps on overflow.
-        .map(|&r| {
-            if is_iq {
-                r
-            } else {
-                r.wrapping_mul(NON_IQ_RATE_FACTOR)
-            }
-        })
-        .collect()
-}
 
 /// Cap on the firmware-reported rate count: a control transfer's
 /// wLength is a `u16`, so more than `u16::MAX / 4` words cannot
@@ -207,10 +193,26 @@ impl Device {
     /// protocol collapses into a Vec).
     ///
     /// Like C, every non-IQ type — including RAW — reports the cached
-    /// firmware rates doubled (`!SAMPLE_TYPE_IS_IQ` in airspy.c).
+    /// firmware rates doubled (`!SAMPLE_TYPE_IS_IQ` in airspy.c). Select
+    /// the sample type first. Pass a listed rate or its zero-based index
+    /// to [`Device::set_samplerate`] while that type is selected.
     #[must_use]
     pub fn samplerates(&self) -> Vec<u32> {
-        rates_for_sample_type(&self.supported_samplerates, self.sample_type)
+        self.output_rates().collect()
+    }
+
+    /// Listing rates and resolving literal Hz must use the same units
+    /// and table order. Iterate directly to avoid allocating on a set.
+    pub(crate) fn output_rates(&self) -> impl Iterator<Item = u32> {
+        let iq = self.sample_type.is_iq();
+        self.supported_samplerates.iter().map(move |&rate| {
+            if iq {
+                rate
+            } else {
+                // Preserve airspy_get_samplerates' uint32_t arithmetic.
+                rate.wrapping_mul(NON_IQ_RATE_FACTOR)
+            }
+        })
     }
 
     /// `airspy_read_samplerates_from_fw`: a 4-byte count query
@@ -318,12 +320,6 @@ impl Device {
     #[must_use]
     pub fn sample_type(&self) -> SampleType {
         self.sample_type
-    }
-
-    /// The undoubled firmware rate table (the values
-    /// `airspy_set_samplerate` matches literal rates against).
-    pub(crate) fn raw_samplerates(&self) -> &[u32] {
-        &self.supported_samplerates
     }
 
     /// Streaming worker accessors for `stream.rs`.
@@ -524,24 +520,20 @@ mod tests {
 
     #[test]
     fn non_iq_types_double_the_rates_like_c() {
-        use crate::commands::SampleType;
-        let rates = [10_000_000, 2_500_000];
-        assert_eq!(
-            rates_for_sample_type(&rates, SampleType::Float32Iq),
-            vec![10_000_000, 2_500_000]
-        );
-        assert_eq!(
-            rates_for_sample_type(&rates, SampleType::Int16Iq),
-            vec![10_000_000, 2_500_000]
-        );
+        let (_, mut device) = crate::control::tests::mock_device();
+        for t in [SampleType::Float32Iq, SampleType::Int16Iq] {
+            device.set_sample_type(t).expect("IQ");
+            assert_eq!(device.samplerates(), [10_000_000, 2_500_000]);
+        }
         for t in [
             SampleType::Float32Real,
             SampleType::Int16Real,
             SampleType::Uint16Real,
             SampleType::Raw,
         ] {
+            device.set_sample_type(t).expect("non-IQ");
             assert_eq!(
-                rates_for_sample_type(&rates, t),
+                device.samplerates(),
                 vec![20_000_000, 5_000_000],
                 "non-IQ type {t:?} must double"
             );
