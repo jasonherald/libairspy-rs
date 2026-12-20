@@ -17,7 +17,7 @@ use crate::stream::StreamWorkers;
 use crate::transport::UsbTransport;
 
 pub use discovery::{SelectionError, list_devices};
-pub use samplerate::MIN_SAMPLERATE_BY_VALUE;
+pub use samplerate::{MAX_SAMPLERATE_INDEX, MIN_SAMPLERATE_BY_VALUE};
 
 /// USB vendor id (`airspy_usb_vid` in airspy.c).
 pub const AIRSPY_USB_VID: u16 = 0x1d50;

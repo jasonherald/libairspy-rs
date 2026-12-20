@@ -75,6 +75,14 @@ type. With IQ rates of 6 and 3 MHz, `-t 3 -a 6000000` and `-t 3 -a 1`
 both select 6 MHz real output. In version 0.3.1, use the index for
 real and RAW output to avoid matching an undoubled IQ rate.
 
+On the development branch, indices must exist in the selected table
+and fit the firmware's index range of 0–63. For rates outside the
+table, the firmware accepts only whole kHz at the ADC. Use multiples
+of 500 Hz for IQ or 1,000 Hz for real and RAW. The driver rejects
+requests that would round or overflow. Firmware support still varies.
+Use `device.select_samplerate(request)?` to set the rate and obtain
+the output Hz for a recording.
+
 ## Building
 
 The minimum supported Rust version is 1.95. For development, rustup uses

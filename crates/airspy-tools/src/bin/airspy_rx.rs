@@ -11,7 +11,6 @@ use std::time::Instant;
 
 use airspy_tools::rx::{
     FD_BUFFER_SIZE, RateTracker, apply_byte_budget, extend_sample_bytes, frame_count,
-    resolve_display_rate,
 };
 use airspy_tools::rx_cli::{Args, Config, build_config, print_verbose, usage};
 use airspy_tools::wav::{
@@ -118,8 +117,7 @@ fn main() {
 /// The rate table depends on the format selected on this receiver.
 trait RateDevice {
     fn set_sample_type(&mut self, format: SampleType) -> Result<(), Error>;
-    fn samplerates(&self) -> Vec<u32>;
-    fn set_samplerate(&mut self, requested: u32) -> Result<(), Error>;
+    fn select_samplerate(&mut self, request: u32) -> Result<u32, Error>;
 }
 
 impl RateDevice for Device {
@@ -127,28 +125,26 @@ impl RateDevice for Device {
         Device::set_sample_type(self, format)
     }
 
-    fn samplerates(&self) -> Vec<u32> {
-        Device::samplerates(self)
-    }
-
-    fn set_samplerate(&mut self, requested: u32) -> Result<(), Error> {
-        Device::set_samplerate(self, requested)
+    fn select_samplerate(&mut self, request: u32) -> Result<u32, Error> {
+        Device::select_samplerate(self, request)
     }
 }
 
-/// Select the type before looking up the WAV and display rate. Pass the
-/// original request through so an explicit index stays an index.
+/// Select the type first. Only the driver's successful result supplies
+/// the WAV and display rate, including for index requests.
 fn configure_samplerate(device: &mut impl RateDevice, config: &Config) -> Result<u32, ()> {
     device
         .set_sample_type(config.sample_type)
         .map_err(|err| print_error("airspy_set_sample_type()", &err))?;
-    let Some(rate) = resolve_display_rate(config.sample_rate_val, &device.samplerates()) else {
-        eprintln!("argument error: unsupported sample rate");
-        return Err(());
-    };
-    device
-        .set_samplerate(config.sample_rate_val)
-        .map_err(|err| print_error("airspy_set_samplerate()", &err))?;
+    let rate = device
+        .select_samplerate(config.sample_rate_val)
+        .map_err(|err| match err {
+            Error::InvalidParam => eprintln!(
+                "argument error: unsupported sample rate {} for {:?}",
+                config.sample_rate_val, config.sample_type
+            ),
+            _ => print_error("airspy_set_samplerate()", &err),
+        })?;
     if config.verbose {
         eprintln!("{}", format_samplerate(config, rate));
     }
@@ -560,7 +556,7 @@ mod tests {
         format: Option<SampleType>,
         request: Option<u32>,
         fail_type: bool,
-        fail_rate: bool,
+        reply: Option<Result<u32, Error>>,
     }
 
     impl RateDevice for ScriptedRates {
@@ -572,19 +568,11 @@ mod tests {
             Ok(())
         }
 
-        fn samplerates(&self) -> Vec<u32> {
-            match self.format.expect("set sample type before querying rates") {
-                SampleType::Float32Iq | SampleType::Int16Iq => vec![6_000_000, 3_000_000],
-                _ => vec![12_000_000, 6_000_000],
-            }
-        }
-
-        fn set_samplerate(&mut self, requested: u32) -> Result<(), Error> {
-            assert_eq!(self.request.replace(requested), None);
-            if self.fail_rate {
-                return Err(Error::Other);
-            }
-            Ok(())
+        fn select_samplerate(&mut self, request: u32) -> Result<u32, Error> {
+            self.format
+                .expect("set sample type before selecting a rate");
+            assert_eq!(self.request.replace(request), None);
+            self.reply.take().expect("expected a rate selection")
         }
     }
 
@@ -633,7 +621,10 @@ mod tests {
                         Args::try_parse_from(options.into_iter().chain(output.iter().copied()))
                             .expect("parse");
                     let mut config = build_config(&args, "").expect("config");
-                    let mut device = ScriptedRates::default();
+                    let mut device = ScriptedRates {
+                        reply: Some(Ok(hz)),
+                        ..Default::default()
+                    };
                     let selected = configure_samplerate(&mut device, &config).expect("set");
                     assert_eq!(device.format, Some(config.sample_type));
                     assert_eq!(device.request, Some(request));
@@ -664,13 +655,18 @@ mod tests {
         assert!(configure_samplerate(&mut busy, &config).is_err());
         assert_eq!(busy.request, None);
 
-        let mut invalid = ScriptedRates::default();
-        let bad_index = capture_config(&["-t", "3", "-a", "2"]);
-        assert!(configure_samplerate(&mut invalid, &bad_index).is_err());
-        assert_eq!(invalid.request, None);
+        for rate in ["2", "1000001", "65536000"] {
+            let mut invalid = ScriptedRates {
+                reply: Some(Err(Error::InvalidParam)),
+                ..Default::default()
+            };
+            let bad = capture_config(&["-t", "3", "-a", rate]);
+            assert!(configure_samplerate(&mut invalid, &bad).is_err());
+            assert_eq!(invalid.request, Some(bad.sample_rate_val));
+        }
 
         let mut rejected = ScriptedRates {
-            fail_rate: true,
+            reply: Some(Err(Error::Other)),
             ..Default::default()
         };
         assert!(configure_samplerate(&mut rejected, &config).is_err());

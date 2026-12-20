@@ -128,13 +128,7 @@ fn advertised_rates_and_indices_select_the_same_firmware_entry() {
         for (slot, hz) in advertised.into_iter().enumerate().rev() {
             let index = u16::try_from(slot).expect("rate index");
             for request in [u32::from(index), hz] {
-                transport.script_reads(vec![Ok(vec![1])]);
-                device.set_samplerate(request).expect("select rate");
-                let calls = transport.take_recorded();
-                assert_eq!(calls.len(), 2);
-                assert_clear_halt(&calls[0]);
-                assert_eq!(calls[1].index, index, "{format:?} {request} ({hz} Hz)");
-                assert_in_setter(&calls[1], wire::SET_SAMPLERATE, index);
+                assert_selected(&transport, &device, request, index, hz);
             }
         }
     }
@@ -150,6 +144,9 @@ fn live_rate_change_preserves_the_bulk_endpoint_and_reports_a_failed_set() {
     transport.script_bulk(vec![BulkRead::WaitForStop]);
     device.start_rx(|_| true).expect("start");
     transport.take_recorded();
+    assert_invalid(&transport, &device, 65_536);
+    assert_invalid(&transport, &device, 6_000_001);
+    assert!(device.is_streaming());
     transport.script_reads(vec![Err(TransferError::Stall)]);
     assert!(matches!(
         device.set_samplerate(6_000_000),
@@ -161,6 +158,108 @@ fn live_rate_change_preserves_the_bulk_endpoint_and_reports_a_failed_set() {
     assert_in_setter(&calls[0], wire::SET_SAMPLERATE, 1);
     assert!(device.is_streaming());
     device.stop_rx().expect("stop");
+}
+
+fn assert_invalid(transport: &MockTransport, device: &Device, request: u32) {
+    let result = device.set_samplerate(request);
+    let calls = transport.take_recorded();
+    assert!(calls.is_empty(), "{request} unexpectedly issued {calls:?}");
+    assert!(
+        matches!(result, Err(Error::InvalidParam)),
+        "{request} returned {result:?}"
+    );
+}
+
+fn assert_selected(
+    transport: &MockTransport,
+    device: &Device,
+    request: u32,
+    wire_index: u16,
+    hz: u32,
+) {
+    transport.script_reads(vec![Ok(vec![1])]);
+    assert_eq!(
+        device.select_samplerate(request).expect("select rate"),
+        hz,
+        "{request}"
+    );
+    let calls = transport.take_recorded();
+    assert_eq!(calls.len(), 2);
+    assert_clear_halt(&calls[0]);
+    assert_in_setter(&calls[1], wire::SET_SAMPLERATE, wire_index);
+}
+
+#[test]
+fn invalid_requests_never_clear_halt_or_send_a_rate() {
+    let (transport, mut device) = device_with_rates(&[6_000_000, 3_000_000]);
+    transport.take_recorded();
+    for (format, requests) in [
+        (
+            SampleType::Float32Iq,
+            &[
+                2,
+                63,
+                64,
+                65_535,
+                65_536,
+                999_999,
+                1_000_001,
+                1_000_499,
+                32_767_501,
+                32_768_000,
+                1 << 31,
+                u32::MAX,
+            ][..],
+        ),
+        (
+            SampleType::Int16Real,
+            &[1_000_001, 1_000_500, 65_536_000, u32::MAX],
+        ),
+        (SampleType::Raw, &[1_000_500, 65_536_000]),
+    ] {
+        device.set_sample_type(format).expect("sample type");
+        for &request in requests {
+            assert_invalid(&transport, &device, request);
+        }
+    }
+}
+
+#[test]
+fn table_indices_must_fit_the_firmware_index_range_even_for_an_oversized_cache() {
+    let (transport, mut device) = mock_device();
+    // Exercise the encoder independently of firmware reply validation.
+    device.supported_samplerates = vec![3_000_000; 65];
+    device.supported_samplerates[63] = 1_000_002;
+    device.supported_samplerates[64] = 2_000_000;
+    // An advertised rate needs no kHz conversion.
+    assert_selected(&transport, &device, 63, 63, 1_000_002);
+    assert_selected(&transport, &device, 1_000_002, 63, 1_000_002);
+    // USB value 64 already means 64 kHz, even for a literal match.
+    assert_invalid(&transport, &device, 64);
+    assert_invalid(&transport, &device, 2_000_000);
+}
+
+#[test]
+fn off_table_requests_must_encode_exact_adc_khz() {
+    let (transport, mut device) = device_with_rates(&[6_000_000, 3_000_000]);
+    transport.take_recorded();
+    for format in [SampleType::Float32Iq, SampleType::Int16Iq] {
+        device.set_sample_type(format).expect("IQ");
+        assert_selected(&transport, &device, 1_000_000, 2_000, 1_000_000);
+        assert_selected(&transport, &device, 1_000_500, 2_001, 1_000_500);
+        assert_selected(&transport, &device, 32_767_500, u16::MAX, 32_767_500);
+    }
+    for format in [
+        SampleType::Float32Real,
+        SampleType::Int16Real,
+        SampleType::Uint16Real,
+        SampleType::Raw,
+    ] {
+        device.set_sample_type(format).expect("real or RAW");
+        assert_selected(&transport, &device, 1_000_000, 1_000, 1_000_000);
+        assert_selected(&transport, &device, 65_535_000, u16::MAX, 65_535_000);
+        assert_invalid(&transport, &device, 65_535_001);
+    }
 }
 
 #[test]

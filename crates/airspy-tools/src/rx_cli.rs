@@ -5,6 +5,7 @@
 
 use clap::Parser;
 use libairspy_rs::commands::SampleType;
+use libairspy_rs::device::{MAX_SAMPLERATE_INDEX, MIN_SAMPLERATE_BY_VALUE};
 
 use crate::parse_u64;
 use crate::rx::{
@@ -17,6 +18,22 @@ use crate::wav::{WavParams, wav_filename};
 
 /// `AIRSPY_RX_VERSION` in `airspy_rx.c`.
 pub const AIRSPY_RX_VERSION: &str = "1.0.5 23 April 2016";
+
+// C's truncating parse_u32 can turn an oversized rate into a valid
+// index. Reject impossible indices before opening the radio. A literal
+// rate may match the device table even if it cannot be sent as kHz.
+fn parse_sample_rate(input: &str) -> Result<u32, &'static str> {
+    let (digits, radix) = crate::numeric_parts(input);
+    if digits.starts_with('+') {
+        return Err("expected an unsigned index or output rate in Hz");
+    }
+    let value = u32::from_str_radix(digits, radix)
+        .map_err(|_| "expected an unsigned 32-bit index or output rate in Hz")?;
+    if value > u32::from(MAX_SAMPLERATE_INDEX) && value < MIN_SAMPLERATE_BY_VALUE {
+        return Err("expected a table index (0-63) or output Hz (at least 1000000)");
+    }
+    Ok(value)
+}
 
 /// The `airspy_rx` command line — one field per C getopt flag (the
 /// doc comments double as `--help` text).
@@ -47,8 +64,8 @@ pub struct Args {
     #[arg(short = 'f', value_name = "frequency_MHz")]
     pub freq_mhz: Option<String>,
 
-    /// Set the sample rate by table index or output Hz for the selected sample type
-    #[arg(short = 'a', value_name = "sample_rate", value_parser = parse_u32)]
+    /// Set a table index (0-63) or output Hz (at least 1000000) for the selected type
+    #[arg(short = 'a', value_name = "sample_rate", value_parser = parse_sample_rate)]
     pub sample_rate: Option<u32>,
 
     /// Set sample type: 0=`FLOAT32_IQ`, 1=`FLOAT32_REAL`, 2=`INT16_IQ`,
@@ -111,7 +128,7 @@ pub fn usage() {
         FREQ_HZ_MAX / FREQ_ONE_MHZ,
         DEFAULT_FREQ_HZ / FREQ_ONE_MHZ
     );
-    eprintln!("[-a sample_rate]: Set sample rate by index or output Hz for the selected type");
+    eprintln!("[-a sample_rate]: Set a table index (0-63) or output Hz (at least 1000000)");
     eprintln!("[-t sample_type]: Set sample type, ");
     eprintln!(
         " 0=FLOAT32_IQ, 1=FLOAT32_REAL, 2=INT16_IQ(default), 3=INT16_REAL, 4=U16_REAL, 5=RAW"
@@ -372,6 +389,42 @@ mod tests {
     fn parse(argv: &[&str]) -> Args {
         Args::try_parse_from(std::iter::once("airspy_rx").chain(argv.iter().copied()))
             .expect("args parse")
+    }
+
+    #[test]
+    fn sample_rate_cannot_wrap_to_a_different_request() {
+        for input in [
+            "64",
+            "65535",
+            "65536",
+            "999999",
+            "4294967296",
+            "0x100000001",
+            "0x-ffffffffffffffff",
+            "18446744073709551616",
+            "+1",
+            "0b+1",
+            "0x",
+            "0b2",
+            "0x0x1",
+        ] {
+            let parsed = Args::try_parse_from(["airspy_rx", "-w", "-a", input]);
+            assert!(parsed.is_err(), "accepted {input}");
+        }
+    }
+
+    #[test]
+    fn sample_rate_keeps_indices_and_output_hz_for_device_validation() {
+        for (input, expected) in [
+            ("0", 0),
+            ("0B1", 1),
+            ("0x3F", 63),
+            ("1000000", 1_000_000),
+            ("1000001", 1_000_001),
+            ("0XFFFFFFFF", u32::MAX),
+        ] {
+            assert_eq!(parse(&["-w", "-a", input]).sample_rate, Some(expected));
+        }
     }
 
     #[test]
