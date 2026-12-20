@@ -47,7 +47,7 @@ pub struct Args {
     #[arg(short = 'f', value_name = "frequency_MHz")]
     pub freq_mhz: Option<String>,
 
-    /// Set sample rate (index or Hz)
+    /// Set the sample rate by table index or output Hz for the selected sample type
     #[arg(short = 'a', value_name = "sample_rate", value_parser = parse_u32)]
     pub sample_rate: Option<u32>,
 
@@ -111,7 +111,7 @@ pub fn usage() {
         FREQ_HZ_MAX / FREQ_ONE_MHZ,
         DEFAULT_FREQ_HZ / FREQ_ONE_MHZ
     );
-    eprintln!("[-a sample_rate]: Set sample rate");
+    eprintln!("[-a sample_rate]: Set sample rate by index or output Hz for the selected type");
     eprintln!("[-t sample_type]: Set sample type, ");
     eprintln!(
         " 0=FLOAT32_IQ, 1=FLOAT32_REAL, 2=INT16_IQ(default), 3=INT16_REAL, 4=U16_REAL, 5=RAW"
