@@ -281,7 +281,11 @@ impl Drop for Device {
         if self.supported_samplerates.is_ok() || self.workers.is_some() {
             let _ = self.stop_rx();
         }
-        let _ = self.handle.release_interface(USB_INTERFACE);
+        // Dropping Device inside its callback detaches the workers. The
+        // reader retains the interface through its automatic OFF.
+        if self.workers.is_none() {
+            let _ = self.handle.release_interface(USB_INTERFACE);
+        }
     }
 }
 

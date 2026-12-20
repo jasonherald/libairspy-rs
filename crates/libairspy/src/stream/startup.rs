@@ -218,10 +218,8 @@ fn all_initial_transfers_can_complete_before_the_poll() {
         initial.push(BulkRead::Fail(TransferError::InvalidArgument));
         transport.script_initial(initial);
         transport.script_bulk(vec![BulkRead::Fail(TransferError::Disconnected)]);
-        let (ready, startup) = mpsc::channel();
-        transport
-            .run_bulk_stream(BULK_ENDPOINT, &shared, BUFFER_SIZE, &ready)
-            .expect("reader");
+        let (ready, startup) = ReaderStartup::channel();
+        run_reader(&transport, &shared, BUFFER_SIZE, ready);
         startup.try_recv().expect("startup").expect("ready");
         assert_eq!(transport.resubmissions.load(Ordering::SeqCst), 16);
         assert_eq!(transport.drained.load(Ordering::SeqCst), 15);
@@ -242,10 +240,8 @@ fn stop_before_delivery_discards_early_samples_and_drains_the_pool() {
         // Model a stop winning the race between readiness and first delivery.
         shared.stop_requested.store(true, Ordering::SeqCst);
         transport.script_initial(vec![BulkRead::Fill(1)]);
-        let (ready, startup) = mpsc::channel();
-        transport
-            .run_bulk_stream(BULK_ENDPOINT, &shared, BUFFER_SIZE, &ready)
-            .expect("reader");
+        let (ready, startup) = ReaderStartup::channel();
+        run_reader(&transport, &shared, BUFFER_SIZE, ready);
         startup.try_recv().expect("startup").expect("ready");
         assert!(shared.queue.state.lock().expect("queue").filled.is_empty());
         assert_eq!(transport.bulk_calls.lock().expect("mock lock").len(), 0);
@@ -260,15 +256,25 @@ fn lost_startup_receiver_releases_the_entire_pool_without_reading() {
         let transport = MockTransport::default();
         let shared = StreamShared::new(SampleQueue::for_streaming(false));
         shared.streaming.store(true, Ordering::SeqCst);
-        let (ready, startup) = mpsc::channel();
+        let (ready, startup) = ReaderStartup::channel();
         drop(startup);
-        assert!(matches!(
-            transport.run_bulk_stream(BULK_ENDPOINT, &shared, BUFFER_SIZE, &ready),
-            Err(Error::Thread)
-        ));
+        run_reader(&transport, &shared, BUFFER_SIZE, ready);
         assert!(!shared.running());
+        assert_eq!(transport.take_recorded().len(), 0);
         assert_eq!(transport.drained.load(Ordering::SeqCst), 16);
         assert_eq!(transport.bulk_calls.lock().expect("mock lock").len(), 0);
+    });
+}
+
+#[test]
+fn reader_unwind_during_priming_rolls_back_once() {
+    bounded(|| {
+        let (transport, mut device) = mock_device();
+        transport.script_initial(vec![BulkRead::Unwind]);
+        assert!(matches!(device.start_rx(|_| true), Err(Error::Thread)));
+        assert!(device.rx_termination().is_none());
+        assert_rolled_back(&transport, &device);
+        restart(&transport, &mut device);
     });
 }
 

@@ -143,20 +143,40 @@ fn was_disconnected(device: &mut Device) -> Result<bool> {
 ```
 
 `Requested` means the application stopped RX or dropped an adapter.
-`Callback` means the callback returned `false`. `ConsumerPanicked`
-records an unwind during conversion or callback delivery. `Transfer`
+`Callback` means the callback returned `false`. `ReaderPanicked` and
+`ConsumerPanicked` identify which worker unwound. `Transfer`
 carries the fatal USB error. `RetryLimit` carries the last timeout,
 short transfer or retryable USB error. The first recorded reason wins.
 
 Buffered samples and cleanup can outlast the first report. Drop the
 adapter or call `device.stop_rx()` after callback streaming, then read
-`device.rx_termination()` again for the final `receiver_off_error` and
+`device.rx_termination()` again for the final `worker_panicked`,
+`receiver_off_error` and
 `drain_timed_out` fields. The first OFF error remains visible even if a
 retry succeeds. If `prepare_rx()` joins the previous stream, its OFF
 confirmation also counts as cleanup for that stream. A successful new
 start clears the previous report.
 Startup errors come directly from the constructor and leave the last
 successfully started stream's report intact.
+
+### Stopping callback streams (development branch)
+
+Return `false` from the callback to cancel. Let the device owner call
+`stop_rx()` to join the workers. Calling `stop_rx()` inside the callback
+requests cancellation and returns `Error::Busy`. Calling `prepare_rx()`
+or restarting from that callback also returns `Error::Busy`.
+
+Keep the callback independent of the device lock. Stopping, preparing,
+restarting or dropping the device can wait for the callback to finish.
+Release any locks it needs first, and never wait for shutdown inside
+the callback. For example, share an atomic cancellation flag with the
+callback and keep the device on its owner thread.
+
+If a worker panics, the operation that joins it (`stop_rx()`, `prepare_rx()`
+or a subsequent start) returns `Error::StreamingThread`. The report sets
+`worker_panicked` even when another stop cause was recorded first or an
+adapter joined the workers during drop. Check the report for any OFF
+failure, then retry `stop_rx()` to confirm shutdown before maintenance.
 
 ## SPI flash
 

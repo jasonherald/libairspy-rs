@@ -18,6 +18,16 @@ by crates.io publishes of `libairspy-rs`.
   `stop_rx()` until the next successful start
   ([#104](https://github.com/jasonherald/libairspy-rs/issues/104)).
 
+### RX worker teardown
+
+- A reader panic wakes waiting consumers and triggers a receiver OFF
+  attempt. Joining a panicked worker returns `Error::StreamingThread`.
+  The termination report preserves worker failures even when another
+  stop cause was recorded first. Calling `stop_rx()` from the callback
+  requests cancellation and returns `Error::Busy`. Return `false` to
+  cancel and let the owner complete shutdown
+  ([#105](https://github.com/jasonherald/libairspy-rs/issues/105)).
+
 ## [0.4.0] - 2026-12-19
 
 ### Breaking changes and migration from 0.3.x
