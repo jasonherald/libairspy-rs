@@ -22,8 +22,25 @@ for USB access.
 
 ```toml
 [dependencies]
-libairspy-rs = "0.3.1"
+libairspy-rs = "0.4.0"
 ```
+
+### Migrating from 0.3.x
+
+Update the version requirement in `Cargo.toml`. Existing `"0.3"`
+requirements stay on the previous series.
+
+- Keep a mutable device handle and call `device.stop_rx()?` before
+  writing or erasing flash, even immediately after opening. Otherwise
+  the driver returns `Error::Busy`. Split larger transfers as described
+  under [SPI flash](#spi-flash).
+- Choose the sample type before setting a rate. Remove any workaround
+  that halved literal Hz for real or RAW output. Handle errors from
+  `device.try_samplerates()?` and the RX constructor.
+- If your app uses the Tokio runtime, enable the appropriate runtime
+  feature on your own Tokio dependency. The driver only needs `sync`.
+
+### Manual gain
 
 An R2 can retain automatic gain control (AGC) across applications.
 For manual reception, use `device.set_manual_gain(lna, mixer, vga)?`
@@ -37,20 +54,19 @@ Choose the sample type first, then read `device.samplerates()`. Each
 entry gives the output rate for that format. Real and RAW rates are
 twice the IQ rates at the same index.
 
-With 0.3.1, pass the zero-based index to `device.set_samplerate()` for
-real and RAW formats. Its literal lookup uses the undoubled IQ table.
-The development branch matches literal Hz from 1,000,000 upward against
-the active format's rates. Smaller values must be valid table indices
-in the range 0–63. Use `device.select_samplerate(request)?` to set the
-rate and get the selected output Hz in one call.
+In 0.4.0, `device.set_samplerate()` matches literal Hz from 1,000,000
+upward against the active format's rates. Smaller values must be valid
+zero-based table indices in the range 0–63. Use
+`device.select_samplerate(request)?` to set the rate and get the
+selected output Hz in one call.
 
 Off-table requests must fit the firmware's 16-bit ADC rate in whole kHz.
 That allows multiples of 500 Hz up to 32,767,500 Hz for IQ or multiples
 of 1,000 Hz up to 65,535,000 Hz for real and RAW. These limits describe
 the USB encoding. The radio must also support the requested rate.
 
-On the development branch, all open methods validate the rate table
-before configuring packing. If discovery fails, `device.samplerates()`
+All open methods validate the rate table before configuring packing.
+If discovery fails, `device.samplerates()`
 returns an empty list. Use `device.try_samplerates()?` to get the
 original transfer error, `Error::TransferLengthMismatch` for a short
 reply, `Error::InvalidSamplerateCount` for a count outside 1–64 or
@@ -73,8 +89,7 @@ uses fixed IQ rates of 10 and 2.5 MHz. The query arrived in
 Only a stalled count query followed by a complete, NUL-terminated rc3
 version enables the fixed table. Check `device.samplerates_inferred()`
 to tell when the driver used it. The packing check also requires a
-complete version to recognize pre-rc6 firmware. Version 0.3.1 assumes
-the fixed rates on any query error.
+complete version to recognize pre-rc6 firmware.
 
 Before creating a capture file, call `device.prepare_rx()?` to confirm
 receiver shutdown and the wire format. It returns `true` for packed
@@ -85,20 +100,20 @@ Enabling RX and starting the workers can still fail after preparation.
 
 ## Starting RX
 
-On the development branch, `start_rx`, `rx_blocks`, `rx_stream_tokio`
-and `rx_stream_smol` wait for the reader to open the bulk endpoint and
+`start_rx`, `rx_blocks`, `rx_stream_tokio` and `rx_stream_smol`
+wait for the reader to open the bulk endpoint and
 queue 16 transfers. The async constructors do this before the first poll.
 Startup checks the initial batch's immediately available completions in
 order and keeps early samples for normal delivery. It does not wait for
 the first block.
+
 The USB library reports submission failures through ordered completions.
 Errors behind a pending transfer or arriving later follow the running
 stream's retry and stop policy.
 
 If setup fails after enabling RX, the driver joins both workers if started,
 attempts receiver OFF and returns the original error. Check `stop_rx()?`
-to confirm shutdown before maintenance. Version 0.3.1 can report startup
-success even if opening the endpoint fails.
+to confirm shutdown before maintenance.
 
 ## SPI flash
 
@@ -112,10 +127,9 @@ Call `device.stop_rx()?` before writing or erasing on each new handle
 and again after RX, even after an automatic stop. Keep exclusive access
 to the handle throughout programming and verification.
 
-Version 0.3.1 leaves these checks to the caller. The development branch
-adds [range validation and a chunked read example](https://github.com/jasonherald/libairspy-rs/blob/main/crates/libairspy/src/spiflash.rs)
-and returns `Error::Busy` for overlapping flash requests or attempts to
-modify flash before the driver confirms RX shutdown.
+The driver returns `Error::Busy` for overlapping flash requests or
+attempts to modify flash before the driver confirms RX shutdown.
+See [range validation and a chunked read example](https://docs.rs/libairspy-rs/0.4.0/libairspy_rs/spiflash/index.html).
 
 ## License
 
