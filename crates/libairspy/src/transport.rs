@@ -365,11 +365,17 @@ fn run_bulk_pool(
     buffer_size: usize,
     startup: &mut ReaderStartup,
 ) -> Result<()> {
-    let result = prime_pool(ep, buffer_size).and_then(|early| {
+    // Keep the endpoint alive to cancel outstanding transfers on unwind.
+    // Only use it for cleanup after a panic, never for new submissions.
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let early = prime_pool(ep, buffer_size)?;
         startup.ready()?;
         read_transfers(ep, shared, buffer_size, early);
         Ok(())
-    });
+    }));
+    if result.is_err() {
+        shared.reader_panicked();
+    }
 
     ep.cancel_all();
     while ep.pending() > 0 {
@@ -378,7 +384,10 @@ fn run_bulk_pool(
             break;
         }
     }
-    result
+    match result {
+        Ok(started) => started,
+        Err(payload) => std::panic::resume_unwind(payload),
+    }
 }
 
 /// Process the primed pool until a stop request or a terminal failure.

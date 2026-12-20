@@ -41,7 +41,31 @@ fn reader_panic_wakes_consumer_and_switches_off() {
         let end = device.rx_termination().expect("reader report");
         assert_eq!(end.reason, RxStopReason::ReaderPanicked);
         assert!(end.worker_panicked);
+        // The wait took one buffer before unwinding.
+        assert_eq!(usb.cancelled.load(Ordering::SeqCst), TRANSFER_COUNT - 1);
+        assert_eq!(usb.drained.load(Ordering::SeqCst), TRANSFER_COUNT - 1);
+        assert!(!end.drain_timed_out);
         assert!(device.stream_workers().is_none());
+        restart(&usb, &mut device);
+    });
+}
+
+#[test]
+fn reader_panic_preserves_drain_timeout() {
+    bounded(|| {
+        let (usb, mut device) = mock_device();
+        usb.timeout_on_drain.store(true, Ordering::SeqCst);
+        usb.script_bulk(vec![BulkRead::Unwind]);
+        device.start_rx(|_| true).expect("start");
+        wait_for_reader_exit(&device);
+        assert!(matches!(device.stop_rx(), Err(Error::StreamingThread)));
+        let end = device.rx_termination().expect("reader report");
+        assert_eq!(end.reason, RxStopReason::ReaderPanicked);
+        assert!(end.worker_panicked);
+        assert!(end.drain_timed_out);
+        assert_eq!(usb.cancelled.load(Ordering::SeqCst), TRANSFER_COUNT - 1);
+        assert_eq!(usb.drained.load(Ordering::SeqCst), 0);
+        usb.timeout_on_drain.store(false, Ordering::SeqCst);
         restart(&usb, &mut device);
     });
 }
@@ -172,59 +196,69 @@ fn dropping_device_from_callback_leaves_off_to_reader() {
     });
 }
 
+// Stop from the owner while the callback is inside its delivery gate.
+fn stop_with_blocked_callback(fail: bool) -> (Result<()>, RxTermination) {
+    let (usb, mut device) = mock_device();
+    usb.script_bulk(vec![BulkRead::Fill(1), BulkRead::WaitForStop]);
+    let (entered, blocked) = mpsc::channel();
+    let (release, resume) = mpsc::channel();
+    device
+        .start_rx(move |_| {
+            entered.send(()).expect("entered");
+            resume.recv_timeout(WAIT).expect("release callback");
+            if fail {
+                std::panic::resume_unwind(Box::new("late callback panic"));
+            }
+            true
+        })
+        .expect("start");
+    blocked.recv_timeout(WAIT).expect("callback in progress");
+    let shared = Arc::clone(&device.stream_workers().expect("workers").shared);
+    if fail {
+        usb.script_writes(vec![Err(TransferError::Fault)]);
+    }
+    let owner = std::thread::spawn(move || {
+        let result = device.stop_rx();
+        (device, result)
+    });
+    let queue = &shared.queue;
+    let (state, _) = queue
+        .cv
+        .wait_timeout_while(queue.state.lock().expect("queue"), WAIT, |s| !s.shutdown)
+        .expect("shutdown");
+    assert!(state.shutdown);
+    drop(state);
+    assert!(!owner.is_finished());
+    release.send(()).expect("release callback");
+    let (mut device, result) = owner.join().expect("external stop");
+    assert!(device.stream_workers().is_none());
+    assert_eq!(Arc::strong_count(&shared), 1);
+    let end = device.rx_termination().expect("stop");
+    assert_eq!(end.reason, RxStopReason::Requested);
+
+    restart(&usb, &mut device);
+    (result, end)
+}
+
 #[test]
-fn external_stop_waits_for_callback_even_if_off_fails() {
+fn external_stop_waits_for_blocked_callback() {
     bounded(|| {
-        for fail in [false, true] {
-            let (usb, mut device) = mock_device();
-            usb.script_bulk(vec![BulkRead::Fill(1), BulkRead::WaitForStop]);
-            let (entered, blocked) = mpsc::channel();
-            let (release, resume) = mpsc::channel();
-            device
-                .start_rx(move |_| {
-                    entered.send(()).expect("entered");
-                    resume.recv_timeout(WAIT).expect("release callback");
-                    if fail {
-                        std::panic::resume_unwind(Box::new("late callback panic"));
-                    }
-                    true
-                })
-                .expect("start");
-            blocked.recv_timeout(WAIT).expect("callback in progress");
-            let shared = Arc::clone(&device.stream_workers().expect("workers").shared);
-            if fail {
-                usb.script_writes(vec![Err(TransferError::Fault)]);
-            }
-            let owner = std::thread::spawn(move || {
-                let result = device.stop_rx();
-                (device, result)
-            });
-            let queue = &shared.queue;
-            let (state, _) = queue
-                .cv
-                .wait_timeout_while(queue.state.lock().expect("queue"), WAIT, |s| !s.shutdown)
-                .expect("shutdown");
-            assert!(state.shutdown);
-            drop(state);
-            assert!(!owner.is_finished());
-            release.send(()).expect("release callback");
-            let (mut device, result) = owner.join().expect("external stop");
-            assert!(device.stream_workers().is_none());
-            assert_eq!(Arc::strong_count(&shared), 1);
-            let end = device.rx_termination().expect("stop");
-            assert_eq!(end.reason, RxStopReason::Requested);
-            assert_eq!(end.worker_panicked, fail);
-            if fail {
-                assert!(matches!(result, Err(Error::StreamingThread)));
-                assert!(matches!(
-                    end.receiver_off_error,
-                    Some(Error::Transfer(TransferError::Fault))
-                ));
-            } else {
-                result.expect("successful stop");
-                assert!(end.receiver_off_error.is_none());
-            }
-            restart(&usb, &mut device);
-        }
+        let (result, end) = stop_with_blocked_callback(false);
+        result.expect("successful stop");
+        assert!(!end.worker_panicked);
+        assert!(end.receiver_off_error.is_none());
+    });
+}
+
+#[test]
+fn external_stop_preserves_late_callback_panic_and_off_failure() {
+    bounded(|| {
+        let (result, end) = stop_with_blocked_callback(true);
+        assert!(matches!(result, Err(Error::StreamingThread)));
+        assert!(end.worker_panicked);
+        assert!(matches!(
+            end.receiver_off_error,
+            Some(Error::Transfer(TransferError::Fault))
+        ));
     });
 }

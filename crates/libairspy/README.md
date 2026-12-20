@@ -165,6 +165,9 @@ Return `false` from the callback to cancel. Let the device owner call
 `stop_rx()` to join the workers. Calling `stop_rx()` inside the callback
 requests cancellation and returns `Error::Busy`. Calling `prepare_rx()`
 or restarting from that callback also returns `Error::Busy`.
+Dropping the device inside the callback lets the reader attempt OFF
+asynchronously. Keep the device with its owner and check `stop_rx()`
+when you need to confirm shutdown.
 
 Keep the callback independent of the device lock. Stopping, preparing,
 restarting or dropping the device can wait for the callback to finish.

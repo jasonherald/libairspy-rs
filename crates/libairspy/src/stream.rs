@@ -269,9 +269,16 @@ impl StreamShared {
         self.stop_requested.store(true, Ordering::SeqCst);
     }
 
-    pub(crate) fn shutdown(&self) {
+    fn shutdown(&self) {
         self.streaming.store(false, Ordering::SeqCst);
         self.queue.shutdown();
+    }
+
+    /// Publish the failure before waking consumers, even if USB cleanup
+    /// has yet to finish. Repeating this at the reader boundary is safe.
+    pub(crate) fn reader_panicked(&self) {
+        self.status.record_panic(RxStopReason::ReaderPanicked);
+        self.shutdown();
     }
 
     /// A failed automatic OFF leaves the caller free to retry with `stop_rx`.
@@ -379,15 +386,16 @@ fn run_reader(
     buffer_size: usize,
     mut startup: ReaderStartup,
 ) {
-    // Only catch to run teardown outside the unwind. The endpoint and
-    // pool have dropped and are never reused. Preserve the panic for join.
+    // Also cover unwinds opening the endpoint or draining the pool. Run
+    // OFF outside the unwind, after the endpoint drops, then resume for join.
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         handle.run_bulk_stream(BULK_ENDPOINT, shared, buffer_size, &mut startup)
     }));
     if result.is_err() {
-        shared.status.record_panic(RxStopReason::ReaderPanicked);
+        shared.reader_panicked();
+    } else {
+        shared.shutdown();
     }
-    shared.shutdown();
     if let Some(tx) = startup.0 {
         // Before readiness the caller alone rolls back after joining us.
         if let Ok(Err(err)) = result {
@@ -505,6 +513,10 @@ impl Device {
     /// finish. Release any locks the callback needs before stopping,
     /// preparing, restarting or dropping the device. These operations can
     /// wait for the callback to return.
+    ///
+    /// Dropping the device inside its own callback leaves the OFF attempt
+    /// to the reader. Drop can return before OFF completes. Keep the device
+    /// on the owner thread and check [`Device::stop_rx`] to confirm shutdown.
     ///
     /// The reader retries up to 64 consecutive short reads, transient
     /// transfer errors or 500 ms waits with no completion. A full transfer

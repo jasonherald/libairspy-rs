@@ -273,6 +273,11 @@ fn reader_unwind_during_priming_rolls_back_once() {
         transport.script_initial(vec![BulkRead::Unwind]);
         assert!(matches!(device.start_rx(|_| true), Err(Error::Thread)));
         assert!(device.rx_termination().is_none());
+        assert_eq!(
+            transport.cancelled.load(Ordering::SeqCst),
+            TRANSFER_COUNT - 1
+        );
+        assert_eq!(transport.drained.load(Ordering::SeqCst), TRANSFER_COUNT - 1);
         assert_rolled_back(&transport, &device);
         restart(&transport, &mut device);
     });
