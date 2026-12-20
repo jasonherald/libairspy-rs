@@ -19,9 +19,13 @@ pub const MIN_SAMPLERATE_BY_VALUE: u32 = 1_000_000;
 /// as rates in kHz.
 pub const MAX_SAMPLERATE_INDEX: u16 = 63;
 
-/// The non-IQ rate multiplier in `airspy_get_samplerates`'s
-/// `buffer[i] *= 2` (airspy.c).
-const NON_IQ_RATE_FACTOR: u32 = 2;
+/// One IQ sample consumes two ADC samples. In airspy.c, both
+/// `airspy_get_samplerates` (real and RAW output) and
+/// `airspy_set_samplerate` (IQ output to ADC Hz) use this ratio.
+const ADC_SAMPLES_PER_IQ: u32 = 2;
+
+/// `samplerate /= 1000` in `airspy_set_samplerate` (airspy.c).
+const HZ_PER_KHZ: u32 = 1_000;
 
 /// Cap on the firmware-reported rate count: a control transfer's
 /// wLength is a `u16`, so more than `u16::MAX / 4` words cannot
@@ -66,7 +70,7 @@ impl Device {
                 rate
             } else {
                 // Preserve airspy_get_samplerates' uint32_t arithmetic.
-                rate.wrapping_mul(NON_IQ_RATE_FACTOR)
+                rate.wrapping_mul(ADC_SAMPLES_PER_IQ)
             }
         })
     }
@@ -117,14 +121,16 @@ impl Device {
     // Unlike C, never round down to kHz or wrap into a table index.
     fn adc_khz(&self, output_hz: u32) -> Result<u16> {
         let adc_hz = if self.sample_type.is_iq() {
-            output_hz.checked_mul(2).ok_or(Error::InvalidParam)?
+            output_hz
+                .checked_mul(ADC_SAMPLES_PER_IQ)
+                .ok_or(Error::InvalidParam)?
         } else {
             output_hz
         };
-        if !adc_hz.is_multiple_of(1000) {
+        if !adc_hz.is_multiple_of(HZ_PER_KHZ) {
             return Err(Error::InvalidParam);
         }
-        u16::try_from(adc_hz / 1000).map_err(|_| Error::InvalidParam)
+        u16::try_from(adc_hz / HZ_PER_KHZ).map_err(|_| Error::InvalidParam)
     }
 
     /// Select a zero-based table index or an output rate in Hz.
