@@ -54,7 +54,7 @@ fn verified_maintenance_remains_available_without_an_rx_rate_table() {
         missing_rates: true,
         ..MockCandidate::with_serial(SERIAL)
     };
-    let (device, serial) = open_candidate([Ok(&target)], Some(SERIAL)).expect("verified");
+    let (mut device, serial) = open_candidate([Ok(&target)], Some(SERIAL)).expect("verified");
     assert_eq!(serial, SERIAL);
     assert!(matches!(
         device.try_samplerates(),
@@ -72,6 +72,13 @@ fn verified_maintenance_remains_available_without_an_rx_rate_table() {
     let calls = target.transport.take_recorded();
     assert_eq!(calls.len(), 1);
     assert_eq!(calls[0].request, wire::SPIFLASH_READ);
+    device.stop_rx().expect("explicit maintenance shutdown");
+    let calls = target.transport.take_recorded();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].request, wire::RECEIVER_MODE);
+    assert_eq!(calls[0].value, wire::RECEIVER_MODE_OFF);
+    drop(device);
+    assert_eq!(target.transport.take_recorded(), []);
 }
 
 #[test]

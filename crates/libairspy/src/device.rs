@@ -137,7 +137,8 @@ fn strtoull_16(s: &str) -> Option<u64> {
 /// An open Airspy device with interface 0 claimed.
 ///
 /// Dropping the device releases the interface and closes the USB
-/// handle (`airspy_open_exit` semantics).
+/// handle (`airspy_open_exit` semantics). A device with failed rate discovery
+/// cannot start RX. Dropping it skips the automatic receiver OFF request.
 pub struct Device {
     handle: Arc<dyn UsbTransport>,
     supported_samplerates: Result<samplerate::SampleRates>,
@@ -198,6 +199,20 @@ impl Device {
             );
         }
         device
+    }
+
+    /// Confirm the packing mode before committing to a capture destination.
+    ///
+    /// Returns the cached mode without USB traffic if it is known. If rate
+    /// discovery failed, returns its error. Otherwise an unknown mode requires
+    /// a stopped receiver and a retry of the unpacked default, as in
+    /// [`Device::start_rx`]. This does not start RX.
+    pub fn confirm_stream_packing(&mut self) -> Result<bool> {
+        self.iq_samplerates()?;
+        if self.packing_enabled.is_none() && !self.rx_off_confirmed {
+            self.stop_rx()?;
+        }
+        self.stream_packing()
     }
 
     /// Use the same wire-format check on open and when retrying before RX.
@@ -272,7 +287,11 @@ impl Drop for Device {
         // interface 0. release_interface is a no-op for the nusb
         // transport — dropping the Arc'd Interface (with this Device)
         // releases the claim and closes the handle.
-        let _ = self.stop_rx();
+        // A failed rate probe leaves a handle for diagnostics and recovery.
+        // Closing it should not change receiver state. Always reap any workers.
+        if self.supported_samplerates.is_ok() || self.workers.is_some() {
+            let _ = self.stop_rx();
+        }
         let _ = self.handle.release_interface(USB_INTERFACE);
     }
 }

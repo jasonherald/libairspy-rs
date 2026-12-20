@@ -210,11 +210,16 @@ fn open_configured_device(config: &Config) -> Result<(Device, u32), ()> {
     let wav_sample_per_sec = configure_samplerate(&mut device, config)?;
     print_device_serial(&device)?;
 
-    if config.call_set_packing
-        && let Err(err) = device.set_packing(config.packing)
-    {
-        print_error("airspy_set_packing()", &err);
-        return Err(());
+    if config.call_set_packing {
+        device
+            .set_packing(config.packing)
+            .map_err(|err| print_error("airspy_set_packing()", &err))?;
+    } else {
+        // A stalled default at open may still need confirmation. Resolve
+        // it before enabling bias power or truncating a previous recording.
+        device.confirm_stream_packing().map_err(|err| {
+            eprintln!("Could not confirm sample packing: {err}");
+        })?;
     }
 
     configure_tuner(config, |setting| setting.apply(&device))?;

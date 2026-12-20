@@ -311,7 +311,7 @@ mod tests {
             assert_eq!(calls.len(), 1);
             assert_eq!(calls[0].request, wire::GET_SAMPLERATES);
             drop(device);
-            first.transport.take_recorded();
+            assert_eq!(first.transport.take_recorded(), []);
         }
         assert_eq!(next.reads.get(), 0);
         assert_eq!(next.claims.get(), 0);

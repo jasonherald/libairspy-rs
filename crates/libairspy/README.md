@@ -56,7 +56,9 @@ original transfer error, `Error::TransferLengthMismatch` for a short
 reply, `Error::InvalidSamplerateCount` for a count outside 1–64 or
 `Error::InvalidSamplerate` for a zero IQ rate or one that would
 overflow when doubled. Rate selection and RX startup return the same
-error before any further USB requests. Reopen the device to retry.
+error before any further USB requests. Dropping a handle with a failed
+probe releases it without sending receiver OFF. Explicit `stop_rx()`
+remains available for maintenance. Reopen the device to retry.
 
 Diagnostics and verified maintenance remain available after a failed
 probe. `Device::open_verified` wraps claim and board identity read errors
@@ -73,6 +75,12 @@ version enables the fixed table. Check `device.samplerates_inferred()`
 to tell when the driver used it. The packing check also requires a
 complete version to recognize pre-rc6 firmware. Version 0.3.1 assumes
 the fixed rates on any query error.
+
+Before creating a capture file, call `device.confirm_stream_packing()?`
+to confirm the wire format. This reuses the known mode, including a
+successful explicit packing selection. If the mode is unknown it
+ensures RX is stopped and retries the unpacked default. Other startup
+steps can still fail after this check.
 
 ## SPI flash
 

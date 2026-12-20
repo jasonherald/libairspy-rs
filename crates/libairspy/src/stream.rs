@@ -1046,6 +1046,50 @@ mod tests {
     }
 
     #[test]
+    fn packing_can_be_confirmed_before_creating_a_capture() {
+        use crate::transport::mock::{MockTransport, wire};
+        use nusb::transfer::TransferError::Stall;
+
+        let transport = Arc::new(MockTransport::default());
+        let truncated = Ok(b"AirSpy NOS v1.0.0-rc5".to_vec());
+        let mut device = transport.open_with_packing(vec![
+            Err(Stall),
+            truncated.clone(),
+            Err(Stall),
+            truncated,
+            Err(Stall),
+            Ok(b"AirSpy NOS v1.0.0-rc5\0".to_vec()),
+        ]);
+        transport.take_recorded();
+        assert!(matches!(
+            device.confirm_stream_packing(),
+            Err(Error::Transfer(Stall))
+        ));
+        assert!(!device.is_streaming());
+        let calls = transport.take_recorded();
+        assert_eq!(calls.len(), 3);
+        assert_eq!(calls[0].request, wire::RECEIVER_MODE);
+        assert_eq!(calls[0].value, wire::RECEIVER_MODE_OFF);
+        assert_eq!(calls[1].request, wire::SET_PACKING);
+        assert_eq!(calls[2].request, wire::VERSION_STRING_READ);
+
+        assert!(!device.confirm_stream_packing().expect("complete rc5"));
+        assert_eq!(transport.take_recorded().len(), 2);
+        assert!(!device.confirm_stream_packing().expect("cached unpacked"));
+        assert_eq!(transport.take_recorded(), []);
+    }
+
+    #[test]
+    fn packing_confirmation_preserves_explicit_packed_mode() {
+        let (transport, mut device) = crate::control::tests::mock_device();
+        transport.script_reads(vec![Ok(vec![0])]);
+        device.set_packing(true).expect("enable packing");
+        transport.take_recorded();
+        assert!(device.confirm_stream_packing().expect("cached packed"));
+        assert_eq!(transport.take_recorded(), []);
+    }
+
+    #[test]
     fn stalled_packing_probe_after_packed_capture_keeps_format_unknown() {
         use crate::transport::mock::{BulkRead, MockTransport, wire};
         use nusb::transfer::TransferError;
