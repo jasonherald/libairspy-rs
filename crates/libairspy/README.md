@@ -22,8 +22,25 @@ for USB access.
 
 ```toml
 [dependencies]
-libairspy-rs = "0.3.2"
+libairspy-rs = "0.4.0"
 ```
+
+### Migrating from 0.3.x
+
+Update the version requirement in `Cargo.toml`. Existing `"0.3"`
+requirements stay on the previous series.
+
+- Keep a mutable device handle and call `device.stop_rx()?` before
+  writing or erasing flash, even immediately after opening. Otherwise
+  the driver returns `Error::Busy`. Split larger transfers as described
+  under [SPI flash](#spi-flash).
+- Choose the sample type before setting a rate. Remove any workaround
+  that halved literal Hz for real or RAW output. Handle errors from
+  `device.try_samplerates()?` and the RX constructor.
+- If your app uses the Tokio runtime, enable the appropriate runtime
+  feature on your own Tokio dependency. The driver only needs `sync`.
+
+### Manual gain
 
 An R2 can retain automatic gain control (AGC) across applications.
 For manual reception, use `device.set_manual_gain(lna, mixer, vga)?`
@@ -37,7 +54,7 @@ Choose the sample type first, then read `device.samplerates()`. Each
 entry gives the output rate for that format. Real and RAW rates are
 twice the IQ rates at the same index.
 
-In 0.3.2, `device.set_samplerate()` matches literal Hz from 1,000,000
+In 0.4.0, `device.set_samplerate()` matches literal Hz from 1,000,000
 upward against the active format's rates. Smaller values must be valid
 zero-based table indices in the range 0–63. Use
 `device.select_samplerate(request)?` to set the rate and get the
@@ -112,7 +129,7 @@ to the handle throughout programming and verification.
 
 The driver returns `Error::Busy` for overlapping flash requests or
 attempts to modify flash before the driver confirms RX shutdown.
-See [range validation and a chunked read example](https://docs.rs/libairspy-rs/0.3.2/libairspy_rs/spiflash/index.html).
+See [range validation and a chunked read example](https://docs.rs/libairspy-rs/0.4.0/libairspy_rs/spiflash/index.html).
 
 ## License
 

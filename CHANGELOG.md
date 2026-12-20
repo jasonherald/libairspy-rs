@@ -9,16 +9,27 @@ by crates.io publishes of `libairspy-rs`.
 
 ## [Unreleased]
 
-## [0.3.2] - 2026-12-19
+## [0.4.0] - 2026-12-19
 
-### Upgrading from 0.3.1
+### Breaking changes and migration from 0.3.x
 
-- Choose the sample type before selecting a rate. Check
+Change the dependency in `Cargo.toml` to `libairspy-rs = "0.4.0"`.
+Cargo keeps a `"0.3"` requirement on the 0.3 series.
+
+- Flash writes and erases on a newly opened device now return
+  `Error::Busy` until shutdown is confirmed. Keep a mutable handle and
+  call `device.stop_rx()?` before programming, including after automatic
+  RX termination. Use `Device::open_verified` to check the board identity.
+  Split raw reads and writes into chunks of at most 256 bytes and check
+  the full range with `spiflash::validate_range` first.
+- Choose the sample type before selecting a rate. Remove any workaround
+  that halved literal Hz for real or RAW output. Check
   `device.try_samplerates()?` for rate discovery errors and handle
   startup errors from each RX constructor.
-- Call `device.stop_rx()?` before writing or erasing flash on each new
-  handle and after RX. Use `Device::open_verified` to check the board
-  identity before maintenance.
+- For workspace tools, use `--overwrite` to replace an existing regular
+  backup with `airspy_spiflash -r`. Use a fresh path for `airspy_rx -r`
+  because a startup or tuning failure can still truncate the file
+  ([#162](https://github.com/jasonherald/libairspy-rs/issues/162)).
 - The minimum Rust version remains 1.95. The optional Tokio integration
   now requires only Tokio's `sync` feature. Enable `rt` in your own
   Tokio dependency if your application uses the runtime. The smol

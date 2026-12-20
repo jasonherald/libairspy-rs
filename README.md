@@ -52,8 +52,13 @@ all-MIT upstream revision, hence `AND MIT`), airspy-tools are GPL. See
 
 ```toml
 [dependencies]
-libairspy-rs = "0.3.2"
+libairspy-rs = "0.4.0"
 ```
+
+**Upgrading from 0.3.x** requires changing the dependency in
+`Cargo.toml`. Before writing or erasing flash, call `device.stop_rx()?`
+even on a newly opened handle. For changes to transfer sizes, sample
+rates and Tokio features, see the [0.4.0 migration notes](CHANGELOG.md#breaking-changes-and-migration-from-03x).
 
 An R2 can retain automatic gain control (AGC) across applications. If
 stations disappear after switching apps, try `device.set_linearity_gain(14)?`
@@ -69,7 +74,7 @@ Set the sample type before calling `device.samplerates()`. A firmware
 entry that produces 3 million IQ samples per second produces 6 million
 real or RAW samples per second. Its zero-based index stays the same.
 
-In 0.3.2, `device.set_samplerate()` and `airspy_rx -a`
+In 0.4.0, `device.set_samplerate()` and `airspy_rx -a`
 interpret values from 1,000,000 upward as output Hz for the selected
 type. With IQ rates of 6 and 3 MHz, `-t 3 -a 6000000` and `-t 3 -a 1`
 both select 6 MHz real output.
