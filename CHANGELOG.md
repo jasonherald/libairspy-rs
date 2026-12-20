@@ -9,6 +9,15 @@ by crates.io publishes of `libairspy-rs`.
 
 ## [Unreleased]
 
+### RX termination reports
+
+- `Device::rx_termination()`, the blocking iterator and both async streams
+  expose the first recorded stop cause, including the USB error or final
+  retry failure. Receiver shutdown errors and cancellation drain timeouts
+  are reported separately. The report survives adapter drop and
+  `stop_rx()` until the next successful start
+  ([#104](https://github.com/jasonherald/libairspy-rs/issues/104)).
+
 ## [0.4.0] - 2026-12-19
 
 ### Breaking changes and migration from 0.3.x

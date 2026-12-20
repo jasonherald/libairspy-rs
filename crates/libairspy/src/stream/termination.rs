@@ -1,0 +1,120 @@
+//! End-of-stream reporting is independent of sample delivery. A full
+//! channel must never block the reader from publishing a terminal error.
+
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use crate::{Device, Error, TransferError};
+
+/// Why a successfully started RX stream ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum RxStopReason {
+    /// The application called [`Device::stop_rx`] or dropped a pull adapter.
+    Requested,
+    /// The callback passed to [`Device::start_rx`] returned `false`.
+    Callback,
+    /// Sample conversion or the callback unwound on the consumer thread.
+    ConsumerPanicked,
+    /// A bulk transfer failed with an unrecoverable USB error.
+    Transfer(TransferError),
+    /// The reader used all consecutive retries. Carries the final failure.
+    RetryLimit(RxRetryCause),
+}
+
+/// The last event in a run of unsuccessful reads. Different events can
+/// contribute to the same retry limit. A full transfer resets the limit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum RxRetryCause {
+    /// The wait expired with a USB transfer still pending.
+    Timeout,
+    /// A transfer completed without a full block.
+    ShortTransfer {
+        /// Expected bytes for the active packing mode.
+        expected: usize,
+        /// Number of bytes received.
+        actual: usize,
+    },
+    /// The final transfer returned a retryable error.
+    Transfer(TransferError),
+}
+
+/// Snapshot of why RX ended and any cleanup problems observed so far.
+/// The reason is stable. Cleanup can finish later, even after an iterator
+/// or stream yields `None`. Inspect again after [`Device::stop_rx`] or
+/// dropping the adapter for the final report.
+#[derive(Clone, Debug)]
+#[non_exhaustive]
+pub struct RxTermination {
+    /// First stop cause recorded by the reader, consumer or caller.
+    pub reason: RxStopReason,
+    /// First failure switching the receiver off during stream teardown,
+    /// including confirmation by [`Device::prepare_rx`] when it joins the
+    /// previous stream. Later idle commands are independent.
+    /// A successful retry leaves this diagnostic intact. Use the result
+    /// of [`Device::stop_rx`] to confirm shutdown before maintenance.
+    pub receiver_off_error: Option<Error>,
+    /// Waiting for a cancelled USB transfer timed out during cleanup.
+    pub drain_timed_out: bool,
+}
+
+/// Only this small record survives the workers. Keeping the sample queue
+/// alive on the device would retain the entire buffer pool between runs.
+#[derive(Default)]
+pub(crate) struct RxStatus {
+    reason: OnceLock<RxStopReason>,
+    receiver_off_error: OnceLock<Error>,
+    drain_timed_out: AtomicBool,
+}
+
+impl RxStatus {
+    pub(crate) fn record(&self, reason: RxStopReason) {
+        let _ = self.reason.set(reason);
+    }
+
+    pub(super) fn record_off_error(&self, err: &Error) {
+        self.receiver_off_error.get_or_init(|| err.clone());
+    }
+
+    pub(crate) fn record_drain_timeout(&self) {
+        self.drain_timed_out.store(true, Ordering::Release);
+    }
+
+    fn snapshot(&self) -> Option<RxTermination> {
+        Some(RxTermination {
+            reason: *self.reason.get()?,
+            receiver_off_error: self.receiver_off_error.get().cloned(),
+            drain_timed_out: self.drain_timed_out.load(Ordering::Acquire),
+        })
+    }
+}
+
+impl Device {
+    /// Inspect the most recently started RX stream without waiting for
+    /// samples, a worker join or a USB command.
+    ///
+    /// Returns `None` before the first successful start and while that
+    /// stream has no recorded stop cause. The first cause wins if stops
+    /// race. Cleanup and buffered delivery can still be in progress.
+    /// [`Device::stop_rx`] preserves the report. A successful new start
+    /// replaces it, and a failed start returns its own error directly.
+    ///
+    /// ```no_run
+    /// use libairspy_rs::{Device, RxStopReason, TransferError};
+    ///
+    /// fn disconnected(device: &Device) -> bool {
+    ///     matches!(
+    ///         device.rx_termination().map(|end| end.reason),
+    ///         Some(RxStopReason::Transfer(TransferError::Disconnected))
+    ///     )
+    /// }
+    /// ```
+    #[must_use]
+    pub fn rx_termination(&self) -> Option<RxTermination> {
+        self.rx_status.as_ref()?.snapshot()
+    }
+}
+
+#[cfg(test)]
+mod tests;

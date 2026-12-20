@@ -37,6 +37,16 @@ pub struct TokioTransferStream<'d> {
     rx: Option<Receiver<OwnedTransfer>>,
 }
 
+impl TokioTransferStream<'_> {
+    /// Inspect [`Device::rx_termination`] even with buffered samples or
+    /// after receiving `None`. Drop this stream before inspecting the
+    /// final cleanup result on the device.
+    #[must_use]
+    pub fn rx_termination(&self) -> Option<crate::RxTermination> {
+        self.device.rx_termination()
+    }
+}
+
 impl Stream for TokioTransferStream<'_> {
     type Item = OwnedTransfer;
 
@@ -50,8 +60,7 @@ impl Stream for TokioTransferStream<'_> {
 
 impl Drop for TokioTransferStream<'_> {
     fn drop(&mut self) {
-        drop(self.rx.take());
-        let _ = self.device.stop_rx();
+        self.device.stop_adapter(self.rx.take());
     }
 }
 

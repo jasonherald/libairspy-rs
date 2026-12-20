@@ -107,6 +107,11 @@ report endpoint setup errors and immediately visible transfer failures
 to the caller. Startup returns once the reader has queued and checked
 the initial batch, without waiting for the first samples.
 
+On the development branch, call [`rx_termination()`](crates/libairspy/README.md#why-rx-ended-development-branch)
+on the device, iterator or async stream to distinguish a requested stop
+from a disconnect or exhausted retries. A successful `stop_rx()` alone
+cannot tell you why the stream ended.
+
 Use a new capture filename with `airspy_rx -r`. The tool can still
 truncate an existing file before RX startup or tuning fails
 ([#162](https://github.com/jasonherald/libairspy-rs/issues/162)).

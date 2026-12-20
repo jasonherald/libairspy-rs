@@ -38,6 +38,8 @@ pub use board::PartIdSerial;
 pub use conversion::Samples;
 pub use device::{Device, SelectionError, list_devices};
 pub use error::{Error, Result};
+pub use nusb::transfer::TransferError;
+pub use stream::{RxRetryCause, RxStopReason, RxTermination};
 
 /// Library version, mirroring `airspy_lib_version` /
 /// `airspy_lib_version_t` — reporting this crate's own version rather

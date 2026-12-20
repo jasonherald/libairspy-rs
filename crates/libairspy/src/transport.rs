@@ -26,7 +26,7 @@ use nusb::transfer::{
 };
 
 use crate::error::{Error, Result};
-use crate::stream::{EVENT_TIMEOUT, StreamShared, TRANSFER_COUNT};
+use crate::stream::{EVENT_TIMEOUT, RxRetryCause, RxStopReason, StreamShared, TRANSFER_COUNT};
 
 /// Allow 64 retries without a full buffer (#72, #75). The 65th failure
 /// stops RX. At 500 ms per wait, a silent endpoint times out after
@@ -278,9 +278,9 @@ impl ErrorRun {
     ) -> bool {
         let Some(c) = completion else {
             tracing::debug!("waiting for a bulk transfer timed out");
-            return self.retry();
+            return self.retry(shared, RxRetryCause::Timeout);
         };
-        match c.status {
+        let cause = match c.status {
             Ok(()) if c.buffer.len() == buffer_size => {
                 self.consecutive = 0;
                 if let Some(mut buf) = shared.queue.try_acquire_free() {
@@ -290,24 +290,28 @@ impl ErrorRun {
                 return true;
             }
             Err(TransferError::Disconnected) => {
+                shared
+                    .status
+                    .record(RxStopReason::Transfer(TransferError::Disconnected));
                 tracing::warn!("bulk endpoint disconnected; stopping stream");
                 return false;
             }
             // A halted endpoint can't be cleared with transfers in flight.
             // Resubmitting the same invalid request would also fail again.
             Err(err @ (TransferError::Stall | TransferError::InvalidArgument)) => {
+                shared.status.record(RxStopReason::Transfer(err));
                 tracing::warn!(?err, "unrecoverable bulk transfer error; stopping stream");
                 return false;
             }
-            Err(err) => tracing::debug!(?err, "transient bulk transfer error"),
-            Ok(()) => tracing::debug!(
-                bytes = c.buffer.len(),
-                expected = buffer_size,
-                "short bulk transfer"
-            ),
-        }
+            Err(err) => RxRetryCause::Transfer(err),
+            Ok(()) => RxRetryCause::ShortTransfer {
+                expected: buffer_size,
+                actual: c.buffer.len(),
+            },
+        };
 
-        if !self.retry() {
+        tracing::debug!(?cause, "incomplete bulk transfer");
+        if !self.retry(shared, cause) {
             return false;
         }
         // A timeout already waited EVENT_TIMEOUT. Only completed failures
@@ -316,8 +320,9 @@ impl ErrorRun {
         true
     }
 
-    fn retry(&mut self) -> bool {
+    fn retry(&mut self, shared: &StreamShared, cause: RxRetryCause) -> bool {
         if self.consecutive >= MAX_BULK_RETRIES {
+            shared.status.record(RxStopReason::RetryLimit(cause));
             tracing::warn!(
                 retries = self.consecutive,
                 "no full bulk transfer within retry limit; stopping stream"
@@ -369,6 +374,7 @@ fn run_bulk_pool(
     ep.cancel_all();
     while ep.pending() > 0 {
         if ep.wait(EVENT_TIMEOUT).is_none() {
+            shared.status.record_drain_timeout();
             break;
         }
     }
@@ -552,6 +558,8 @@ pub(crate) mod mock {
         Short(usize),
         /// A completed transfer with this error status.
         Fail(TransferError),
+        /// Fail after the consumer has forwarded all preceding blocks.
+        FailAfterDelivery(TransferError),
         /// One full wait interval elapsed with the transfer still pending.
         Timeout,
         /// Hold the pending transfer until the test explicitly stops RX.
@@ -603,6 +611,7 @@ pub(crate) mod mock {
         pub(crate) submitted: AtomicUsize,
         pub(crate) cancelled: AtomicUsize,
         pub(crate) drained: AtomicUsize,
+        pub(crate) timeout_on_drain: AtomicBool,
         unexpected_read: AtomicBool,
         pub(crate) resubmissions: AtomicUsize,
     }
@@ -707,6 +716,29 @@ pub(crate) mod mock {
     }
 
     impl ScriptedEndpoint<'_> {
+        fn next_outcome(&self, timeout: Duration) -> Option<BulkRead> {
+            if self.cancelling {
+                if self.transport.timeout_on_drain.load(Ordering::SeqCst) {
+                    return None;
+                }
+                self.transport.drained.fetch_add(1, Ordering::SeqCst);
+                return Some(BulkRead::Fail(TransferError::Cancelled));
+            }
+
+            // nusb caches only one completed transfer for reuse.
+            assert_eq!(self.pending(), TRANSFER_COUNT, "replenish before polling");
+            if timeout.is_zero() {
+                Pause::wait(&self.transport.startup_pause);
+                self.transport
+                    .initial
+                    .lock()
+                    .expect("mock lock")
+                    .pop_front()
+            } else {
+                self.next_read(timeout)
+            }
+        }
+
         fn next_read(&self, timeout: Duration) -> Option<BulkRead> {
             let Some(next) = self.transport.bulk.lock().expect("mock lock").pop_front() else {
                 self.transport.unexpected_read.store(true, Ordering::SeqCst);
@@ -753,23 +785,7 @@ pub(crate) mod mock {
         }
 
         fn wait(&mut self, timeout: Duration) -> Option<Completion> {
-            if !self.cancelling {
-                // nusb caches only one completed transfer for reuse.
-                assert_eq!(self.pending(), TRANSFER_COUNT, "replenish before polling");
-            }
-            let next = if self.cancelling {
-                self.transport.drained.fetch_add(1, Ordering::SeqCst);
-                BulkRead::Fail(TransferError::Cancelled)
-            } else if timeout.is_zero() {
-                Pause::wait(&self.transport.startup_pause);
-                self.transport
-                    .initial
-                    .lock()
-                    .expect("mock lock")
-                    .pop_front()?
-            } else {
-                self.next_read(timeout)?
-            };
+            let next = self.next_outcome(timeout)?;
             let mut buffer = self.buffers.pop_front().expect("pending transfer");
             buffer.clear();
             let status = match next {
@@ -782,6 +798,10 @@ pub(crate) mod mock {
                     Ok(())
                 }
                 BulkRead::Fail(err) => Err(err),
+                BulkRead::FailAfterDelivery(err) => {
+                    self.shared.queue.wait_for_delivery();
+                    Err(err)
+                }
                 BulkRead::Timeout => {
                     self.buffers.push_front(buffer);
                     return None;

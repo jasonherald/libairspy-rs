@@ -78,6 +78,16 @@ pub struct BlockIter<'d> {
     rx: Option<Receiver<OwnedTransfer>>,
 }
 
+impl BlockIter<'_> {
+    /// Inspect [`Device::rx_termination`] even with buffered samples or
+    /// after receiving `None`. Drop this iterator before inspecting the
+    /// final cleanup result on the device.
+    #[must_use]
+    pub fn rx_termination(&self) -> Option<crate::RxTermination> {
+        self.device.rx_termination()
+    }
+}
+
 impl Iterator for BlockIter<'_> {
     type Item = OwnedTransfer;
 
@@ -93,8 +103,7 @@ impl Drop for BlockIter<'_> {
         // Disconnect first: a consumer stalled in the bounded send
         // errors out immediately, so stop_rx's thread joins cannot
         // deadlock on it.
-        drop(self.rx.take());
-        let _ = self.device.stop_rx();
+        self.device.stop_adapter(self.rx.take());
     }
 }
 

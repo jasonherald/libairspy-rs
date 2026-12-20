@@ -7,21 +7,7 @@ use crate::control::tests::mock_device;
 use crate::transport::mock::{BulkRead, MockTransport, wire};
 use nusb::transfer::TransferError;
 
-const WAIT: Duration = Duration::from_secs(5);
-
-fn bounded(test: impl FnOnce() + Send + 'static) {
-    let (done, finished) = mpsc::channel();
-    let thread = std::thread::spawn(move || {
-        test();
-        done.send(()).expect("test owner");
-    });
-    assert_ne!(
-        finished.recv_timeout(WAIT),
-        Err(mpsc::RecvTimeoutError::Timeout),
-        "RX startup or cleanup blocked"
-    );
-    thread.join().expect("startup test");
-}
+use super::test_support::{WAIT, bounded};
 
 fn assert_rolled_back(transport: &MockTransport, device: &Device) {
     assert!(!device.is_streaming());

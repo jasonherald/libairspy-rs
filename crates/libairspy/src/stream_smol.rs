@@ -31,6 +31,16 @@ pub struct SmolTransferStream<'d> {
     rx: Option<Pin<Box<Receiver<OwnedTransfer>>>>,
 }
 
+impl SmolTransferStream<'_> {
+    /// Inspect [`Device::rx_termination`] even with buffered samples or
+    /// after receiving `None`. Drop this stream before inspecting the
+    /// final cleanup result on the device.
+    #[must_use]
+    pub fn rx_termination(&self) -> Option<crate::RxTermination> {
+        self.device.rx_termination()
+    }
+}
+
 impl Stream for SmolTransferStream<'_> {
     type Item = OwnedTransfer;
 
@@ -44,8 +54,7 @@ impl Stream for SmolTransferStream<'_> {
 
 impl Drop for SmolTransferStream<'_> {
     fn drop(&mut self) {
-        drop(self.rx.take());
-        let _ = self.device.stop_rx();
+        self.device.stop_adapter(self.rx.take());
     }
 }
 
