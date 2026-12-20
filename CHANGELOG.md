@@ -30,7 +30,9 @@ by crates.io publishes of `libairspy-rs`.
   count query on identified rc3 firmware permits inferred rates, labeled by
   `Device::samplerates_inferred()`, `airspy_info` and `airspy_rx`. Truncated
   version replies cannot enable the legacy rate or packing exceptions.
-  `airspy_rx` confirms packing before creating or truncating the output
+  `airspy_rx` calls `Device::prepare_rx()` to confirm shutdown and packing
+  before creating or truncating the output. RX startup reuses a confirmed
+  shutdown until the next attempt to enable the receiver
   ([#101](https://github.com/jasonherald/libairspy-rs/issues/101)).
 - `Device::set_samplerate` rejects invalid table indices and off-table
   rates that would round or overflow before touching the USB endpoint.

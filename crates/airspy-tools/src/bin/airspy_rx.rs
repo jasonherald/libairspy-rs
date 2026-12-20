@@ -214,13 +214,12 @@ fn open_configured_device(config: &Config) -> Result<(Device, u32), ()> {
         device
             .set_packing(config.packing)
             .map_err(|err| print_error("airspy_set_packing()", &err))?;
-    } else {
-        // A stalled default at open may still need confirmation. Resolve
-        // it before enabling bias power or truncating a previous recording.
-        device.confirm_stream_packing().map_err(|err| {
-            eprintln!("Could not confirm sample packing: {err}");
-        })?;
     }
+    // Resolve shutdown and any packing retry before enabling bias power
+    // or truncating a previous recording. Start reuses both confirmations.
+    device.prepare_rx().map_err(|err| {
+        eprintln!("Could not prepare receiver: {err}");
+    })?;
 
     configure_tuner(config, |setting| setting.apply(&device))?;
     Ok((device, wav_sample_per_sec))

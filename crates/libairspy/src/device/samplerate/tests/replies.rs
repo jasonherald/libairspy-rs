@@ -24,7 +24,7 @@ fn failed_probe(replies: Vec<Reply>) -> Error {
     for failure in [
         device.set_samplerate(0).expect_err("index"),
         device.select_samplerate(6_000_000).expect_err("literal"),
-        device.confirm_stream_packing().expect_err("packing"),
+        device.prepare_rx().expect_err("prepare RX"),
         device.start_rx(|_| true).expect_err("RX"),
     ] {
         assert_eq!(failure.to_string(), err.to_string());

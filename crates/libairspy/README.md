@@ -76,11 +76,12 @@ to tell when the driver used it. The packing check also requires a
 complete version to recognize pre-rc6 firmware. Version 0.3.1 assumes
 the fixed rates on any query error.
 
-Before creating a capture file, call `device.confirm_stream_packing()?`
-to confirm the wire format. This reuses the known mode, including a
-successful explicit packing selection. If the mode is unknown it
-ensures RX is stopped and retries the unpacked default. Other startup
-steps can still fail after this check.
+Before creating a capture file, call `device.prepare_rx()?` to confirm
+receiver shutdown and the wire format. It returns `true` for packed
+samples and `false` for unpacked. An unknown mode triggers a retry of
+the unpacked default. `start_rx()` reuses a confirmed shutdown until
+it attempts to enable RX. Explicit `stop_rx()` still requests OFF.
+Enabling RX and starting the workers can still fail after preparation.
 
 ## SPI flash
 

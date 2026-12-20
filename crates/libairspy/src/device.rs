@@ -201,20 +201,6 @@ impl Device {
         device
     }
 
-    /// Confirm the packing mode before committing to a capture destination.
-    ///
-    /// Returns the cached mode without USB traffic if it is known. If rate
-    /// discovery failed, returns its error. Otherwise an unknown mode requires
-    /// a stopped receiver and a retry of the unpacked default, as in
-    /// [`Device::start_rx`]. This does not start RX.
-    pub fn confirm_stream_packing(&mut self) -> Result<bool> {
-        self.iq_samplerates()?;
-        if self.packing_enabled.is_none() && !self.rx_off_confirmed {
-            self.stop_rx()?;
-        }
-        self.stream_packing()
-    }
-
     /// Use the same wire-format check on open and when retrying before RX.
     /// A stall alone says nothing about the retained mode. Only firmware
     /// known to predate packing can safely skip the acknowledgement.
