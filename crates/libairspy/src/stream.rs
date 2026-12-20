@@ -484,9 +484,15 @@ impl Device {
     /// still requests OFF. Enabling RX and starting workers can still fail.
     pub fn prepare_rx(&mut self) -> Result<bool> {
         self.iq_samplerates()?;
-        self.reap_finished_workers()?;
+        let reaped = self.reap_finished_workers()?;
         if !self.rx_off_confirmed {
-            self.stop_rx()?;
+            // This OFF still completes teardown of the reaped session.
+            // Later idle commands and startup rollbacks belong to no stream.
+            self.stop_rx().inspect_err(|err| {
+                if let Some(status) = reaped {
+                    status.record_off_error(err);
+                }
+            })?;
         }
         self.stream_packing()
     }
@@ -543,7 +549,7 @@ impl Device {
     /// C gates on `streaming || stop_requested` only, so a device
     /// whose callback stopped the stream can be restarted; reap any
     /// finished workers, or report [`Error::Busy`] for a live stream.
-    fn reap_finished_workers(&mut self) -> Result<()> {
+    fn reap_finished_workers(&mut self) -> Result<Option<Arc<RxStatus>>> {
         if let Some(mut workers) = self.take_stream_workers() {
             if workers.shared.running() {
                 self.set_stream_workers(Some(workers));
@@ -556,8 +562,9 @@ impl Device {
             if let Some(t) = workers.consumer.take() {
                 let _ = t.join();
             }
+            return Ok(Some(Arc::clone(&workers.shared.status)));
         }
-        Ok(())
+        Ok(None)
     }
 
     /// Mark the request before disconnecting. A blocked sender can then

@@ -152,7 +152,9 @@ Buffered samples and cleanup can outlast the first report. Drop the
 adapter or call `device.stop_rx()` after callback streaming, then read
 `device.rx_termination()` again for the final `receiver_off_error` and
 `drain_timed_out` fields. The first OFF error remains visible even if a
-retry succeeds. A successful new start clears the previous report.
+retry succeeds. If `prepare_rx()` joins the previous stream, its OFF
+confirmation also counts as cleanup for that stream. A successful new
+start clears the previous report.
 Startup errors come directly from the constructor and leave the last
 successfully started stream's report intact.
 

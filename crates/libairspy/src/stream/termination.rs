@@ -49,7 +49,9 @@ pub enum RxRetryCause {
 pub struct RxTermination {
     /// First stop cause recorded by the reader, consumer or caller.
     pub reason: RxStopReason,
-    /// First failure switching the receiver off during stream teardown.
+    /// First failure switching the receiver off during stream teardown,
+    /// including confirmation by [`Device::prepare_rx`] when it joins the
+    /// previous stream. Later idle commands are independent.
     /// A successful retry leaves this diagnostic intact. Use the result
     /// of [`Device::stop_rx`] to confirm shutdown before maintenance.
     pub receiver_off_error: Option<Error>,

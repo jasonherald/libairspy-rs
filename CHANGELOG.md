@@ -9,7 +9,7 @@ by crates.io publishes of `libairspy-rs`.
 
 ## [Unreleased]
 
-### Added
+### RX termination reports
 
 - `Device::rx_termination()`, the blocking iterator and both async streams
   expose the first recorded stop cause, including the USB error or final

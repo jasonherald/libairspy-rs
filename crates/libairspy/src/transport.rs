@@ -716,6 +716,29 @@ pub(crate) mod mock {
     }
 
     impl ScriptedEndpoint<'_> {
+        fn next_outcome(&self, timeout: Duration) -> Option<BulkRead> {
+            if self.cancelling {
+                if self.transport.timeout_on_drain.load(Ordering::SeqCst) {
+                    return None;
+                }
+                self.transport.drained.fetch_add(1, Ordering::SeqCst);
+                return Some(BulkRead::Fail(TransferError::Cancelled));
+            }
+
+            // nusb caches only one completed transfer for reuse.
+            assert_eq!(self.pending(), TRANSFER_COUNT, "replenish before polling");
+            if timeout.is_zero() {
+                Pause::wait(&self.transport.startup_pause);
+                self.transport
+                    .initial
+                    .lock()
+                    .expect("mock lock")
+                    .pop_front()
+            } else {
+                self.next_read(timeout)
+            }
+        }
+
         fn next_read(&self, timeout: Duration) -> Option<BulkRead> {
             let Some(next) = self.transport.bulk.lock().expect("mock lock").pop_front() else {
                 self.transport.unexpected_read.store(true, Ordering::SeqCst);
@@ -762,26 +785,7 @@ pub(crate) mod mock {
         }
 
         fn wait(&mut self, timeout: Duration) -> Option<Completion> {
-            if !self.cancelling {
-                // nusb caches only one completed transfer for reuse.
-                assert_eq!(self.pending(), TRANSFER_COUNT, "replenish before polling");
-            }
-            let next = if self.cancelling {
-                if self.transport.timeout_on_drain.load(Ordering::SeqCst) {
-                    return None;
-                }
-                self.transport.drained.fetch_add(1, Ordering::SeqCst);
-                BulkRead::Fail(TransferError::Cancelled)
-            } else if timeout.is_zero() {
-                Pause::wait(&self.transport.startup_pause);
-                self.transport
-                    .initial
-                    .lock()
-                    .expect("mock lock")
-                    .pop_front()?
-            } else {
-                self.next_read(timeout)?
-            };
+            let next = self.next_outcome(timeout)?;
             let mut buffer = self.buffers.pop_front().expect("pending transfer");
             buffer.clear();
             let status = match next {

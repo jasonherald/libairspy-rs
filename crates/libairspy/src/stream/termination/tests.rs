@@ -136,6 +136,79 @@ fn cleanup_failures_never_replace_the_transfer_error() {
 }
 
 #[test]
+fn preparation_keeps_failed_off_with_the_session_it_just_reaped() {
+    bounded(|| {
+        let (transport, mut device) = mock_device();
+        transport.script_bulk(vec![BulkRead::Fail(TransferError::Disconnected)]);
+        device.start_rx(|_| true).expect("start");
+        wait_for_reader_exit(&device);
+        assert!(report(&device).receiver_off_error.is_none());
+
+        // prepare_rx joins the previous workers before confirming OFF.
+        transport.script_writes(vec![Err(TransferError::Stall)]);
+        assert!(matches!(
+            device.prepare_rx(),
+            Err(Error::Transfer(TransferError::Stall))
+        ));
+        assert!(device.stream_workers().is_none());
+        device.stop_rx().expect("retry OFF");
+        let end = report(&device);
+        assert_eq!(end.reason, DISCONNECT);
+        assert!(matches!(
+            end.receiver_off_error,
+            Some(Error::Transfer(TransferError::Stall))
+        ));
+    });
+}
+
+#[test]
+fn unrelated_off_and_failed_start_do_not_change_a_finished_report() {
+    bounded(|| {
+        let (transport, mut device) = mock_device();
+        transport.script_bulk(vec![BulkRead::WaitForStop]);
+        device.start_rx(|_| true).expect("start");
+        device.stop_rx().expect("finish session");
+        transport.script_writes(vec![Err(TransferError::Stall)]);
+        assert!(device.stop_rx().is_err());
+        assert!(report(&device).receiver_off_error.is_none());
+        // Successful preflight, then both RX and its rollback fail.
+        transport.script_writes(vec![
+            Ok(vec![]),
+            Err(TransferError::Fault),
+            Err(TransferError::Stall),
+        ]);
+        assert!(matches!(
+            device.start_rx(|_| true),
+            Err(Error::Transfer(TransferError::Fault))
+        ));
+        assert!(report(&device).receiver_off_error.is_none());
+        assert_eq!(report(&device).reason, RxStopReason::Requested);
+    });
+}
+
+#[test]
+fn poisoned_receiver_lock_records_thread_error_without_issuing_off() {
+    bounded(|| {
+        let (transport, mut device) = mock_device();
+        transport.script_bulk(vec![BulkRead::WaitForStop]);
+        device.start_rx(|_| true).expect("start");
+        transport.take_recorded();
+        let shared = &device.stream_workers().expect("workers").shared;
+        let unwind = std::panic::catch_unwind(|| {
+            let _lock = shared.receiver_off.lock().expect("lock");
+            std::panic::resume_unwind(Box::new("poison receiver lock"));
+        });
+        assert!(unwind.is_err());
+        assert!(matches!(device.stop_rx(), Err(Error::Thread)));
+        assert!(matches!(
+            report(&device).receiver_off_error,
+            Some(Error::Thread)
+        ));
+        assert_eq!(transport.take_recorded(), []);
+    });
+}
+
+#[test]
 fn explicit_off_failure_is_returned_and_remains_inspectable() {
     bounded(|| {
         let (transport, mut device) = mock_device();
