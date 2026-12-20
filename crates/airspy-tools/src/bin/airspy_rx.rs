@@ -188,9 +188,8 @@ fn samplerate_notice(inferred: bool) -> Option<&'static str> {
     inferred.then_some("Using sample rates inferred from AirSpy NOS v1.0.0-rc3")
 }
 
-/// Configure the device before creating the output. A failed gain
-/// request can leave the tuner in automatic mode, so check gains before
-/// enabling bias power or truncating a capture file.
+/// Confirm packing, receiver shutdown and gains before enabling bias
+/// power or opening a capture file. RX startup reuses the confirmed mode.
 fn open_configured_device(config: &Config) -> Result<(Device, u32), ()> {
     let open_result = match config.serial_number {
         Some(serial) => (Device::open_serial(serial), "airspy_open_sn()"),
@@ -210,18 +209,7 @@ fn open_configured_device(config: &Config) -> Result<(Device, u32), ()> {
     let wav_sample_per_sec = configure_samplerate(&mut device, config)?;
     print_device_serial(&device)?;
 
-    if config.call_set_packing {
-        device
-            .set_packing(config.packing)
-            .map_err(|err| print_error("airspy_set_packing()", &err))?;
-    }
-    // Resolve shutdown and any packing retry before enabling bias power
-    // or truncating a previous recording. Start reuses both confirmations.
-    device.prepare_rx().map_err(|err| {
-        eprintln!("Could not prepare receiver: {err}");
-    })?;
-
-    configure_tuner(config, |setting| setting.apply(&device))?;
+    configure_receiver(config, |step| step.apply(&mut device))?;
     Ok((device, wav_sample_per_sec))
 }
 
@@ -245,17 +233,25 @@ fn open_output(config: &Config) -> Result<Box<dyn Write + Send>, ()> {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum TunerSetting {
+enum CaptureStep {
     Bias(bool),
+    Packing(bool),
+    PrepareRx,
     Linearity(u8),
     Sensitivity(u8),
     Manual { lna: u8, mixer: u8, vga: u8 },
 }
 
-impl TunerSetting {
-    fn apply(self, device: &Device) -> Result<(), ()> {
+impl CaptureStep {
+    fn apply(self, device: &mut Device) -> Result<(), ()> {
         let (context, result) = match self {
             Self::Bias(on) => ("airspy_set_rf_bias()", device.set_rf_bias(on)),
+            Self::Packing(packed) => ("airspy_set_packing()", device.set_packing(packed)),
+            Self::PrepareRx => {
+                return device.prepare_rx().map(|_| ()).map_err(|err| {
+                    eprintln!("Could not prepare receiver: {err}");
+                });
+            }
             Self::Linearity(gain) => (
                 "airspy_set_linearity_gain()",
                 device.set_linearity_gain(gain),
@@ -273,31 +269,37 @@ impl TunerSetting {
 }
 
 // An R2 can retain both AGCs from the last session (#73). Select manual
-// mode even for default gains. Honor a requested bias-off before a gain
-// error can abort setup, and only enable power after a successful setup.
+// mode even for default gains. Bias power is independent of receiver
+// mode. Honor bias-off before any packing, shutdown or gain failure.
+// Only enable power after all three have succeeded.
 #[allow(clippy::cast_possible_truncation)] // build_config validates all gain ranges.
-fn configure_tuner(
+fn configure_receiver(
     config: &Config,
-    mut apply: impl FnMut(TunerSetting) -> Result<(), ()>,
+    mut apply: impl FnMut(CaptureStep) -> Result<(), ()>,
 ) -> Result<(), ()> {
+    if !config.biast {
+        apply(CaptureStep::Bias(false))?;
+    }
+    if config.call_set_packing {
+        apply(CaptureStep::Packing(config.packing))?;
+    }
+    apply(CaptureStep::PrepareRx)?;
     let gain = if let Some(gain) = config.linearity_gain {
-        TunerSetting::Linearity(gain as u8)
+        CaptureStep::Linearity(gain as u8)
     } else if let Some(gain) = config.sensitivity_gain {
-        TunerSetting::Sensitivity(gain as u8)
+        CaptureStep::Sensitivity(gain as u8)
     } else {
-        TunerSetting::Manual {
+        CaptureStep::Manual {
             lna: config.lna_gain as u8,
             mixer: config.mixer_gain as u8,
             vga: config.vga_gain as u8,
         }
     };
+    apply(gain)?;
     if config.biast {
-        apply(gain)?;
-        apply(TunerSetting::Bias(true))
-    } else {
-        apply(TunerSetting::Bias(false))?;
-        apply(gain)
+        apply(CaptureStep::Bias(true))?;
     }
+    Ok(())
 }
 
 /// The 1 Hz status loop from C `main()`: print the smoothed rate,
@@ -547,8 +549,8 @@ fn rewrite_wav_header(config: &Config, wav_sample_per_sec: u32) -> Result<(), St
 #[cfg(test)]
 mod tests {
     use super::{
-        Args, Config, Error, RateDevice, SampleType, TunerSetting, build_config, capture_status,
-        configure_samplerate, configure_tuner, format_samplerate, rewrite_wav_header,
+        Args, CaptureStep, Config, Error, RateDevice, SampleType, build_config, capture_status,
+        configure_receiver, configure_samplerate, format_samplerate, rewrite_wav_header,
         wav_header_placeholder,
     };
     use clap::Parser;
@@ -696,13 +698,14 @@ mod tests {
 
     #[test]
     fn tuner_selects_manual_defaults_explicit_gains_and_presets() {
-        use TunerSetting::{Bias, Linearity, Manual, Sensitivity};
+        use CaptureStep::{Bias, Linearity, Manual, PrepareRx, Sensitivity};
 
         for (options, expected) in [
             (
                 &[][..],
                 [
                     Bias(false),
+                    PrepareRx,
                     Manual {
                         lna: 1,
                         mixer: 5,
@@ -714,6 +717,7 @@ mod tests {
                 &["-l", "9", "-m", "6", "-v", "10"][..],
                 [
                     Bias(false),
+                    PrepareRx,
                     Manual {
                         lna: 9,
                         mixer: 6,
@@ -721,11 +725,14 @@ mod tests {
                     },
                 ],
             ),
-            (&["-b", "1", "-g", "14"][..], [Linearity(14), Bias(true)]),
-            (&["-h", "11"][..], [Bias(false), Sensitivity(11)]),
+            (
+                &["-b", "1", "-g", "14"][..],
+                [PrepareRx, Linearity(14), Bias(true)],
+            ),
+            (&["-h", "11"][..], [Bias(false), PrepareRx, Sensitivity(11)]),
         ] {
             let mut settings = Vec::new();
-            configure_tuner(&capture_config(options), |setting| {
+            configure_receiver(&capture_config(options), |setting| {
                 settings.push(setting);
                 Ok(())
             })
@@ -735,19 +742,43 @@ mod tests {
     }
 
     #[test]
-    fn gain_failure_preserves_bias_off_and_prevents_bias_on() {
-        for bias in ["0", "1"] {
-            let mut power = Vec::new();
-            let result = configure_tuner(&capture_config(&["-b", bias]), |setting| {
-                if let TunerSetting::Bias(enabled) = setting {
-                    power.push(enabled);
-                    Ok(())
-                } else {
-                    Err(())
-                }
+    fn setup_failure_preserves_bias_off_and_prevents_bias_on() {
+        use CaptureStep::{Bias, Linearity, Packing, PrepareRx};
+
+        for options in [&[][..], &["-b", "0"], &["-b", "1"]] {
+            let args = [options, &["-p", "1", "-g", "14"]].concat();
+            let config = capture_config(&args);
+            for failed in [Packing(true), PrepareRx, Linearity(14)] {
+                let mut calls = Vec::new();
+                let result = configure_receiver(&config, |step| {
+                    calls.push(step);
+                    if step == failed { Err(()) } else { Ok(()) }
+                });
+                assert!(result.is_err());
+                assert_eq!(calls.last(), Some(&failed));
+                assert!(!calls.contains(&Bias(true)));
+                assert_eq!(calls.first() == Some(&Bias(false)), !config.biast);
+            }
+        }
+    }
+
+    #[test]
+    fn default_packing_retry_follows_bias_off_and_precedes_bias_on() {
+        use CaptureStep::{Bias, PrepareRx};
+
+        for options in [&[][..], &["-b", "0"], &["-b", "1"]] {
+            let config = capture_config(options);
+            let mut calls = Vec::new();
+            let result = configure_receiver(&config, |step| {
+                calls.push(step);
+                if step == PrepareRx { Err(()) } else { Ok(()) }
             });
             assert!(result.is_err());
-            assert_eq!(power, if bias == "0" { vec![false] } else { vec![] });
+            if config.biast {
+                assert_eq!(calls, [PrepareRx]);
+            } else {
+                assert_eq!(calls, [Bias(false), PrepareRx]);
+            }
         }
     }
 
