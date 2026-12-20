@@ -3,6 +3,8 @@
 //! supported sample rates. Output format tracks the C tool so the two
 //! can be diffed against the same hardware.
 
+use std::process::ExitCode;
+
 use airspy_tools::parse_u64;
 use clap::Parser;
 use libairspy_rs::commands::BoardId;
@@ -30,7 +32,32 @@ fn print_error(context: &str, err: &Error) {
     eprintln!("{context} failed: {} ({})", err.name(), err.code());
 }
 
-fn main() {
+fn samplerate_heading(inferred: bool) -> &'static str {
+    if inferred {
+        "Supported sample rates (inferred from AirSpy NOS v1.0.0-rc3):"
+    } else {
+        "Supported sample rates:"
+    }
+}
+
+// A failed probe on one board must not hide the identities and rates
+// of other boards. A later successful probe cannot clear this status.
+fn inventory_rates(
+    board: usize,
+    rates: libairspy_rs::Result<Vec<u32>>,
+    status: &mut ExitCode,
+) -> Option<Vec<u32>> {
+    match rates {
+        Ok(rates) => Some(rates),
+        Err(err) => {
+            eprintln!("Sample rates unavailable on board {board}: {err}");
+            *status = ExitCode::FAILURE;
+            None
+        }
+    }
+}
+
+fn main() -> ExitCode {
     airspy_tools::reset_sigpipe();
     let args = Args::parse();
 
@@ -57,8 +84,8 @@ fn main() {
         match result {
             Ok(device) => devices.push(device),
             Err(err) => {
-                if devices.is_empty() || !matches!(err, Error::NotFound) {
-                    eprintln!("airspy_open() board {} failed: {err}", devices.len() + 1);
+                if devices.is_empty() {
+                    print_error(&format!("airspy_open() board {}", 1), &err);
                 }
                 break;
             }
@@ -67,9 +94,11 @@ fn main() {
 
     // Consume the vec so each Device drops (closing its handle) at the
     // end of its iteration — C calls airspy_close inside this loop.
+    let mut status = ExitCode::SUCCESS;
     for (i, device) in devices.into_iter().enumerate() {
         let board_num = i + 1;
         println!("\nFound AirSpy board {board_num}");
+        let rates = inventory_rates(board_num, device.try_samplerates(), &mut status);
 
         match device.board_id() {
             Ok(board_id) => {
@@ -107,20 +136,50 @@ fn main() {
             }
         }
 
-        if device.samplerates_inferred() {
-            println!("Supported sample rates (inferred from AirSpy NOS v1.0.0-rc3):");
-        } else {
-            println!("Supported sample rates:");
-        }
-        for rate in device.samplerates() {
-            // C: "\t%f MSPS".
-            #[allow(clippy::cast_precision_loss)]
-            let msps = rate as f32 * HZ_TO_MSPS;
-            println!("\t{msps:.6} MSPS");
+        if let Some(rates) = rates {
+            println!("{}", samplerate_heading(device.samplerates_inferred()));
+            for rate in rates {
+                // C: "\t%f MSPS".
+                #[allow(clippy::cast_precision_loss)]
+                let msps = rate as f32 * HZ_TO_MSPS;
+                println!("\t{msps:.6} MSPS");
+            }
         }
 
         println!("Close board {board_num}");
     }
-    // Devices close on drop (airspy_close semantics); like the C tool,
-    // reaching this point is EXIT_SUCCESS even when no board was found.
+    status
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Error, ExitCode, inventory_rates, samplerate_heading};
+
+    #[test]
+    fn a_failed_probe_marks_the_inventory_incomplete_in_either_order() {
+        for failed in [1, 2] {
+            let mut status = ExitCode::SUCCESS;
+            for board in 1..=2 {
+                if board == failed {
+                    let err = Error::InvalidSamplerateCount { count: 0 };
+                    assert_eq!(inventory_rates(board, Err(err), &mut status), None);
+                } else {
+                    assert_eq!(
+                        inventory_rates(board, Ok(vec![6_000_000]), &mut status),
+                        Some(vec![6_000_000])
+                    );
+                }
+            }
+            assert_eq!(status, ExitCode::FAILURE);
+        }
+    }
+
+    #[test]
+    fn only_the_legacy_table_is_labeled_as_inferred() {
+        assert_eq!(samplerate_heading(false), "Supported sample rates:");
+        assert_eq!(
+            samplerate_heading(true),
+            "Supported sample rates (inferred from AirSpy NOS v1.0.0-rc3):"
+        );
+    }
 }

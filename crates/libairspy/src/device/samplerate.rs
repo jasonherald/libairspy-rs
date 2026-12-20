@@ -3,7 +3,7 @@
 use nusb::transfer::TransferError;
 
 use super::{Device, nos_release};
-use crate::board::read_version_string;
+use crate::board::legacy_version_matches;
 use crate::commands::Command;
 use crate::error::{Error, Result};
 use crate::stream::BULK_ENDPOINT;
@@ -60,7 +60,7 @@ impl SampleRates {
             // C assumes R2 rates on every query failure. Only an unsupported
             // count request on identified rc3 firmware permits that inference.
             Err(Error::Transfer(TransferError::Stall)) => {
-                if nos_release(&read_version_string(handle)?) == Some("v1.0.0-rc3") {
+                if legacy_version_matches(handle, |v| nos_release(v) == Some("v1.0.0-rc3"))? {
                     return Ok(Self::LegacyRc3);
                 }
                 return Err(Error::Transfer(TransferError::Stall));
@@ -100,11 +100,11 @@ impl SampleRates {
 impl Device {
     /// Whether the rates come from the fixed rc3 firmware configuration.
     /// Only a stalled count query and an identified `AirSpy NOS v1.0.0-rc3`
-    /// release qualify. All other successful opens have a complete table
-    /// read from the radio.
+    /// release qualify. This is false for both a reported table and a
+    /// failed probe. Use [`Device::try_samplerates`] to check availability.
     #[must_use]
     pub fn samplerates_inferred(&self) -> bool {
-        matches!(self.supported_samplerates, SampleRates::LegacyRc3)
+        matches!(self.supported_samplerates, Ok(SampleRates::LegacyRc3))
     }
 
     /// The supported sample rates for the currently selected sample
@@ -117,35 +117,50 @@ impl Device {
     /// its zero-based index to [`Device::set_samplerate`] while that type
     /// is selected. Use the index for rates below 1 MHz. Check
     /// [`Device::samplerates_inferred`] for legacy firmware.
+    ///
+    /// Returns an empty list when discovery failed. Prefer
+    /// [`Device::try_samplerates`] to obtain the original error.
     #[must_use]
     pub fn samplerates(&self) -> Vec<u32> {
-        self.output_rates().collect()
+        self.try_samplerates().unwrap_or_default()
+    }
+
+    /// Return the active format's complete, nonempty table or the original
+    /// discovery error. A failed probe disables rate selection and RX on
+    /// this handle. Reopen the device to retry discovery.
+    pub fn try_samplerates(&self) -> Result<Vec<u32>> {
+        Ok(self.output_rates()?.collect())
+    }
+
+    pub(crate) fn iq_samplerates(&self) -> Result<&[u32]> {
+        self.supported_samplerates
+            .as_ref()
+            .map(SampleRates::iq_rates)
+            .map_err(Clone::clone)
     }
 
     /// Listing rates and resolving literal Hz must use the same units
     /// and table order. Iterate directly to avoid allocating on a set.
-    fn output_rates(&self) -> impl Iterator<Item = u32> {
+    fn output_rates(&self) -> Result<impl Iterator<Item = u32>> {
         let iq = self.sample_type.is_iq();
-        self.supported_samplerates
-            .iq_rates()
-            .iter()
-            .map(move |&rate| {
-                if iq {
-                    rate
-                } else {
-                    // Every cached rate was checked for both output formats.
-                    rate * ADC_SAMPLES_PER_IQ
-                }
-            })
+        Ok(self.iq_samplerates()?.iter().map(move |&rate| {
+            if iq {
+                rate
+            } else {
+                // Every cached rate was checked for both output formats.
+                rate * ADC_SAMPLES_PER_IQ
+            }
+        }))
     }
 
     /// Resolve the USB `wIndex` and output Hz together, before any USB I/O.
     fn encode_samplerate(&self, request: u32) -> Result<(u16, u32)> {
+        let mut rates = self.output_rates()?;
         let (index, hz) = if request < MIN_SAMPLERATE_BY_VALUE {
             let index = usize::try_from(request).map_err(|_| Error::InvalidParam)?;
-            let hz = self.output_rates().nth(index).ok_or(Error::InvalidParam)?;
+            let hz = rates.nth(index).ok_or(Error::InvalidParam)?;
             (index, hz)
-        } else if let Some(index) = self.output_rates().position(|rate| rate == request) {
+        } else if let Some(index) = rates.position(|rate| rate == request) {
             (index, request)
         } else {
             return Ok((self.adc_khz(request)?, request));
@@ -191,6 +206,8 @@ impl Device {
     /// outside the table or above [`MAX_SAMPLERATE_INDEX`], or an off-table
     /// ADC rate that cannot be expressed exactly in 16-bit kHz.
     /// Use [`Device::select_samplerate`] to also obtain the output Hz.
+    /// If rate discovery failed, both setters return that error before
+    /// any USB I/O, even for a literal off-table rate.
     pub fn set_samplerate(&self, samplerate: u32) -> Result<()> {
         self.select_samplerate(samplerate).map(|_| ())
     }

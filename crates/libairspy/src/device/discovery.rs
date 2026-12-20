@@ -117,13 +117,13 @@ fn list_serials<C: Candidate>(candidates: impl IntoIterator<Item = Result<C>>) -
 impl Device {
     /// Open the first Airspy found (`airspy_open`).
     ///
-    /// Once the interface is claimed, an unreadable or malformed
-    /// sample-rate table fails the open. The driver does not skip to
-    /// another radio. See [`Device::samplerates_inferred`] for rc3.
+    /// An unreadable or malformed sample-rate table disables rate selection
+    /// and RX on this handle. [`Device::try_samplerates`] reports the cause.
+    /// Identity and maintenance operations remain available on the same radio.
     ///
-    /// Opening restores unpacked ADC data, including after a previous
-    /// process used packing. If configuration fails, [`Device::start_rx`]
-    /// retries it before enabling RX.
+    /// After successful rate discovery, opening restores unpacked ADC
+    /// data, including after a previous process used packing. If packing
+    /// configuration fails, [`Device::start_rx`] retries it before enabling RX.
     pub fn open() -> Result<Self> {
         Self::open_matching(airspy_devices()?, None)
     }
@@ -151,7 +151,7 @@ impl Device {
                 continue;
             }
             if let Ok(handle) = device.claim() {
-                return Self::from_transport(handle);
+                return Ok(Self::from_transport(handle));
             }
         }
         Err(Error::NotFound)
@@ -179,7 +179,7 @@ mod tests {
     struct MockCandidate {
         descriptor: Option<String>,
         board_serial: Option<u64>,
-        rate_count: Option<u32>,
+        missing_rates: bool,
         busy: bool,
         reads: Cell<usize>,
         claims: Cell<usize>,
@@ -207,11 +207,15 @@ mod tests {
             if self.busy {
                 return Err(Error::Busy);
             }
-            let mut reads = vec![
-                Ok(self.rate_count.unwrap_or(1).to_le_bytes().to_vec()),
-                Ok(6_000_000_u32.to_le_bytes().to_vec()),
-                Ok(vec![1]),
-            ];
+            let mut reads = if self.missing_rates {
+                vec![Ok(0_u32.to_le_bytes().to_vec())]
+            } else {
+                vec![
+                    Ok(1_u32.to_le_bytes().to_vec()),
+                    Ok(6_000_000_u32.to_le_bytes().to_vec()),
+                    Ok(vec![1]),
+                ]
+            };
             if let Some(serial) = self.board_serial {
                 // Two part ID words and two unused serial words precede
                 // the high and low serial words on the wire.
@@ -292,18 +296,22 @@ mod tests {
     #[test]
     fn bad_rates_on_a_claimed_device_never_redirect_the_open() {
         let first = MockCandidate {
-            rate_count: Some(0),
+            missing_rates: true,
             ..MockCandidate::with_serial(42)
         };
         let next = MockCandidate::with_serial(7);
         for filter in [None, Some(42)] {
+            let device =
+                Device::open_matching([Ok(&first), Ok(&next)], filter).expect("first radio");
             assert!(matches!(
-                Device::open_matching([Ok(&first), Ok(&next)], filter),
+                device.try_samplerates(),
                 Err(Error::InvalidSamplerateCount { count: 0 })
             ));
             let calls = first.transport.take_recorded();
             assert_eq!(calls.len(), 1);
             assert_eq!(calls[0].request, wire::GET_SAMPLERATES);
+            drop(device);
+            first.transport.take_recorded();
         }
         assert_eq!(next.reads.get(), 0);
         assert_eq!(next.claims.get(), 0);

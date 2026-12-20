@@ -376,6 +376,7 @@ impl Device {
     /// Start streaming (`airspy_start_rx`): receiver off, clear the
     /// bulk endpoint halt, receiver on, then spawn the reader and
     /// consumer threads. Returns [`Error::Busy`] while streaming.
+    /// If rate discovery failed at open, returns that error before USB I/O.
     ///
     /// The sample type and packing mode are latched here (see
     /// [`Device::set_sample_type`]); every sample type is supported.
@@ -415,6 +416,7 @@ impl Device {
 
     /// Confirm packing and clear the bulk endpoint before enabling RX.
     fn prepare_receiver(&mut self) -> Result<bool> {
+        self.iq_samplerates()?;
         self.reap_finished_workers()?;
         // Converter resets and drop-counter zeroing from
         // airspy_start_rx happen via fresh queue/converter state here.
@@ -1049,6 +1051,7 @@ mod tests {
         use nusb::transfer::TransferError;
 
         for version in [
+            Ok(b"AirSpy NOS v1.0.0-rc5".to_vec()), // missing terminator
             Ok(b"AirSpy NOS v1.0.0-rc10-0-g946184a".to_vec()),
             Ok(b"custom".to_vec()),
             Err(TransferError::Fault),
@@ -1096,7 +1099,7 @@ mod tests {
         use crate::transport::mock::{BulkRead, MockTransport};
         use nusb::transfer::TransferError::{Fault, Stall};
 
-        let version = b"AirSpy NOS v1.0.0-rc5".to_vec();
+        let version = b"AirSpy NOS v1.0.0-rc5\0".to_vec();
         for open_reads in [vec![Err(Fault)], vec![Err(Stall), Err(Fault)]] {
             let transport = Arc::new(MockTransport::default());
             let mut device = transport.open_with_packing(open_reads);
@@ -1121,7 +1124,7 @@ mod tests {
         let transport = Arc::new(MockTransport::default());
         let mut device = transport.open_with_packing(vec![
             Err(TransferError::Stall),
-            Ok(b"AirSpy NOS v1.0.0-rc5-0-g123abcd".to_vec()),
+            Ok(b"AirSpy NOS v1.0.0-rc5-0-g123abcd\0".to_vec()),
         ]);
         transport.script_bulk(vec![BulkRead::WaitForStop]);
         device.start_rx(|_| true).expect("unpacked stream");

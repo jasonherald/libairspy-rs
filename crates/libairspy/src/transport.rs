@@ -534,7 +534,7 @@ pub(crate) mod mock {
             ];
             reads.extend(responses);
             self.script_reads(reads);
-            crate::Device::from_transport(self.clone()).expect("valid mock rate table")
+            crate::Device::from_transport(self.clone())
         }
 
         /// Queue scripted responses for control WRITES (consumed

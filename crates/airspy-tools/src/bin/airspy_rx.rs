@@ -143,7 +143,7 @@ fn configure_samplerate(device: &mut impl RateDevice, config: &Config) -> Result
                 "argument error: unsupported sample rate {} for {:?}",
                 config.sample_rate_val, config.sample_type
             ),
-            _ => print_error("airspy_set_samplerate()", &err),
+            _ => eprintln!("airspy_set_samplerate() failed: {err}"),
         })?;
     if config.verbose {
         eprintln!("{}", format_samplerate(config, rate));
@@ -183,6 +183,11 @@ fn print_device_serial(device: &Device) -> Result<(), ()> {
     }
 }
 
+/// This warning applies even without verbose output.
+fn samplerate_notice(inferred: bool) -> Option<&'static str> {
+    inferred.then_some("Using sample rates inferred from AirSpy NOS v1.0.0-rc3")
+}
+
 /// Configure the device before creating the output. A failed gain
 /// request can leave the tuner in automatic mode, so check gains before
 /// enabling bias power or truncating a capture file.
@@ -194,13 +199,13 @@ fn open_configured_device(config: &Config) -> Result<(Device, u32), ()> {
     let mut device = match open_result {
         (Ok(device), _) => device,
         (Err(err), context) => {
-            eprintln!("{context} failed: {err}");
+            print_error(context, &err);
             return Err(());
         }
     };
 
-    if device.samplerates_inferred() {
-        eprintln!("Using sample rates inferred from AirSpy NOS v1.0.0-rc3");
+    if let Some(notice) = samplerate_notice(device.samplerates_inferred()) {
+        eprintln!("{notice}");
     }
     let wav_sample_per_sec = configure_samplerate(&mut device, config)?;
     print_device_serial(&device)?;
@@ -593,6 +598,15 @@ mod tests {
         // t_FormatChunk.dwSamplesPerSec and dwAvgBytesPerSec.
         assert_eq!(header[24..28], expected_hz.to_le_bytes());
         assert_eq!(header[28..32], (expected_hz * frame_bytes).to_le_bytes());
+    }
+
+    #[test]
+    fn only_inferred_rates_trigger_a_capture_notice() {
+        assert_eq!(super::samplerate_notice(false), None);
+        assert_eq!(
+            super::samplerate_notice(true),
+            Some("Using sample rates inferred from AirSpy NOS v1.0.0-rc3")
+        );
     }
 
     #[test]

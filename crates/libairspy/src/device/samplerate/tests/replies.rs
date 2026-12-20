@@ -11,13 +11,24 @@ fn assert_read(call: &ControlCall, request: u8, index: u16, bytes: usize) {
     assert_eq!(call.timeout, wire::CTRL_TIMEOUT);
 }
 
-/// No partially initialized Device may set packing or send receiver OFF.
-fn failed_open(replies: Vec<Reply>) -> Error {
+/// Failed discovery must not configure packing, select a rate or start RX.
+fn failed_probe(replies: Vec<Reply>) -> Error {
     let count = replies.len();
     let version_probe = matches!(replies.first(), Some(Err(TransferError::Stall)));
     let transport = Arc::new(MockTransport::default());
     transport.script_reads(replies);
-    let err = Device::from_transport(transport.clone()).expect_err("invalid discovery");
+    let mut device = Device::from_transport(transport.clone());
+    let err = device.try_samplerates().expect_err("invalid discovery");
+    assert_eq!(device.samplerates(), Vec::<u32>::new());
+    assert!(!device.samplerates_inferred());
+    for failure in [
+        device.set_samplerate(0).expect_err("index"),
+        device.select_samplerate(6_000_000).expect_err("literal"),
+        device.start_rx(|_| true).expect_err("RX"),
+    ] {
+        assert_eq!(failure.to_string(), err.to_string());
+    }
+    assert!(!device.is_streaming());
     let calls = transport.take_recorded();
     assert_eq!(calls.len(), count, "{calls:?}");
     assert_read(&calls[0], wire::GET_SAMPLERATES, 0, 4);
@@ -34,7 +45,7 @@ fn failed_open(replies: Vec<Reply>) -> Error {
 #[test]
 fn count_must_be_a_complete_little_endian_word() {
     for len in 0..4 {
-        let err = failed_open(vec![Ok(2_u32.to_le_bytes()[..len].to_vec())]);
+        let err = failed_probe(vec![Ok(2_u32.to_le_bytes()[..len].to_vec())]);
         assert!(
             matches!(err, Error::TransferLengthMismatch { expected: 4, actual } if actual == len)
         );
@@ -44,7 +55,7 @@ fn count_must_be_a_complete_little_endian_word() {
 #[test]
 fn impossible_count_is_rejected_before_requesting_a_table() {
     for count in [0_u32, 65, 16_384, 65_537, u32::MAX] {
-        let err = failed_open(vec![Ok(count.to_le_bytes().to_vec())]);
+        let err = failed_probe(vec![Ok(count.to_le_bytes().to_vec())]);
         assert!(matches!(err, Error::InvalidSamplerateCount { count: actual } if actual == count));
         assert_eq!(err.name(), "AIRSPY_ERROR_LIBUSB");
         assert_eq!(err.code(), -1000);
@@ -56,7 +67,7 @@ fn impossible_count_is_rejected_before_requesting_a_table() {
 fn incomplete_tables_never_publish_whole_or_partial_prefixes() {
     let bytes = [6_000_000_u32, 3_000_000].map(u32::to_le_bytes).concat();
     for len in 0..bytes.len() {
-        let err = failed_open(vec![
+        let err = failed_probe(vec![
             Ok(2_u32.to_le_bytes().to_vec()),
             Ok(bytes[..len].to_vec()),
         ]);
@@ -70,7 +81,7 @@ fn incomplete_tables_never_publish_whole_or_partial_prefixes() {
 fn zero_or_overflowing_iq_rates_reject_the_entire_table() {
     for hz in [0_u32, 1 << 31, 2_150_483_648, u32::MAX] {
         for (index, rates) in [(0, [hz, 3_000_000]), (1, [6_000_000, hz])] {
-            let err = failed_open(vec![
+            let err = failed_probe(vec![
                 Ok(2_u32.to_le_bytes().to_vec()),
                 Ok(rates.map(u32::to_le_bytes).concat()),
             ]);
@@ -98,10 +109,10 @@ fn transport_errors_preserve_the_cause_at_either_stage() {
             vec![Err(error)],
             vec![Ok(2_u32.to_le_bytes().to_vec()), Err(error)],
         ] {
-            assert!(matches!(failed_open(replies), Error::Transfer(e) if e == error));
+            assert!(matches!(failed_probe(replies), Error::Transfer(e) if e == error));
         }
     }
-    let err = failed_open(vec![
+    let err = failed_probe(vec![
         Ok(2_u32.to_le_bytes().to_vec()),
         Err(TransferError::Stall),
     ]);
@@ -121,9 +132,9 @@ fn a_stall_alone_does_not_identify_legacy_firmware() {
         "AirSpy NOS v1.0.0-rc30",
         "custom v1.0.0-rc3",
     ] {
-        let err = failed_open(vec![
+        let err = failed_probe(vec![
             Err(TransferError::Stall),
-            Ok(version.as_bytes().to_vec()),
+            Ok(format!("{version}\0").into_bytes()),
         ]);
         assert!(
             matches!(err, Error::Transfer(TransferError::Stall)),
@@ -133,8 +144,47 @@ fn a_stall_alone_does_not_identify_legacy_firmware() {
 }
 
 #[test]
+fn displayable_version_text_is_not_proof_of_a_legacy_release() {
+    let tag = b"AirSpy NOS v1.0.0-rc3";
+    let (transport, device) = mock_device();
+    transport.script_reads(vec![Ok(tag.to_vec())]);
+    assert_eq!(device.version_string().expect("display").as_bytes(), tag);
+    assert_read(
+        &transport.take_recorded()[0],
+        wire::VERSION_STRING_READ,
+        0,
+        127,
+    );
+    let err = failed_probe(vec![Err(TransferError::Stall), Ok(tag.to_vec())]);
+    assert!(matches!(err, Error::Transfer(TransferError::Stall)));
+}
+
+#[test]
+fn a_truncated_or_malformed_version_cannot_authorize_legacy_rates() {
+    let development = b"AirSpy NOS v1.0.0-rc3-1-g123abcd 2015-03-01\0";
+    for n in 0..development.len() {
+        let err = failed_probe(vec![
+            Err(TransferError::Stall),
+            Ok(development[..n].to_vec()),
+        ]);
+        assert!(
+            matches!(err, Error::Transfer(TransferError::Stall)),
+            "length {n}"
+        );
+    }
+    for reply in [
+        b"AirSpy NOS v1.0.0-rc3\0junk\0".as_slice(),
+        b"AirSpy NOS v1.0.0-rc3 \xff\0",
+        b"AirSpy NOS v1.0.0-rc3-0-g123abcd",
+    ] {
+        let err = failed_probe(vec![Err(TransferError::Stall), Ok(reply.to_vec())]);
+        assert!(matches!(err, Error::Transfer(TransferError::Stall)));
+    }
+}
+
+#[test]
 fn failed_version_probe_propagates_its_own_usb_error() {
-    let err = failed_open(vec![
+    let err = failed_probe(vec![
         Err(TransferError::Stall),
         Err(TransferError::Disconnected),
     ]);
@@ -144,7 +194,7 @@ fn failed_version_probe_propagates_its_own_usb_error() {
 #[test]
 fn rc3_indices_are_inferred_only_after_a_stalled_count_and_release_probe() {
     for version in [
-        "AirSpy NOS v1.0.0-rc3",
+        "AirSpy NOS v1.0.0-rc3\0",
         "AirSpy NOS v1.0.0-rc3-0-g123abcd 2015-03-01\0",
     ] {
         let transport = Arc::new(MockTransport::default());
@@ -154,9 +204,12 @@ fn rc3_indices_are_inferred_only_after_a_stalled_count_and_release_probe() {
             Err(TransferError::Stall), // rc3 also predates packing
             Ok(version.as_bytes().to_vec()),
         ]);
-        let mut device = Device::from_transport(transport.clone()).expect("known rc3");
+        let mut device = Device::from_transport(transport.clone());
         assert!(device.samplerates_inferred());
-        assert_eq!(device.samplerates(), wire::R2_SAMPLERATES);
+        assert_eq!(
+            device.try_samplerates().expect("inferred table"),
+            wire::R2_SAMPLERATES
+        );
         assert_eq!(device.packing_enabled, Some(false));
         let calls = transport.take_recorded();
         assert_eq!(calls.len(), 4);

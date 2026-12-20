@@ -38,7 +38,7 @@ fn device_with_rates(rates: &[u32]) -> (Arc<MockTransport>, Device) {
         Ok(rates.iter().flat_map(|r| r.to_le_bytes()).collect()),
         Ok(vec![0]),
     ]);
-    let device = Device::from_transport(transport.clone()).expect("valid rates");
+    let device = Device::from_transport(transport.clone());
     (transport, device)
 }
 
@@ -179,7 +179,7 @@ fn table_indices_must_fit_the_firmware_index_range_even_for_an_oversized_cache()
     let mut rates = vec![3_000_000; 65];
     rates[63] = 1_000_002;
     rates[64] = 2_000_000;
-    device.supported_samplerates = SampleRates::Firmware(rates);
+    device.supported_samplerates = Ok(SampleRates::Firmware(rates));
     // An advertised rate needs no kHz conversion.
     assert_selected(&transport, &device, 63, 63, 1_000_002);
     assert_selected(&transport, &device, 1_000_002, 63, 1_000_002);

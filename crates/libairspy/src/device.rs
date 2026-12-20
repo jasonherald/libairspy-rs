@@ -140,7 +140,7 @@ fn strtoull_16(s: &str) -> Option<u64> {
 /// handle (`airspy_open_exit` semantics).
 pub struct Device {
     handle: Arc<dyn UsbTransport>,
-    supported_samplerates: samplerate::SampleRates,
+    supported_samplerates: Result<samplerate::SampleRates>,
     workers: Option<StreamWorkers>,
     /// Opening a handle cannot rule out RX left on by a previous process.
     /// Only an acknowledged OFF and completed teardown establish idle RX.
@@ -170,10 +170,10 @@ impl core::fmt::Debug for Device {
 impl Device {
     /// Complete `airspy_open_init` over a claimed transport. Test builds
     /// use this directly with a mock transport.
-    pub(crate) fn from_transport(handle: Arc<dyn UsbTransport>) -> Result<Self> {
-        // Probe before constructing Device. On failure the claimed handle
-        // drops without changing packing or sending receiver OFF.
-        let supported_samplerates = samplerate::SampleRates::read(handle.as_ref())?;
+    pub(crate) fn from_transport(handle: Arc<dyn UsbTransport>) -> Self {
+        // Preserve the original probe error for rate selection and RX.
+        // Inventory and verified firmware recovery still need this handle.
+        let supported_samplerates = samplerate::SampleRates::read(handle.as_ref());
         let mut device = Self {
             handle,
             supported_samplerates,
@@ -186,13 +186,18 @@ impl Device {
         // Like airspy_open_init, disable packing after reading the rate
         // table. The R2 keeps this setting across handles (#73). Leave
         // non-streaming uses available even if the request failed.
-        if let Err(err) = device.stream_packing() {
+        if let Err(err) = &device.supported_samplerates {
+            tracing::warn!(
+                ?err,
+                "sample-rate discovery failed, RX unavailable on this handle"
+            );
+        } else if let Err(err) = device.stream_packing() {
             tracing::warn!(
                 ?err,
                 "could not disable packing on open, will retry before RX"
             );
         }
-        Ok(device)
+        device
     }
 
     /// Use the same wire-format check on open and when retrying before RX.
@@ -205,7 +210,8 @@ impl Device {
         match self.set_packing(false) {
             Ok(()) => {}
             Err(Error::Transfer(nusb::transfer::TransferError::Stall))
-                if self.version_string().is_ok_and(|v| predates_packing(&v)) =>
+                if crate::board::legacy_version_matches(self.usb_handle(), predates_packing)
+                    .unwrap_or(false) =>
             {
                 self.packing_enabled = Some(false);
             }

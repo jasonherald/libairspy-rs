@@ -10,7 +10,7 @@
 pub type Result<T> = core::result::Result<T, Error>;
 
 /// Errors reported by the driver, mirroring `enum airspy_error`.
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug, Clone, thiserror::Error)]
 #[non_exhaustive]
 pub enum Error {
     /// `AIRSPY_ERROR_INVALID_PARAM` (-2)
