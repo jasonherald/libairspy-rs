@@ -118,6 +118,7 @@ fn main() {
 trait RateDevice {
     fn set_sample_type(&mut self, format: SampleType) -> Result<(), Error>;
     fn select_samplerate(&mut self, request: u32) -> Result<u32, Error>;
+    fn disable_bias(&mut self) -> Result<(), Error>;
 }
 
 impl RateDevice for Device {
@@ -128,6 +129,10 @@ impl RateDevice for Device {
     fn select_samplerate(&mut self, request: u32) -> Result<u32, Error> {
         Device::select_samplerate(self, request)
     }
+
+    fn disable_bias(&mut self) -> Result<(), Error> {
+        self.set_rf_bias(false)
+    }
 }
 
 /// Select the type first. Only the driver's successful result supplies
@@ -136,15 +141,27 @@ fn configure_samplerate(device: &mut impl RateDevice, config: &Config) -> Result
     device
         .set_sample_type(config.sample_type)
         .map_err(|err| print_error("airspy_set_sample_type()", &err))?;
-    let rate = device
-        .select_samplerate(config.sample_rate_val)
-        .map_err(|err| match err {
-            Error::InvalidParam => eprintln!(
+    let rate = match device.select_samplerate(config.sample_rate_val) {
+        Ok(rate) => rate,
+        Err(Error::InvalidParam) => {
+            eprintln!(
                 "argument error: unsupported sample rate {} for {:?}",
                 config.sample_rate_val, config.sample_type
-            ),
-            _ => eprintln!("airspy_set_samplerate() failed: {err}"),
-        })?;
+            );
+            return Err(());
+        }
+        Err(err) => {
+            // The bias GPIO is independent of rate discovery. Honor OFF
+            // on a radio error even though capture setup ends here.
+            eprintln!("airspy_set_samplerate() failed: {err}");
+            if !config.biast
+                && let Err(bias_err) = device.disable_bias()
+            {
+                print_error("airspy_set_rf_bias()", &bias_err);
+            }
+            return Err(());
+        }
+    };
     if config.verbose {
         eprintln!("{}", format_samplerate(config, rate));
     }
@@ -571,6 +588,7 @@ mod tests {
         request: Option<u32>,
         fail_type: bool,
         reply: Option<Result<u32, Error>>,
+        bias_off_requests: usize,
     }
 
     impl RateDevice for ScriptedRates {
@@ -587,6 +605,11 @@ mod tests {
                 .expect("set sample type before selecting a rate");
             assert_eq!(self.request.replace(request), None);
             self.reply.take().expect("expected a rate selection")
+        }
+
+        fn disable_bias(&mut self) -> Result<(), Error> {
+            self.bias_off_requests += 1;
+            Ok(())
         }
     }
 
@@ -686,6 +709,7 @@ mod tests {
             let bad = capture_config(&["-t", "3", "-a", rate]);
             assert!(configure_samplerate(&mut invalid, &bad).is_err());
             assert_eq!(invalid.request, Some(bad.sample_rate_val));
+            assert_eq!(invalid.bias_off_requests, 0);
         }
 
         let mut rejected = ScriptedRates {
@@ -694,6 +718,23 @@ mod tests {
         };
         assert!(configure_samplerate(&mut rejected, &config).is_err());
         assert_eq!(rejected.request, Some(1));
+        assert_eq!(rejected.bias_off_requests, 1);
+    }
+
+    #[test]
+    fn incomplete_rates_still_honor_bias_off_on_the_selected_radio() {
+        for (options, expected) in [(&[][..], 1), (&["-b", "0"], 1), (&["-b", "1"], 0)] {
+            let mut radio = ScriptedRates {
+                reply: Some(Err(Error::TransferLengthMismatch {
+                    expected: 8,
+                    actual: 4,
+                })),
+                ..Default::default()
+            };
+            assert!(configure_samplerate(&mut radio, &capture_config(options)).is_err());
+            assert_eq!(radio.request, Some(0));
+            assert_eq!(radio.bias_off_requests, expected);
+        }
     }
 
     #[test]

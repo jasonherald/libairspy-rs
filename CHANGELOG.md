@@ -30,8 +30,8 @@ by crates.io publishes of `libairspy-rs`.
   count query on identified rc3 firmware permits inferred rates, labeled by
   `Device::samplerates_inferred()`, `airspy_info` and `airspy_rx`. Truncated
   version replies cannot enable the legacy rate or packing exceptions.
-  After rate and serial checks, `airspy_rx` honors bias-off before calling
-  `Device::prepare_rx()` to confirm shutdown and packing. Both checks run
+  `airspy_rx` honors bias-off even when rate discovery fails. On a valid
+  rate it calls `Device::prepare_rx()` to confirm shutdown and packing
   before creating or truncating the output. RX startup reuses a confirmed
   shutdown until the next attempt to enable the receiver
   ([#101](https://github.com/jasonherald/libairspy-rs/issues/101)).
