@@ -49,27 +49,31 @@ const fn serial_filter(serial_number: u64) -> Option<u64> {
     }
 }
 
-/// Packing first shipped in v1.0.0-rc6. Only recognize the three older
-/// public releases, as a tag or a zero-distance git describe string.
-/// A development build or an unreadable version cannot prove the format.
-/// <https://github.com/airspy/airspyone_firmware/releases/tag/v1.0.0-rc6>
-fn predates_packing(version: &str) -> bool {
-    let Some(tag) = version
-        .strip_prefix("AirSpy NOS ")
-        .and_then(|s| s.split_ascii_whitespace().next())
-    else {
-        return false;
-    };
-    let release = match tag.split_once("-0-g") {
+/// Both legacy probes require a release tag or its zero-distance
+/// git describe form. A development build cannot prove a capability.
+fn nos_release(version: &str) -> Option<&str> {
+    let tag = version
+        .strip_prefix("AirSpy NOS ")?
+        .split_ascii_whitespace()
+        .next()?;
+    match tag.split_once("-0-g") {
         Some((release, hash))
             if !hash.is_empty() && hash.bytes().all(|b| b.is_ascii_hexdigit()) =>
         {
-            release
+            Some(release)
         }
-        Some(_) => return false,
-        None => tag,
-    };
-    matches!(release, "v1.0.0-rc3" | "v1.0.0-rc4" | "v1.0.0-rc5")
+        Some(_) => None,
+        None => Some(tag),
+    }
+}
+
+/// Packing first shipped in v1.0.0-rc6.
+/// <https://github.com/airspy/airspyone_firmware/releases/tag/v1.0.0-rc6>
+fn predates_packing(version: &str) -> bool {
+    matches!(
+        nos_release(version),
+        Some("v1.0.0-rc3" | "v1.0.0-rc4" | "v1.0.0-rc5")
+    )
 }
 
 /// Parse an Airspy serial-number string descriptor into its `u64`
@@ -136,7 +140,7 @@ fn strtoull_16(s: &str) -> Option<u64> {
 /// handle (`airspy_open_exit` semantics).
 pub struct Device {
     handle: Arc<dyn UsbTransport>,
-    supported_samplerates: Vec<u32>,
+    supported_samplerates: samplerate::SampleRates,
     workers: Option<StreamWorkers>,
     /// Opening a handle cannot rule out RX left on by a previous process.
     /// Only an acknowledged OFF and completed teardown establish idle RX.
@@ -164,23 +168,21 @@ impl core::fmt::Debug for Device {
 }
 
 impl Device {
-    /// Complete construction over an already-configured transport:
-    /// `airspy_open_init`'s post-open half — defaults, then the
-    /// samplerate cache with its fixed fallback pair. Test builds use
-    /// this directly with a mock transport.
-    pub(crate) fn from_transport(handle: Arc<dyn UsbTransport>) -> Self {
+    /// Complete `airspy_open_init` over a claimed transport. Test builds
+    /// use this directly with a mock transport.
+    pub(crate) fn from_transport(handle: Arc<dyn UsbTransport>) -> Result<Self> {
+        // Probe before constructing Device. On failure the claimed handle
+        // drops without changing packing or sending receiver OFF.
+        let supported_samplerates = samplerate::SampleRates::read(handle.as_ref())?;
         let mut device = Self {
             handle,
-            supported_samplerates: Vec::new(),
+            supported_samplerates,
             workers: None,
             rx_off_confirmed: false,
             flash_lock: Mutex::new(()),
             sample_type: SampleType::Float32Iq,
             packing_enabled: None,
         };
-        // airspy_open_init caches the firmware rate table at open,
-        // falling back to a fixed pair when the query fails.
-        device.supported_samplerates = device.load_samplerates();
         // Like airspy_open_init, disable packing after reading the rate
         // table. The R2 keeps this setting across handles (#73). Leave
         // non-streaming uses available even if the request failed.
@@ -190,7 +192,7 @@ impl Device {
                 "could not disable packing on open, will retry before RX"
             );
         }
-        device
+        Ok(device)
     }
 
     /// Use the same wire-format check on open and when retrying before RX.

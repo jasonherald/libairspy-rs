@@ -13,6 +13,7 @@ use core::time::Duration;
 use crate::commands::Command;
 use crate::device::Device;
 use crate::error::Result;
+use crate::transport::UsbTransport;
 
 /// `LIBUSB_CTRL_TIMEOUT_MS` (500) in airspy.c.
 pub(crate) const CTRL_TIMEOUT: Duration = Duration::from_millis(500);
@@ -35,6 +36,24 @@ pub(crate) const NO_WINDEX: u16 = 0;
 /// LIBUSB_RECIPIENT_DEVICE` — the bmRequestType of every device-to-host
 /// request in airspy.c (0x80 | 0x40 | 0x00).
 pub(crate) const VENDOR_IN_REQUEST_TYPE: u8 = 0xC0;
+
+/// Also used during discovery, before a validated `Device` exists.
+pub(crate) fn vendor_in(
+    handle: &dyn UsbTransport,
+    command: Command,
+    value: u16,
+    index: u16,
+    data: &mut [u8],
+) -> Result<usize> {
+    handle.read_control(
+        VENDOR_IN_REQUEST_TYPE,
+        command as u8,
+        value,
+        index,
+        data,
+        CTRL_TIMEOUT,
+    )
+}
 
 impl Device {
     /// Host-to-device vendor request. Returns the number of bytes
@@ -66,14 +85,7 @@ impl Device {
         index: u16,
         data: &mut [u8],
     ) -> Result<usize> {
-        self.usb_handle().read_control(
-            VENDOR_IN_REQUEST_TYPE,
-            command as u8,
-            value,
-            index,
-            data,
-            CTRL_TIMEOUT,
-        )
+        vendor_in(self.usb_handle(), command, value, index, data)
     }
 }
 

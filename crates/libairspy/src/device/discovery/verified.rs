@@ -45,6 +45,7 @@ impl Device {
     /// compares its USB identity with [`Device::partid_serialno`]. A busy
     /// target or failed identity check ends the operation without trying a
     /// different radio. Use this for operations such as firmware updates.
+    /// Sample-rate discovery must succeed as for [`Device::open`].
     /// Ordinary [`Device::open`] and [`Device::open_serial`] retain their
     /// first-available behavior.
     pub fn open_verified(requested: Option<u64>) -> Result<(Self, u64), SelectionError> {
@@ -96,7 +97,7 @@ pub(super) fn open_candidate<C: Candidate>(
     // Retain this exact opened handle through the scan. Reopening by
     // serial after listing could claim a different device on hotplug.
     let (candidate, descriptor) = select(candidates, requested)?;
-    let device = Device::from_transport(candidate.claim()?);
+    let device = Device::from_transport(candidate.claim()?)?;
     // Airspy firmware airspy_m0.c builds the USB serial from IAP words 2 and 3.
     let [_, _, high, low] = device.partid_serialno()?.serial_no;
     let board = (u64::from(high) << u32::BITS) | u64::from(low);

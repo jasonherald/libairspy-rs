@@ -194,11 +194,14 @@ fn open_configured_device(config: &Config) -> Result<(Device, u32), ()> {
     let mut device = match open_result {
         (Ok(device), _) => device,
         (Err(err), context) => {
-            print_error(context, &err);
+            eprintln!("{context} failed: {err}");
             return Err(());
         }
     };
 
+    if device.samplerates_inferred() {
+        eprintln!("Using sample rates inferred from AirSpy NOS v1.0.0-rc3");
+    }
     let wav_sample_per_sec = configure_samplerate(&mut device, config)?;
     print_device_serial(&device)?;
 

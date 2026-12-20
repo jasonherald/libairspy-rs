@@ -5,12 +5,7 @@ use crate::commands::SampleType;
 use crate::control::tests::{assert_in_setter, mock_device};
 use crate::transport::mock::{MockTransport, wire};
 
-#[test]
-fn fallback_table_matches_c() {
-    // airspy_open_init's fallback when the firmware rate query
-    // fails: {10000000, 2500000}.
-    assert_eq!(FALLBACK_SAMPLERATES, [10_000_000, 2_500_000]);
-}
+mod replies;
 
 #[test]
 fn non_iq_types_double_the_rates_like_c() {
@@ -34,24 +29,6 @@ fn non_iq_types_double_the_rates_like_c() {
     }
 }
 
-#[test]
-fn samplerate_words_parse_little_endian() {
-    let mut raw = Vec::new();
-    raw.extend_from_slice(&10_000_000u32.to_le_bytes());
-    raw.extend_from_slice(&2_500_000u32.to_le_bytes());
-    assert_eq!(samplerates_from_le_bytes(&raw), vec![10_000_000, 2_500_000]);
-}
-
-#[test]
-fn partial_trailing_word_is_dropped() {
-    // Only complete words actually transferred are surfaced; C
-    // would leave the tail of its malloc'd buffer uninitialized.
-    let mut raw = Vec::new();
-    raw.extend_from_slice(&6_000_000u32.to_le_bytes());
-    raw.extend_from_slice(&[0x01, 0x02]);
-    assert_eq!(samplerates_from_le_bytes(&raw), vec![6_000_000]);
-}
-
 fn device_with_rates(rates: &[u32]) -> (Arc<MockTransport>, Device) {
     let transport = Arc::new(MockTransport::default());
     // Count query (4 bytes LE) then the rate list.
@@ -61,37 +38,8 @@ fn device_with_rates(rates: &[u32]) -> (Arc<MockTransport>, Device) {
         Ok(rates.iter().flat_map(|r| r.to_le_bytes()).collect()),
         Ok(vec![0]),
     ]);
-    let device = Device::from_transport(Arc::clone(&transport) as Arc<_>);
+    let device = Device::from_transport(transport.clone()).expect("valid rates");
     (transport, device)
-}
-
-#[test]
-fn from_transport_caches_scripted_samplerates() {
-    let (transport, device) = device_with_rates(&[6_000_000, 3_000_000]);
-    let calls = transport.take_recorded();
-    assert_eq!(calls.len(), 3);
-    assert_eq!(calls[0].request, wire::GET_SAMPLERATES);
-    assert_eq!(calls[1].request, wire::GET_SAMPLERATES);
-    assert_in_setter(&calls[2], wire::SET_PACKING, 0);
-    // Default type is Float32Iq: rates undoubled.
-    assert_eq!(device.samplerates(), vec![6_000_000, 3_000_000]);
-}
-
-#[test]
-fn from_transport_falls_back_when_query_fails() {
-    // Construct directly so the construction-time recording is
-    // retained: the fallback must be reached BECAUSE the firmware
-    // query failed, not silently.
-    let transport = Arc::new(MockTransport::default());
-    let device = transport.open_device();
-    let calls = transport.take_recorded();
-    assert_eq!(calls.len(), 2);
-    assert_in_setter(&calls[1], wire::SET_PACKING, 0);
-    assert_eq!(calls[0].request, wire::GET_SAMPLERATES);
-    // The C fallback pair, undoubled for the IQ default; asserted
-    // against the independent wire transcription so production
-    // drift is caught.
-    assert_eq!(device.samplerates(), wire::FALLBACK_SAMPLERATES.to_vec());
 }
 
 /// `airspy_set_samplerate` clears the bulk-endpoint halt (host-toggle
@@ -228,9 +176,10 @@ fn invalid_requests_never_clear_halt_or_send_a_rate() {
 fn table_indices_must_fit_the_firmware_index_range_even_for_an_oversized_cache() {
     let (transport, mut device) = mock_device();
     // Exercise the encoder independently of firmware reply validation.
-    device.supported_samplerates = vec![3_000_000; 65];
-    device.supported_samplerates[63] = 1_000_002;
-    device.supported_samplerates[64] = 2_000_000;
+    let mut rates = vec![3_000_000; 65];
+    rates[63] = 1_000_002;
+    rates[64] = 2_000_000;
+    device.supported_samplerates = SampleRates::Firmware(rates);
     // An advertised rate needs no kHz conversion.
     assert_selected(&transport, &device, 63, 63, 1_000_002);
     assert_selected(&transport, &device, 1_000_002, 63, 1_000_002);
@@ -292,7 +241,7 @@ fn real_rate_matching_only_an_iq_entry_uses_literal_khz() {
 fn set_samplerate_by_index_matches_table() {
     let (transport, device) = mock_device();
     transport.script_reads(vec![Ok(vec![0u8])]);
-    // 2_500_000 is index 1 of the fallback table.
+    // 2_500_000 is index 1 of the R2 table.
     device.set_samplerate(2_500_000).expect("set");
     let calls = transport.take_recorded();
     // clear_halt first, then the samplerate setter (C order).

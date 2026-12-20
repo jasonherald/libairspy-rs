@@ -58,6 +58,20 @@ pub enum Error {
         /// Bytes actually transferred.
         actual: usize,
     },
+    /// The firmware's sample-rate count cannot describe an indexed table.
+    #[error("AIRSPY_ERROR_LIBUSB (-1000): invalid firmware sample-rate count {count}")]
+    InvalidSamplerateCount {
+        /// Unmodified count from the device.
+        count: u32,
+    },
+    /// An IQ entry is zero or its real/RAW rate would overflow.
+    #[error("AIRSPY_ERROR_LIBUSB (-1000): invalid firmware IQ rate {hz} Hz at index {index}")]
+    InvalidSamplerate {
+        /// Zero-based firmware table index.
+        index: usize,
+        /// IQ rate returned by the firmware.
+        hz: u32,
+    },
     /// `AIRSPY_ERROR_THREAD` (-1001)
     #[error("AIRSPY_ERROR_THREAD (-1001): worker thread failure")]
     Thread,
@@ -82,7 +96,11 @@ impl Error {
             Self::Busy => -6,
             Self::NoMem => -11,
             Self::Unsupported => -12,
-            Self::Usb(_) | Self::Transfer(_) | Self::TransferLengthMismatch { .. } => -1000,
+            Self::Usb(_)
+            | Self::Transfer(_)
+            | Self::TransferLengthMismatch { .. }
+            | Self::InvalidSamplerateCount { .. }
+            | Self::InvalidSamplerate { .. } => -1000,
             Self::Thread => -1001,
             Self::StreamingThread => -1002,
             Self::StreamingStopped => -1003,
@@ -102,9 +120,11 @@ impl Error {
             // airspy_error_name(), so C returns its default string; we
             // replicate that for output parity with the C tools.
             Self::Unsupported => "airspy unknown error",
-            Self::Usb(_) | Self::Transfer(_) | Self::TransferLengthMismatch { .. } => {
-                "AIRSPY_ERROR_LIBUSB"
-            }
+            Self::Usb(_)
+            | Self::Transfer(_)
+            | Self::TransferLengthMismatch { .. }
+            | Self::InvalidSamplerateCount { .. }
+            | Self::InvalidSamplerate { .. } => "AIRSPY_ERROR_LIBUSB",
             Self::Thread => "AIRSPY_ERROR_THREAD",
             Self::StreamingThread => "AIRSPY_ERROR_STREAMING_THREAD_ERR",
             Self::StreamingStopped => "AIRSPY_ERROR_STREAMING_STOPPED",

@@ -49,6 +49,23 @@ fn single_board_is_checked_even_without_a_selector() {
 }
 
 #[test]
+fn invalid_rate_count_stops_verified_open_before_any_configuration() {
+    let target = MockCandidate {
+        rate_count: Some(65),
+        ..MockCandidate::with_serial(SERIAL)
+    };
+    assert!(matches!(
+        open_candidate([Ok(&target)], Some(SERIAL)),
+        Err(SelectionError::Device(Error::InvalidSamplerateCount {
+            count: 65
+        }))
+    ));
+    let calls = target.transport.take_recorded();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].request, wire::GET_SAMPLERATES);
+}
+
+#[test]
 fn explicit_serial_claims_only_the_match_after_the_full_scan() {
     let first = MockCandidate::with_serial(1);
     let target = MockCandidate::with_serial(SERIAL);

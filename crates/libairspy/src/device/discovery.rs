@@ -117,6 +117,10 @@ fn list_serials<C: Candidate>(candidates: impl IntoIterator<Item = Result<C>>) -
 impl Device {
     /// Open the first Airspy found (`airspy_open`).
     ///
+    /// Once the interface is claimed, an unreadable or malformed
+    /// sample-rate table fails the open. The driver does not skip to
+    /// another radio. See [`Device::samplerates_inferred`] for rc3.
+    ///
     /// Opening restores unpacked ADC data, including after a previous
     /// process used packing. If configuration fails, [`Device::start_rx`]
     /// retries it before enabling RX.
@@ -125,7 +129,7 @@ impl Device {
     }
 
     /// Open the Airspy with the given serial number (`airspy_open_sn`).
-    /// This uses the same unpacked default as [`Device::open`].
+    /// This uses the same rate checks and unpacked default as [`Device::open`].
     ///
     /// Serial `0` is `SERIAL_NUMBER_UNUSED` in the C library: it opens
     /// the first device found instead of matching a literal zero
@@ -147,7 +151,7 @@ impl Device {
                 continue;
             }
             if let Ok(handle) = device.claim() {
-                return Ok(Self::from_transport(handle));
+                return Self::from_transport(handle);
             }
         }
         Err(Error::NotFound)
@@ -175,6 +179,7 @@ mod tests {
     struct MockCandidate {
         descriptor: Option<String>,
         board_serial: Option<u64>,
+        rate_count: Option<u32>,
         busy: bool,
         reads: Cell<usize>,
         claims: Cell<usize>,
@@ -203,7 +208,7 @@ mod tests {
                 return Err(Error::Busy);
             }
             let mut reads = vec![
-                Ok(1_u32.to_le_bytes().to_vec()),
+                Ok(self.rate_count.unwrap_or(1).to_le_bytes().to_vec()),
                 Ok(6_000_000_u32.to_le_bytes().to_vec()),
                 Ok(vec![1]),
             ];
@@ -282,6 +287,26 @@ mod tests {
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].request, wire::RECEIVER_MODE);
         assert_eq!(calls[0].value, wire::RECEIVER_MODE_OFF);
+    }
+
+    #[test]
+    fn bad_rates_on_a_claimed_device_never_redirect_the_open() {
+        let first = MockCandidate {
+            rate_count: Some(0),
+            ..MockCandidate::with_serial(42)
+        };
+        let next = MockCandidate::with_serial(7);
+        for filter in [None, Some(42)] {
+            assert!(matches!(
+                Device::open_matching([Ok(&first), Ok(&next)], filter),
+                Err(Error::InvalidSamplerateCount { count: 0 })
+            ));
+            let calls = first.transport.take_recorded();
+            assert_eq!(calls.len(), 1);
+            assert_eq!(calls[0].request, wire::GET_SAMPLERATES);
+        }
+        assert_eq!(next.reads.get(), 0);
+        assert_eq!(next.claims.get(), 0);
     }
 
     #[test]

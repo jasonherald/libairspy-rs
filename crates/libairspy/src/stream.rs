@@ -1010,13 +1010,11 @@ mod tests {
         use nusb::transfer::TransferError;
 
         let transport = Arc::new(MockTransport::default());
-        transport.script_reads(vec![
-            Err(TransferError::Stall), // rate table unavailable
+        let mut device = transport.open_with_packing(vec![
             Err(TransferError::Fault), // initial packing setup
             Ok(vec![]),                // no status on first retry
             Ok(vec![0]),
         ]);
-        let mut device = Device::from_transport(transport.clone());
         transport.take_recorded();
         assert!(matches!(
             device.start_rx(|_| true),
@@ -1062,21 +1060,19 @@ mod tests {
             drop(first);
             transport.take_recorded();
 
-            transport.script_reads(vec![
-                Err(TransferError::Stall), // samplerate fallback
+            let mut reopened = transport.open_with_packing(vec![
                 Err(TransferError::Stall), // packing on open
                 version.clone(),
                 Err(TransferError::Stall), // retry before RX
                 version,
                 Ok(vec![0]),
             ]);
-            let mut reopened = Device::from_transport(transport.clone());
             assert!(matches!(
                 reopened.start_rx(|_| true),
                 Err(Error::Transfer(TransferError::Stall))
             ));
             let calls = transport.take_recorded();
-            assert_eq!(calls[2].request, wire::VERSION_STRING_READ);
+            assert_eq!(calls[3].request, wire::VERSION_STRING_READ);
             assert_eq!(
                 calls
                     .iter()
@@ -1101,13 +1097,9 @@ mod tests {
         use nusb::transfer::TransferError::{Fault, Stall};
 
         let version = b"AirSpy NOS v1.0.0-rc5".to_vec();
-        for open_reads in [
-            vec![Err(Stall), Err(Fault)],
-            vec![Err(Stall), Err(Stall), Err(Fault)],
-        ] {
+        for open_reads in [vec![Err(Fault)], vec![Err(Stall), Err(Fault)]] {
             let transport = Arc::new(MockTransport::default());
-            transport.script_reads(open_reads);
-            let mut device = Device::from_transport(transport.clone());
+            let mut device = transport.open_with_packing(open_reads);
             for after_setter_error in [false, true] {
                 if after_setter_error {
                     transport.script_reads(vec![Err(Fault)]);
@@ -1127,12 +1119,10 @@ mod tests {
         use nusb::transfer::TransferError;
 
         let transport = Arc::new(MockTransport::default());
-        transport.script_reads(vec![
-            Err(TransferError::Stall),
+        let mut device = transport.open_with_packing(vec![
             Err(TransferError::Stall),
             Ok(b"AirSpy NOS v1.0.0-rc5-0-g123abcd".to_vec()),
         ]);
-        let mut device = Device::from_transport(transport.clone());
         transport.script_bulk(vec![BulkRead::WaitForStop]);
         device.start_rx(|_| true).expect("unpacked stream");
         device.stop_rx().expect("stop");

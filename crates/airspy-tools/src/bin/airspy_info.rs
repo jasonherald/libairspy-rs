@@ -57,8 +57,8 @@ fn main() {
         match result {
             Ok(device) => devices.push(device),
             Err(err) => {
-                if devices.is_empty() {
-                    print_error(&format!("airspy_open() board {}", 1), &err);
+                if devices.is_empty() || !matches!(err, Error::NotFound) {
+                    eprintln!("airspy_open() board {} failed: {err}", devices.len() + 1);
                 }
                 break;
             }
@@ -107,7 +107,11 @@ fn main() {
             }
         }
 
-        println!("Supported sample rates:");
+        if device.samplerates_inferred() {
+            println!("Supported sample rates (inferred from AirSpy NOS v1.0.0-rc3):");
+        } else {
+            println!("Supported sample rates:");
+        }
         for rate in device.samplerates() {
             // C: "\t%f MSPS".
             #[allow(clippy::cast_precision_loss)]
