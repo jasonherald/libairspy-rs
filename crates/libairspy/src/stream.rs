@@ -324,6 +324,27 @@ pub(crate) fn run_consumer(
     }
 }
 
+/// Notify the caller of a setup failure only after the transport has
+/// released the endpoint. The owner alone rolls back an unsuccessful start.
+fn run_reader(
+    handle: &dyn UsbTransport,
+    shared: &StreamShared,
+    buffer_size: usize,
+    ready: &std::sync::mpsc::Sender<Result<()>>,
+) {
+    if let Err(err) = handle.run_bulk_stream(BULK_ENDPOINT, shared, buffer_size, ready) {
+        let _ = ready.send(Err(err));
+        return;
+    }
+    // A terminal transfer error or a callback returning false can end
+    // RX long before the caller stops or drops Device.
+    if !shared.stop_requested.load(Ordering::SeqCst)
+        && let Err(err) = shared.stop_receiver(handle)
+    {
+        tracing::warn!(?err, "could not switch receiver off after stream ended");
+    }
+}
+
 /// Worker-thread handles held by a streaming [`Device`].
 pub(crate) struct StreamWorkers {
     pub(crate) shared: Arc<StreamShared>,
@@ -378,6 +399,15 @@ impl Device {
     /// consumer threads. Returns [`Error::Busy`] while streaming.
     /// See [`Device::prepare_rx`] to confirm shutdown and packing in advance.
     /// If rate discovery failed at open, returns that error before USB I/O.
+    ///
+    /// Success means the reader opened the bulk endpoint, queued the initial
+    /// transfers and checked this batch's immediately available completions
+    /// in order.
+    /// This does not wait for samples. nusb reports submission failures through
+    /// completions, so errors behind a pending transfer or arriving later are
+    /// handled by the running stream. On startup failure the driver joins any
+    /// workers, attempts receiver OFF and returns the original error. Use
+    /// [`Device::stop_rx`] to explicitly confirm shutdown before flash writes.
     ///
     /// The sample type and packing mode are latched here (see
     /// [`Device::set_sample_type`]); every sample type is supported.
@@ -461,27 +491,27 @@ impl Device {
         let reader_shared = Arc::clone(&shared);
         let reader_handle = self.usb_handle_arc();
         let buffer_size = buffer_size_for(packing_enabled);
-        let spawn_result = threads.spawn("airspy-reader", move || {
-            reader_handle.run_bulk_stream(BULK_ENDPOINT, &reader_shared, buffer_size);
-            // A terminal transfer error or a callback returning false
-            // can end RX long before the caller stops or drops Device.
-            if !reader_shared.stop_requested.load(Ordering::SeqCst)
-                && let Err(err) = reader_shared.stop_receiver(reader_handle.as_ref())
-            {
-                tracing::warn!(?err, "could not switch receiver off after stream ended");
-            }
-        });
-        let Ok(reader) = spawn_result else {
-            // Don't orphan the already-running consumer.
+        let (ready, startup) = std::sync::mpsc::channel();
+        let reader = threads
+            .spawn("airspy-reader", move || {
+                run_reader(reader_handle.as_ref(), &reader_shared, buffer_size, &ready);
+            })
+            .ok();
+        // A failed spawn drops the last sender along with its closure.
+        // A reader unwinding before readiness likewise cannot strand us.
+        let started = startup.recv().map_err(|_| Error::Thread).flatten();
+        if let Err(err) = started {
             shared.streaming.store(false, Ordering::SeqCst);
             shared.queue.shutdown();
+            if let Some(reader) = reader {
+                let _ = reader.join();
+            }
             let _ = consumer.join();
-            return Err(Error::Thread);
-        };
-
+            return Err(err);
+        }
         Ok(StreamWorkers {
             shared,
-            reader: Some(reader),
+            reader,
             consumer: Some(consumer),
         })
     }
@@ -1493,7 +1523,11 @@ mod tests {
         ]);
         let shared = StreamShared::new(make_queue());
         shared.streaming.store(true, Ordering::SeqCst);
-        transport.run_bulk_stream(BULK_ENDPOINT, &shared, BUFFER_SIZE);
+        let (ready, startup) = std::sync::mpsc::channel();
+        transport
+            .run_bulk_stream(BULK_ENDPOINT, &shared, BUFFER_SIZE, &ready)
+            .expect("reader");
+        startup.recv().expect("startup").expect("ready");
         assert!(!shared.running());
         assert_eq!(transport.bulk_calls.lock().expect("mock lock").len(), 6);
         // Only the full, short and transiently faulted buffers returned.
@@ -1518,7 +1552,11 @@ mod tests {
         let waits = script.len();
         transport.script_bulk(script);
         shared.streaming.store(true, Ordering::SeqCst);
-        transport.run_bulk_stream(BULK_ENDPOINT, &shared, BUFFER_SIZE);
+        let (ready, startup) = std::sync::mpsc::channel();
+        transport
+            .run_bulk_stream(BULK_ENDPOINT, &shared, BUFFER_SIZE, &ready)
+            .expect("reader");
+        startup.recv().expect("startup").expect("ready");
         assert_eq!(transport.bulk_calls.lock().expect("mock lock").len(), waits);
         assert_eq!(shared.queue.state.lock().expect("queue").dropped, 1);
     }
@@ -1727,3 +1765,6 @@ mod tests {
         assert!(!device.is_streaming());
     }
 }
+
+#[cfg(test)]
+mod startup;

@@ -83,6 +83,23 @@ the unpacked default. `start_rx()` reuses a confirmed shutdown until
 it attempts to enable RX. Explicit `stop_rx()` still requests OFF.
 Enabling RX and starting the workers can still fail after preparation.
 
+## Starting RX
+
+On the development branch, `start_rx`, `rx_blocks`, `rx_stream_tokio`
+and `rx_stream_smol` wait for the reader to open the bulk endpoint and
+queue 16 transfers. The async constructors do this before the first poll.
+Startup checks the initial batch's immediately available completions in
+order and keeps early samples for normal delivery. It does not wait for
+the first block.
+The USB library reports submission failures through ordered completions.
+Errors behind a pending transfer or arriving later follow the running
+stream's retry and stop policy.
+
+If setup fails after enabling RX, the driver joins both workers if started,
+attempts receiver OFF and returns the original error. Check `stop_rx()?`
+to confirm shutdown before maintenance. Version 0.3.1 can report startup
+success even if opening the endpoint fails.
+
 ## SPI flash
 
 Keep raw reads and writes to 1–256 bytes per request, entirely within

@@ -105,6 +105,8 @@ impl Device {
     ///
     /// The iterator borrows the device mutably for the stream's
     /// lifetime and stops the stream when dropped.
+    /// Construction waits for endpoint setup and propagates
+    /// [`Device::start_rx`] errors before returning an iterator.
     pub fn rx_blocks(&mut self) -> Result<BlockIter<'_>> {
         let (tx, rx) = std::sync::mpsc::sync_channel(RAW_BUFFER_COUNT);
         self.start_rx(move |transfer| forward_transfer(&tx, transfer))?;

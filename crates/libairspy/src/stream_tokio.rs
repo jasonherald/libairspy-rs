@@ -59,7 +59,8 @@ impl Device {
     /// Start streaming and return a tokio-friendly async `Stream` of
     /// owned sample blocks — the async counterpart of
     /// [`Device::rx_blocks`], with identical backpressure and drop
-    /// accounting.
+    /// accounting. Construction synchronously checks endpoint setup
+    /// and propagates [`Device::start_rx`] errors before the first poll.
     pub fn rx_stream_tokio(&mut self) -> Result<TokioTransferStream<'_>> {
         let (tx, rx) = tokio::sync::mpsc::channel(RAW_BUFFER_COUNT);
         self.start_rx(move |transfer| forward_tokio(&tx, transfer))?;

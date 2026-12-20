@@ -23,6 +23,11 @@ by crates.io publishes of `libairspy-rs`.
 
 ### Fixed
 
+- RX startup now waits for the bulk endpoint to open and the initial
+  transfer pool to be queued. The callback, iterator, Tokio and smol
+  APIs return endpoint and immediately observable submission errors
+  after worker cleanup and a receiver shutdown attempt
+  ([#103](https://github.com/jasonherald/libairspy-rs/issues/103)).
 - Device open validates the complete firmware sample-rate table. A failed
   probe disables rate selection and RX on that handle while preserving
   diagnostics and verified maintenance. `Device::try_samplerates()` reports
