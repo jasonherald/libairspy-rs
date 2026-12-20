@@ -117,15 +117,19 @@ fn list_serials<C: Candidate>(candidates: impl IntoIterator<Item = Result<C>>) -
 impl Device {
     /// Open the first Airspy found (`airspy_open`).
     ///
-    /// Opening restores unpacked ADC data, including after a previous
-    /// process used packing. If configuration fails, [`Device::start_rx`]
-    /// retries it before enabling RX.
+    /// An unreadable or malformed sample-rate table disables rate selection
+    /// and RX on this handle. [`Device::try_samplerates`] reports the cause.
+    /// Identity and maintenance operations remain available on the same radio.
+    ///
+    /// After successful rate discovery, opening restores unpacked ADC
+    /// data, including after a previous process used packing. If packing
+    /// configuration fails, [`Device::start_rx`] retries it before enabling RX.
     pub fn open() -> Result<Self> {
         Self::open_matching(airspy_devices()?, None)
     }
 
     /// Open the Airspy with the given serial number (`airspy_open_sn`).
-    /// This uses the same unpacked default as [`Device::open`].
+    /// This uses the same rate checks and unpacked default as [`Device::open`].
     ///
     /// Serial `0` is `SERIAL_NUMBER_UNUSED` in the C library: it opens
     /// the first device found instead of matching a literal zero
@@ -175,6 +179,7 @@ mod tests {
     struct MockCandidate {
         descriptor: Option<String>,
         board_serial: Option<u64>,
+        missing_rates: bool,
         busy: bool,
         reads: Cell<usize>,
         claims: Cell<usize>,
@@ -202,11 +207,15 @@ mod tests {
             if self.busy {
                 return Err(Error::Busy);
             }
-            let mut reads = vec![
-                Ok(1_u32.to_le_bytes().to_vec()),
-                Ok(6_000_000_u32.to_le_bytes().to_vec()),
-                Ok(vec![1]),
-            ];
+            let mut reads = if self.missing_rates {
+                vec![Ok(0_u32.to_le_bytes().to_vec())]
+            } else {
+                vec![
+                    Ok(1_u32.to_le_bytes().to_vec()),
+                    Ok(6_000_000_u32.to_le_bytes().to_vec()),
+                    Ok(vec![1]),
+                ]
+            };
             if let Some(serial) = self.board_serial {
                 // Two part ID words and two unused serial words precede
                 // the high and low serial words on the wire.
@@ -282,6 +291,30 @@ mod tests {
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].request, wire::RECEIVER_MODE);
         assert_eq!(calls[0].value, wire::RECEIVER_MODE_OFF);
+    }
+
+    #[test]
+    fn bad_rates_on_a_claimed_device_never_redirect_the_open() {
+        let first = MockCandidate {
+            missing_rates: true,
+            ..MockCandidate::with_serial(42)
+        };
+        let next = MockCandidate::with_serial(7);
+        for filter in [None, Some(42)] {
+            let device =
+                Device::open_matching([Ok(&first), Ok(&next)], filter).expect("first radio");
+            assert!(matches!(
+                device.try_samplerates(),
+                Err(Error::InvalidSamplerateCount { count: 0 })
+            ));
+            let calls = first.transport.take_recorded();
+            assert_eq!(calls.len(), 1);
+            assert_eq!(calls[0].request, wire::GET_SAMPLERATES);
+            drop(device);
+            assert_eq!(first.transport.take_recorded(), []);
+        }
+        assert_eq!(next.reads.get(), 0);
+        assert_eq!(next.claims.get(), 0);
     }
 
     #[test]

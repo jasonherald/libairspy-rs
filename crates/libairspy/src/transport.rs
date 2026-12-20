@@ -442,10 +442,8 @@ pub(crate) mod mock {
         pub(crate) const VENDOR_IN: u8 = 0xC0;
         /// `LIBUSB_CTRL_TIMEOUT_MS = 500` (airspy.c).
         pub(crate) const CTRL_TIMEOUT: Duration = Duration::from_millis(500);
-        /// The samplerate fallback pair `airspy_open_init` installs
-        /// when the firmware query fails: `{10000000, 2500000}`
-        /// (airspy.c).
-        pub(crate) const FALLBACK_SAMPLERATES: [u32; 2] = [10_000_000, 2_500_000];
+        /// R2 IQ table, also the fixed rc3 indices in `airspy_commands.h`.
+        pub(crate) const R2_SAMPLERATES: [u32; 2] = [10_000_000, 2_500_000];
         /// Test-only sentinel recorded by the mock's `clear_halt` so its
         /// ordering relative to the receiver-mode control calls is
         /// observable. Not a real vendor request (0xFE is unused by
@@ -517,10 +515,25 @@ pub(crate) mod mock {
     }
 
     impl MockTransport {
-        /// Simulate a firmware rate-query fallback followed by successful
-        /// unpacked-mode initialization. Leave both calls recorded.
+        /// Report a complete R2 table and confirm unpacked mode.
         pub(crate) fn open_device(self: &std::sync::Arc<Self>) -> crate::Device {
-            self.script_reads(vec![Err(TransferError::Stall), Ok(vec![0])]);
+            self.open_with_packing(vec![Ok(vec![0])])
+        }
+
+        /// Let packing tests specify the responses after rate discovery.
+        pub(crate) fn open_with_packing(
+            self: &std::sync::Arc<Self>,
+            responses: Vec<Scripted>,
+        ) -> crate::Device {
+            let mut reads = vec![
+                Ok(2_u32.to_le_bytes().to_vec()),
+                Ok(wire::R2_SAMPLERATES
+                    .into_iter()
+                    .flat_map(u32::to_le_bytes)
+                    .collect()),
+            ];
+            reads.extend(responses);
+            self.script_reads(reads);
             crate::Device::from_transport(self.clone())
         }
 

@@ -49,6 +49,52 @@ fn single_board_is_checked_even_without_a_selector() {
 }
 
 #[test]
+fn verified_maintenance_remains_available_without_an_rx_rate_table() {
+    let target = MockCandidate {
+        missing_rates: true,
+        ..MockCandidate::with_serial(SERIAL)
+    };
+    let (mut device, serial) = open_candidate([Ok(&target)], Some(SERIAL)).expect("verified");
+    assert_eq!(serial, SERIAL);
+    assert!(matches!(
+        device.try_samplerates(),
+        Err(Error::InvalidSamplerateCount { count: 0 })
+    ));
+    let calls = target.transport.take_recorded();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[0].request, wire::GET_SAMPLERATES);
+    assert_eq!(calls[1].request, wire::BOARD_PARTID_SERIALNO_READ);
+    target.transport.script_reads(vec![Ok(vec![0x12, 0x34])]);
+    let mut data = [0; 2];
+    device.spiflash_read(0, &mut data).expect("backup");
+    assert_eq!(data, [0x12, 0x34]);
+    assert!(matches!(device.spiflash_write(0, &data), Err(Error::Busy)));
+    let calls = target.transport.take_recorded();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].request, wire::SPIFLASH_READ);
+    device.stop_rx().expect("explicit maintenance shutdown");
+    let calls = target.transport.take_recorded();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].request, wire::RECEIVER_MODE);
+    assert_eq!(calls[0].value, wire::RECEIVER_MODE_OFF);
+    drop(device);
+    assert_eq!(target.transport.take_recorded(), []);
+}
+
+#[test]
+fn missing_rates_cannot_bypass_a_serial_mismatch() {
+    let target = MockCandidate {
+        missing_rates: true,
+        board_serial: Some(SERIAL + 1),
+        ..MockCandidate::with_serial(SERIAL)
+    };
+    assert!(matches!(
+        open_candidate([Ok(&target)], None),
+        Err(SelectionError::Mismatch { .. })
+    ));
+}
+
+#[test]
 fn explicit_serial_claims_only_the_match_after_the_full_scan() {
     let first = MockCandidate::with_serial(1);
     let target = MockCandidate::with_serial(SERIAL);

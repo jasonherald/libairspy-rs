@@ -5,6 +5,8 @@
 use crate::commands::Command;
 use crate::device::Device;
 use crate::error::{Error, Result};
+use crate::transfer::vendor_in;
+use crate::transport::UsbTransport;
 
 /// `VERSION_LOCAL_SIZE` in `airspy_version_string_read` — the wire
 /// read requests `VERSION_LOCAL_SIZE - 1` bytes.
@@ -60,6 +62,33 @@ fn parse_version(raw: &[u8]) -> String {
     String::from_utf8_lossy(&raw[..end]).into_owned()
 }
 
+fn read_version<'a>(
+    handle: &dyn UsbTransport,
+    raw: &'a mut [u8; VERSION_LOCAL_SIZE - 1],
+) -> Result<&'a [u8]> {
+    let n = vendor_in(handle, Command::VersionStringRead, 0, 0, raw)?;
+    Ok(&raw[..n])
+}
+
+/// rc3 through rc5 send `sizeof(version_string)`, including the final
+/// NUL. Require that byte in the transfer before trusting a release tag.
+/// Otherwise a short read of a development build could end at the tag.
+/// <https://github.com/airspy/airspyone_firmware/blob/v1.0.0-rc3/airspy_m0/airspy_m0.c#L76-L77>
+pub(crate) fn legacy_version_matches(
+    handle: &dyn UsbTransport,
+    matches: impl FnOnce(&str) -> bool,
+) -> Result<bool> {
+    let mut raw = [0; VERSION_LOCAL_SIZE - 1];
+    let bytes = read_version(handle, &mut raw)?;
+    let Some(text) = bytes.strip_suffix(&[0]) else {
+        return Ok(false);
+    };
+    Ok(text
+        .iter()
+        .all(|&byte| byte.is_ascii_graphic() || byte == b' ')
+        && std::str::from_utf8(text).is_ok_and(matches))
+}
+
 impl Device {
     /// Read the raw board id byte (`airspy_board_id_read`). Interpret
     /// it with [`crate::commands::BoardId::from_u8`].
@@ -80,13 +109,12 @@ impl Device {
     ///
     /// The wire read requests `VERSION_LOCAL_SIZE - 1` bytes exactly as
     /// C does; the caller-buffer truncation dance of the C signature
-    /// has no Rust counterpart — the full string is returned.
+    /// has no Rust counterpart. This is display text and may come
+    /// from an unterminated reply. The driver requires a complete
+    /// response before inferring legacy capabilities.
     pub fn version_string(&self) -> Result<String> {
-        let mut raw = [0u8; VERSION_LOCAL_SIZE - 1];
-        let n = self.vendor_in(Command::VersionStringRead, 0, 0, &mut raw)?;
-        // C only rejects result < 0 (a libusb error), which vendor_in
-        // already surfaced; any byte count is accepted.
-        Ok(parse_version(&raw[..n]))
+        let mut raw = [0; VERSION_LOCAL_SIZE - 1];
+        Ok(parse_version(read_version(self.usb_handle(), &mut raw)?))
     }
 
     /// Read the MCU part id and serial number

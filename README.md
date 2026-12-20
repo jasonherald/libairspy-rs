@@ -83,6 +83,19 @@ requests that would round or overflow. Firmware support still varies.
 Use `device.select_samplerate(request)?` to set the rate and obtain
 the output Hz for a recording.
 
+The development branch also checks the full rate table when opening a
+radio. Use `device.try_samplerates()?` to check the result. A failed probe
+disables rate selection and RX on that handle. Diagnostics and verified
+maintenance remain available. Check the connection and reopen to retry.
+`airspy_info` lists the other radios and exits with a failure status if
+any rate probe failed.
+
+The driver only infers rates when a stalled count request
+and a complete firmware version identify [rc3's two fixed rates](https://github.com/airspy/airspyone_firmware/blob/v1.0.0-rc3/common/airspy_commands.h#L40-L42).
+Both `airspy_info` and `airspy_rx` label inferred rates. The capture tool
+also confirms receiver shutdown and sample packing before opening the
+output file.
+
 ## Building
 
 The minimum supported Rust version is 1.95. For development, rustup uses

@@ -49,27 +49,31 @@ const fn serial_filter(serial_number: u64) -> Option<u64> {
     }
 }
 
-/// Packing first shipped in v1.0.0-rc6. Only recognize the three older
-/// public releases, as a tag or a zero-distance git describe string.
-/// A development build or an unreadable version cannot prove the format.
-/// <https://github.com/airspy/airspyone_firmware/releases/tag/v1.0.0-rc6>
-fn predates_packing(version: &str) -> bool {
-    let Some(tag) = version
-        .strip_prefix("AirSpy NOS ")
-        .and_then(|s| s.split_ascii_whitespace().next())
-    else {
-        return false;
-    };
-    let release = match tag.split_once("-0-g") {
+/// Both legacy probes require a release tag or its zero-distance
+/// git describe form. A development build cannot prove a capability.
+fn nos_release(version: &str) -> Option<&str> {
+    let tag = version
+        .strip_prefix("AirSpy NOS ")?
+        .split_ascii_whitespace()
+        .next()?;
+    match tag.split_once("-0-g") {
         Some((release, hash))
             if !hash.is_empty() && hash.bytes().all(|b| b.is_ascii_hexdigit()) =>
         {
-            release
+            Some(release)
         }
-        Some(_) => return false,
-        None => tag,
-    };
-    matches!(release, "v1.0.0-rc3" | "v1.0.0-rc4" | "v1.0.0-rc5")
+        Some(_) => None,
+        None => Some(tag),
+    }
+}
+
+/// Packing first shipped in v1.0.0-rc6.
+/// <https://github.com/airspy/airspyone_firmware/releases/tag/v1.0.0-rc6>
+fn predates_packing(version: &str) -> bool {
+    matches!(
+        nos_release(version),
+        Some("v1.0.0-rc3" | "v1.0.0-rc4" | "v1.0.0-rc5")
+    )
 }
 
 /// Parse an Airspy serial-number string descriptor into its `u64`
@@ -133,10 +137,11 @@ fn strtoull_16(s: &str) -> Option<u64> {
 /// An open Airspy device with interface 0 claimed.
 ///
 /// Dropping the device releases the interface and closes the USB
-/// handle (`airspy_open_exit` semantics).
+/// handle (`airspy_open_exit` semantics). A device with failed rate discovery
+/// cannot start RX. Dropping it skips the automatic receiver OFF request.
 pub struct Device {
     handle: Arc<dyn UsbTransport>,
-    supported_samplerates: Vec<u32>,
+    supported_samplerates: Result<samplerate::SampleRates>,
     workers: Option<StreamWorkers>,
     /// Opening a handle cannot rule out RX left on by a previous process.
     /// Only an acknowledged OFF and completed teardown establish idle RX.
@@ -164,27 +169,30 @@ impl core::fmt::Debug for Device {
 }
 
 impl Device {
-    /// Complete construction over an already-configured transport:
-    /// `airspy_open_init`'s post-open half — defaults, then the
-    /// samplerate cache with its fixed fallback pair. Test builds use
-    /// this directly with a mock transport.
+    /// Complete `airspy_open_init` over a claimed transport. Test builds
+    /// use this directly with a mock transport.
     pub(crate) fn from_transport(handle: Arc<dyn UsbTransport>) -> Self {
+        // Preserve the original probe error for rate selection and RX.
+        // Inventory and verified firmware recovery still need this handle.
+        let supported_samplerates = samplerate::SampleRates::read(handle.as_ref());
         let mut device = Self {
             handle,
-            supported_samplerates: Vec::new(),
+            supported_samplerates,
             workers: None,
             rx_off_confirmed: false,
             flash_lock: Mutex::new(()),
             sample_type: SampleType::Float32Iq,
             packing_enabled: None,
         };
-        // airspy_open_init caches the firmware rate table at open,
-        // falling back to a fixed pair when the query fails.
-        device.supported_samplerates = device.load_samplerates();
         // Like airspy_open_init, disable packing after reading the rate
         // table. The R2 keeps this setting across handles (#73). Leave
         // non-streaming uses available even if the request failed.
-        if let Err(err) = device.stream_packing() {
+        if let Err(err) = &device.supported_samplerates {
+            tracing::warn!(
+                ?err,
+                "sample-rate discovery failed, RX unavailable on this handle"
+            );
+        } else if let Err(err) = device.stream_packing() {
             tracing::warn!(
                 ?err,
                 "could not disable packing on open, will retry before RX"
@@ -203,7 +211,8 @@ impl Device {
         match self.set_packing(false) {
             Ok(()) => {}
             Err(Error::Transfer(nusb::transfer::TransferError::Stall))
-                if self.version_string().is_ok_and(|v| predates_packing(&v)) =>
+                if crate::board::legacy_version_matches(self.usb_handle(), predates_packing)
+                    .unwrap_or(false) =>
             {
                 self.packing_enabled = Some(false);
             }
@@ -264,7 +273,11 @@ impl Drop for Device {
         // interface 0. release_interface is a no-op for the nusb
         // transport — dropping the Arc'd Interface (with this Device)
         // releases the claim and closes the handle.
-        let _ = self.stop_rx();
+        // A failed rate probe leaves a handle for diagnostics and recovery.
+        // Closing it should not change receiver state. Always reap any workers.
+        if self.supported_samplerates.is_ok() || self.workers.is_some() {
+            let _ = self.stop_rx();
+        }
         let _ = self.handle.release_interface(USB_INTERFACE);
     }
 }

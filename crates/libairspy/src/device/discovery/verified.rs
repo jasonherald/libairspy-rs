@@ -45,6 +45,11 @@ impl Device {
     /// compares its USB identity with [`Device::partid_serialno`]. A busy
     /// target or failed identity check ends the operation without trying a
     /// different radio. Use this for operations such as firmware updates.
+    ///
+    /// Claim and board identity read errors return [`SelectionError::Device`].
+    /// A failed rate probe does not bypass identity verification or block
+    /// maintenance. [`Device::try_samplerates`] reports rate errors directly.
+    ///
     /// Ordinary [`Device::open`] and [`Device::open_serial`] retain their
     /// first-available behavior.
     pub fn open_verified(requested: Option<u64>) -> Result<(Self, u64), SelectionError> {

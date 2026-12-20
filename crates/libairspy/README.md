@@ -49,6 +49,40 @@ That allows multiples of 500 Hz up to 32,767,500 Hz for IQ or multiples
 of 1,000 Hz up to 65,535,000 Hz for real and RAW. These limits describe
 the USB encoding. The radio must also support the requested rate.
 
+On the development branch, all open methods validate the rate table
+before configuring packing. If discovery fails, `device.samplerates()`
+returns an empty list. Use `device.try_samplerates()?` to get the
+original transfer error, `Error::TransferLengthMismatch` for a short
+reply, `Error::InvalidSamplerateCount` for a count outside 1–64 or
+`Error::InvalidSamplerate` for a zero IQ rate or one that would
+overflow when doubled. Rate selection and RX startup return the same
+error before any further USB requests. Dropping a handle with a failed
+probe releases it without sending receiver OFF. Explicit `stop_rx()`
+remains available for maintenance. Reopen the device to retry.
+
+Diagnostics and verified maintenance remain available after a failed
+probe. `Device::open_verified` wraps claim and board identity read errors
+in `SelectionError::Device` and reports a serial mismatch as
+`SelectionError::Mismatch`. Once the open succeeds, `try_samplerates()`
+returns rate errors directly, for example
+`Err(Error::InvalidSamplerateCount { count })`.
+
+The [rc3 release](https://github.com/airspy/airspyone_firmware/blob/v1.0.0-rc3/common/airspy_commands.h#L40-L42)
+uses fixed IQ rates of 10 and 2.5 MHz. The query arrived in
+[rc4](https://github.com/airspy/airspyone_firmware/blob/v1.0.0-rc4/airspy_m0/airspy_usb_req.c#L733-L767).
+Only a stalled count query followed by a complete, NUL-terminated rc3
+version enables the fixed table. Check `device.samplerates_inferred()`
+to tell when the driver used it. The packing check also requires a
+complete version to recognize pre-rc6 firmware. Version 0.3.1 assumes
+the fixed rates on any query error.
+
+Before creating a capture file, call `device.prepare_rx()?` to confirm
+receiver shutdown and the wire format. It returns `true` for packed
+samples and `false` for unpacked. An unknown mode triggers a retry of
+the unpacked default. `start_rx()` reuses a confirmed shutdown until
+it attempts to enable RX. Explicit `stop_rx()` still requests OFF.
+Enabling RX and starting the workers can still fail after preparation.
+
 ## SPI flash
 
 Keep raw reads and writes to 1–256 bytes per request, entirely within
