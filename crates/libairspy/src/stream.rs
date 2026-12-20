@@ -499,7 +499,8 @@ impl Device {
             .ok();
         // A failed spawn drops the last sender along with its closure.
         // A reader unwinding before readiness likewise cannot strand us.
-        if let Err(err) = startup.recv().unwrap_or(Err(Error::Thread)) {
+        let started = startup.recv().map_err(|_| Error::Thread).flatten();
+        if let Err(err) = started {
             shared.streaming.store(false, Ordering::SeqCst);
             shared.queue.shutdown();
             if let Some(reader) = reader {
