@@ -115,6 +115,47 @@ If setup fails after enabling RX, the driver joins both workers if started,
 attempts receiver OFF and returns the original error. Check `stop_rx()?`
 to confirm shutdown before maintenance.
 
+### Why RX ended (development branch)
+
+After a successful start, call `rx_termination()` on the device, blocking
+iterator, Tokio stream or smol stream. The method returns `None` until a
+stop cause is recorded. It works even if the sample channel is full or
+the iterator or stream has already returned `None`. This API is new
+since 0.4.0.
+
+For example, a radio app can check for a USB disconnect after the
+blocking iterator ends.
+
+```rust
+use libairspy_rs::{Device, Result, RxStopReason, TransferError};
+
+fn was_disconnected(device: &mut Device) -> Result<bool> {
+    let mut blocks = device.rx_blocks()?;
+    for block in &mut blocks {
+        // Process the owned samples here.
+        drop(block);
+    }
+    Ok(matches!(
+        blocks.rx_termination().map(|end| end.reason),
+        Some(RxStopReason::Transfer(TransferError::Disconnected))
+    ))
+}
+```
+
+`Requested` means the application stopped RX or dropped an adapter.
+`Callback` means the callback returned `false`. `ConsumerPanicked`
+records an unwind during conversion or callback delivery. `Transfer`
+carries the fatal USB error. `RetryLimit` carries the last timeout,
+short transfer or retryable USB error. The first recorded reason wins.
+
+Buffered samples and cleanup can outlast the first report. Drop the
+adapter or call `device.stop_rx()` after callback streaming, then read
+`device.rx_termination()` again for the final `receiver_off_error` and
+`drain_timed_out` fields. The first OFF error remains visible even if a
+retry succeeds. A successful new start clears the previous report.
+Startup errors come directly from the constructor and leave the last
+successfully started stream's report intact.
+
 ## SPI flash
 
 Keep raw reads and writes to 1–256 bytes per request, entirely within

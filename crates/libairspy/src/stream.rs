@@ -28,6 +28,10 @@ use crate::error::{Error, Result};
 use crate::transfer::{CTRL_TIMEOUT, NO_WINDEX, VENDOR_OUT_REQUEST_TYPE};
 use crate::transport::UsbTransport;
 
+mod termination;
+pub(crate) use termination::RxStatus;
+pub use termination::{RxRetryCause, RxStopReason, RxTermination};
+
 /// `RAW_BUFFER_COUNT` in airspy.c — slots in the received-samples ring.
 pub(crate) const RAW_BUFFER_COUNT: usize = 8;
 
@@ -242,6 +246,7 @@ pub(crate) struct StreamShared {
     /// Serialize automatic OFF with an explicit stop. Only touched
     /// during teardown, never on the sample path.
     receiver_off: Mutex<bool>,
+    pub(crate) status: Arc<RxStatus>,
     pub(crate) queue: SampleQueue,
 }
 
@@ -253,15 +258,26 @@ impl StreamShared {
             streaming: AtomicBool::new(false),
             stop_requested: AtomicBool::new(false),
             receiver_off: Mutex::new(false),
+            status: Arc::default(),
             queue,
         }
     }
 
+    fn request_stop(&self) {
+        self.status.record(RxStopReason::Requested);
+        self.stop_requested.store(true, Ordering::SeqCst);
+    }
+
     /// A failed automatic OFF leaves the caller free to retry with `stop_rx`.
     fn stop_receiver(&self, handle: &dyn UsbTransport) -> Result<()> {
-        let mut off = self.receiver_off.lock().map_err(|_| Error::Thread)?;
+        let mut off = self
+            .receiver_off
+            .lock()
+            .map_err(|_| Error::Thread)
+            .inspect_err(|err| self.status.record_off_error(err))?;
         if !*off {
-            set_receiver_mode(handle, ReceiverMode::Off)?;
+            set_receiver_mode(handle, ReceiverMode::Off)
+                .inspect_err(|err| self.status.record_off_error(err))?;
             *off = true;
         }
         Ok(())
@@ -285,13 +301,16 @@ pub(crate) fn run_consumer(
 ) {
     // A callback can unwind past the loop. Always signal the reader to
     // finish its transfers and switch the receiver off.
-    struct ConsumerExit<'a>(&'a AtomicBool);
+    struct ConsumerExit<'a>(&'a StreamShared);
     impl Drop for ConsumerExit<'_> {
         fn drop(&mut self) {
-            self.0.store(false, Ordering::SeqCst);
+            if std::thread::panicking() {
+                self.0.status.record(RxStopReason::ConsumerPanicked);
+            }
+            self.0.streaming.store(false, Ordering::SeqCst);
         }
     }
-    let _exit = ConsumerExit(&shared.streaming);
+    let _exit = ConsumerExit(shared);
     // Preallocated so the hot loop never grows a buffer.
     let mut scratch = Scratch::for_stream(
         sample_type,
@@ -317,6 +336,9 @@ pub(crate) fn run_consumer(
             sample_type,
             dropped_samples: u64::from(dropped) * sample_count as u64,
         });
+        if !keep_going {
+            shared.status.record(RxStopReason::Callback);
+        }
         shared.queue.recycle(buf);
         if !keep_going {
             break;
@@ -420,6 +442,7 @@ impl Device {
     /// resets the count. Disconnects, endpoint stalls and invalid requests
     /// stop RX immediately. The reader switches the receiver off on
     /// automatic stops, including a callback returning `false`.
+    /// See [`Device::rx_termination`] for the cause and cleanup errors.
     pub fn start_rx(
         &mut self,
         callback: impl FnMut(Transfer<'_>) -> bool + Send + 'static,
@@ -444,6 +467,7 @@ impl Device {
                 // failed. Record the OFF result and keep the original error.
                 let _ = self.stop_rx();
             })?;
+        self.rx_status = Some(Arc::clone(&workers.shared.status));
         self.set_stream_workers(Some(workers));
         Ok(())
     }
@@ -536,6 +560,16 @@ impl Device {
         Ok(())
     }
 
+    /// Mark the request before disconnecting. A blocked sender can then
+    /// return false without turning an adapter drop into a callback stop.
+    pub(crate) fn stop_adapter<T>(&mut self, receiver: T) {
+        if let Some(workers) = self.stream_workers() {
+            workers.shared.request_stop();
+        }
+        drop(receiver);
+        let _ = self.stop_rx();
+    }
+
     /// Stop streaming (`airspy_stop_rx`): request stop, switch the
     /// receiver off, then join the worker threads.
     ///
@@ -544,6 +578,8 @@ impl Device {
     /// sends OFF to recover a receiver left in RX by a failed start.
     /// Call this successfully before the first flash write or erase on
     /// a new handle and again after RX, even after an automatic stop.
+    /// A successful stop can follow a failed stream. Check
+    /// [`Device::rx_termination`] for the original cause.
     pub fn stop_rx(&mut self) -> Result<()> {
         let result = self.stop_and_join();
         self.rx_off_confirmed = result.is_ok();
@@ -554,7 +590,7 @@ impl Device {
         let Some(mut workers) = self.take_stream_workers() else {
             return set_receiver_mode(self.usb_handle(), ReceiverMode::Off);
         };
-        workers.shared.stop_requested.store(true, Ordering::SeqCst);
+        workers.shared.request_stop();
         let mode_result = workers.shared.stop_receiver(self.usb_handle());
 
         // kill_io_threads: clear flags, wake the consumer, join both.
@@ -583,6 +619,7 @@ impl Device {
 
 #[cfg(test)]
 mod tests {
+    use super::test_support::wait_for_reader_exit;
     use super::*;
     use std::sync::Arc;
     use std::sync::atomic::Ordering;
@@ -1397,23 +1434,6 @@ mod tests {
         }
     }
 
-    // Wait for automatic OFF to finish, even when the streaming flag
-    // has already cleared. Leave the worker handles with the device.
-    fn wait_for_reader_exit(device: &Device) {
-        let reader = device
-            .stream_workers()
-            .expect("workers")
-            .reader
-            .as_ref()
-            .expect("reader");
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        while !reader.is_finished() && std::time::Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        assert!(reader.is_finished());
-        assert!(!device.is_streaming());
-    }
-
     #[test]
     fn receiver_off_is_retried_on_failure_and_shared_on_success() {
         use crate::transport::mock::MockTransport;
@@ -1768,3 +1788,6 @@ mod tests {
 
 #[cfg(test)]
 mod startup;
+
+#[cfg(test)]
+mod test_support;

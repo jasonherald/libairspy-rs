@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex};
 
 use crate::commands::SampleType;
 use crate::error::{Error, Result};
-use crate::stream::StreamWorkers;
+use crate::stream::{RxStatus, StreamWorkers};
 use crate::transport::UsbTransport;
 
 pub use discovery::{SelectionError, list_devices};
@@ -143,6 +143,8 @@ pub struct Device {
     handle: Arc<dyn UsbTransport>,
     supported_samplerates: Result<samplerate::SampleRates>,
     workers: Option<StreamWorkers>,
+    /// Last successfully started session, including after its workers exit.
+    pub(crate) rx_status: Option<Arc<RxStatus>>,
     /// Opening a handle cannot rule out RX left on by a previous process.
     /// Only an acknowledged OFF and completed teardown establish idle RX.
     pub(crate) rx_off_confirmed: bool,
@@ -179,6 +181,7 @@ impl Device {
             handle,
             supported_samplerates,
             workers: None,
+            rx_status: None,
             rx_off_confirmed: false,
             flash_lock: Mutex::new(()),
             sample_type: SampleType::Float32Iq,
