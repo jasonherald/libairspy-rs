@@ -52,7 +52,7 @@ all-MIT upstream revision, hence `AND MIT`), airspy-tools are GPL. See
 
 ```toml
 [dependencies]
-libairspy-rs = "0.3.1"
+libairspy-rs = "0.3.2"
 ```
 
 An R2 can retain automatic gain control (AGC) across applications. If
@@ -69,22 +69,21 @@ Set the sample type before calling `device.samplerates()`. A firmware
 entry that produces 3 million IQ samples per second produces 6 million
 real or RAW samples per second. Its zero-based index stays the same.
 
-On the development branch, `device.set_samplerate()` and `airspy_rx -a`
+In 0.3.2, `device.set_samplerate()` and `airspy_rx -a`
 interpret values from 1,000,000 upward as output Hz for the selected
 type. With IQ rates of 6 and 3 MHz, `-t 3 -a 6000000` and `-t 3 -a 1`
-both select 6 MHz real output. In version 0.3.1, use the index for
-real and RAW output to avoid matching an undoubled IQ rate.
+both select 6 MHz real output.
 
-On the development branch, indices must exist in the selected table
-and fit the firmware's index range of 0–63. For rates outside the
+Indices must exist in the selected table and fit the firmware's
+index range of 0–63. For rates outside the
 table, the firmware accepts only whole kHz at the ADC. Use multiples
 of 500 Hz for IQ or 1,000 Hz for real and RAW. The driver rejects
 requests that would round or overflow. Firmware support still varies.
 Use `device.select_samplerate(request)?` to set the rate and obtain
 the output Hz for a recording.
 
-The development branch also checks the full rate table when opening a
-radio. Use `device.try_samplerates()?` to check the result. A failed probe
+The driver checks the full rate table when opening a radio. Use
+`device.try_samplerates()?` to check the result. A failed probe
 disables rate selection and RX on that handle. Diagnostics and verified
 maintenance remain available. Check the connection and reopen to retry.
 `airspy_info` lists the other radios and exits with a failure status if
@@ -95,6 +94,17 @@ and a complete firmware version identify [rc3's two fixed rates](https://github.
 Both `airspy_info` and `airspy_rx` label inferred rates. The capture tool
 also confirms receiver shutdown and sample packing before opening the
 output file.
+
+### Starting RX
+
+`start_rx`, `rx_blocks`, `rx_stream_tokio` and `rx_stream_smol` now
+report endpoint setup errors and immediately visible transfer failures
+to the caller. Startup returns once the reader has queued and checked
+the initial batch, without waiting for the first samples.
+
+Use a new capture filename with `airspy_rx -r`. The tool can still
+truncate an existing file before RX startup or tuning fails
+([#162](https://github.com/jasonherald/libairspy-rs/issues/162)).
 
 ## Building
 

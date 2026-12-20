@@ -9,6 +9,22 @@ by crates.io publishes of `libairspy-rs`.
 
 ## [Unreleased]
 
+## [0.3.2] - 2026-12-19
+
+### Upgrading from 0.3.1
+
+- Choose the sample type before selecting a rate. Check
+  `device.try_samplerates()?` for rate discovery errors and handle
+  startup errors from each RX constructor.
+- Call `device.stop_rx()?` before writing or erasing flash on each new
+  handle and after RX. Use `Device::open_verified` to check the board
+  identity before maintenance.
+- The minimum Rust version remains 1.95. The optional Tokio integration
+  now requires only Tokio's `sync` feature. Enable `rt` in your own
+  Tokio dependency if your application uses the runtime. The smol
+  adapter no longer pulls in `blocking`
+  ([#92](https://github.com/jasonherald/libairspy-rs/pull/92)).
+
 ### Verified radio selection
 
 - `Device::open_verified` checks for one matching Airspy and compares the
