@@ -53,7 +53,8 @@ impl Device {
     /// Start streaming and return a runtime-agnostic async `Stream`
     /// of owned sample blocks — the smol counterpart of
     /// [`Device::rx_blocks`], with identical backpressure and
-    /// drop accounting.
+    /// drop accounting. Construction synchronously checks endpoint setup
+    /// and propagates [`Device::start_rx`] errors before the first poll.
     pub fn rx_stream_smol(&mut self) -> Result<SmolTransferStream<'_>> {
         let (tx, rx) = async_channel::bounded(RAW_BUFFER_COUNT);
         self.start_rx(move |transfer| forward_smol(&tx, transfer))?;

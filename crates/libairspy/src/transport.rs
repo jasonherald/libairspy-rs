@@ -18,13 +18,14 @@
 
 use core::time::Duration;
 use std::sync::atomic::Ordering;
+use std::sync::mpsc::Sender;
 
 use nusb::MaybeFuture as _;
 use nusb::transfer::{
     Buffer, Bulk, Completion, ControlIn, ControlOut, ControlType, In, Recipient, TransferError,
 };
 
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::stream::{EVENT_TIMEOUT, StreamShared, TRANSFER_COUNT};
 
 /// Allow 64 retries without a full buffer (#72, #75). The 65th failure
@@ -75,9 +76,15 @@ pub(crate) trait UsbTransport: Send + Sync + std::fmt::Debug {
 
     /// Run the whole bulk-streaming loop until `!shared.running()`,
     /// keeping [`TRANSFER_COUNT`] transfers in flight and pushing each
-    /// completed `buffer_size`-byte buffer into `shared.queue`. On
-    /// return, `streaming` is cleared and the queue is shut down.
-    fn run_bulk_stream(&self, endpoint: u8, shared: &StreamShared, buffer_size: usize);
+    /// completed `buffer_size`-byte buffer into `shared.queue`. Return an
+    /// error only before reporting readiness. The caller handles rollback.
+    fn run_bulk_stream(
+        &self,
+        endpoint: u8,
+        shared: &StreamShared,
+        buffer_size: usize,
+        ready: &Sender<Result<()>>,
+    ) -> Result<()>;
 
     /// `libusb_release_interface` (the close half of `airspy_open_exit`).
     /// nusb releases a claimed interface when the `Interface` drops, so
@@ -189,8 +196,15 @@ impl UsbTransport for NusbTransport {
         Ok(())
     }
 
-    fn run_bulk_stream(&self, endpoint: u8, shared: &StreamShared, buffer_size: usize) {
-        run_bulk_stream_impl(&self.interface, endpoint, shared, buffer_size);
+    fn run_bulk_stream(
+        &self,
+        endpoint: u8,
+        shared: &StreamShared,
+        buffer_size: usize,
+        ready: &Sender<Result<()>>,
+    ) -> Result<()> {
+        let mut ep = self.interface.endpoint::<Bulk, In>(endpoint)?;
+        run_bulk_pool(&mut ep, shared, buffer_size, ready)
     }
 
     fn release_interface(&self, _iface: u8) -> Result<()> {
@@ -200,14 +214,33 @@ impl UsbTransport for NusbTransport {
     }
 }
 
-/// Only the wait and resubmission operations vary between nusb and tests.
+/// Shared lifecycle for the nusb endpoint and the scripted transfer pool.
 /// A timeout leaves every submitted transfer in flight.
 trait BulkEndpoint {
+    fn submit_initial(&mut self, buffer_size: usize) -> Result<()>;
+    fn pending(&self) -> usize;
+    fn cancel_all(&mut self);
     fn wait(&mut self, timeout: Duration) -> Option<Completion>;
     fn resubmit(&mut self, buffer: Buffer);
 }
 
 impl BulkEndpoint for nusb::Endpoint<Bulk, In> {
+    fn submit_initial(&mut self, buffer_size: usize) -> Result<()> {
+        // nusb checks packet alignment by dividing by the descriptor's
+        // packet size. Reject a malformed zero size before that operation.
+        validate_bulk_size(buffer_size, self.max_packet_size())?;
+        self.submit(self.allocate(buffer_size));
+        Ok(())
+    }
+
+    fn pending(&self) -> usize {
+        Self::pending(self)
+    }
+
+    fn cancel_all(&mut self) {
+        Self::cancel_all(self);
+    }
+
     fn wait(&mut self, timeout: Duration) -> Option<Completion> {
         self.wait_next_complete(timeout)
     }
@@ -215,6 +248,13 @@ impl BulkEndpoint for nusb::Endpoint<Bulk, In> {
     fn resubmit(&mut self, buffer: Buffer) {
         self.submit(buffer);
     }
+}
+
+fn validate_bulk_size(bytes: usize, packet: usize) -> Result<()> {
+    if packet == 0 || bytes == 0 || !bytes.is_multiple_of(packet) {
+        return Err(TransferError::InvalidArgument.into());
+    }
+    Ok(())
 }
 
 /// Retry state for one RX session, shared by the real and scripted readers.
@@ -290,60 +330,67 @@ impl ErrorRun {
     }
 }
 
-/// The nusb transfer-pool reader — `airspy.c`'s `transfer_threadproc` +
-/// `airspy_libusb_transfer_callback`, keeping [`TRANSFER_COUNT`]
-/// transfers in flight (sized by the caller from the packing mode) and
-/// resubmitting each on completion so the pipe never starves.
-fn run_bulk_stream_impl(
-    interface: &nusb::Interface,
-    endpoint: u8,
+/// nusb 0.2 reports submission errors as ordered completions. Inspect
+/// the already-completed prefix of the initial batch without waiting for
+/// samples. Never poll a replacement transfer as part of startup.
+fn prime_pool(ep: &mut impl BulkEndpoint, buffer_size: usize) -> Result<Vec<Completion>> {
+    for _ in 0..TRANSFER_COUNT {
+        ep.submit_initial(buffer_size)?;
+    }
+    let mut early = Vec::new();
+    for _ in 0..TRANSFER_COUNT {
+        let Some(mut completion) = ep.wait(Duration::ZERO) else {
+            break;
+        };
+        completion.status?;
+        // nusb caches a single transfer object. Reuse it before the next
+        // poll, retaining only a startup snapshot until the batch passes.
+        let snapshot = Buffer::from(&completion.buffer[..]);
+        ep.resubmit(std::mem::replace(&mut completion.buffer, snapshot));
+        early.push(completion);
+    }
+    Ok(early)
+}
+
+/// The reader owns the endpoint through cancellation and draining. The
+/// startup caller joins it before issuing rollback OFF or permitting reuse.
+fn run_bulk_pool(
+    ep: &mut impl BulkEndpoint,
     shared: &StreamShared,
     buffer_size: usize,
-) {
-    // Open the bulk-IN endpoint. A failure here can't stream anything,
-    // so clear streaming and shut the queue down before returning.
-    let mut ep = match interface.endpoint::<Bulk, In>(endpoint) {
-        Ok(ep) => ep,
-        Err(err) => {
-            tracing::warn!(?err, "failed to open bulk endpoint; stream not started");
-            shared.streaming.store(false, Ordering::SeqCst);
-            shared.queue.shutdown();
-            return;
-        }
-    };
+    ready: &Sender<Result<()>>,
+) -> Result<()> {
+    let result = prime_pool(ep, buffer_size).and_then(|early| {
+        ready.send(Ok(())).map_err(|_| Error::Thread)?;
+        read_transfers(ep, shared, buffer_size, early);
+        Ok(())
+    });
 
-    // The endpoint halt is cleared synchronously in `start_rx`, between
-    // the receiver-mode OFF and RX commands — matching airspy.c's
-    // `airspy_start_rx` order (OFF → clear_halt → RX → threads) and
-    // resetting the host data toggle via nusb's Endpoint::clear_halt
-    // before the reader claims the endpoint (issue #75, finding #3).
-
-    // Prime the pool: TRANSFER_COUNT outstanding transfers, as in
-    // airspy.c's create_transfers loop.
-    for _ in 0..TRANSFER_COUNT {
-        let buf = ep.allocate(buffer_size);
-        ep.submit(buf);
-    }
-
-    read_transfers(&mut ep, shared, buffer_size);
-
-    // Teardown: cancel outstanding transfers and drain their completions
-    // so the endpoint and its buffers release cleanly before the
-    // Endpoint drops. Cancelled completions in this drain phase are
-    // expected and deliberately NOT counted as transient errors.
     ep.cancel_all();
     while ep.pending() > 0 {
-        if ep.wait_next_complete(EVENT_TIMEOUT).is_none() {
+        if ep.wait(EVENT_TIMEOUT).is_none() {
             break;
         }
     }
     shared.streaming.store(false, Ordering::SeqCst);
     shared.queue.shutdown();
+    result
 }
 
 /// Process the primed pool until a stop request or a terminal failure.
-fn read_transfers(ep: &mut impl BulkEndpoint, shared: &StreamShared, buffer_size: usize) {
+fn read_transfers(
+    ep: &mut impl BulkEndpoint,
+    shared: &StreamShared,
+    buffer_size: usize,
+    early: Vec<Completion>,
+) {
     let mut run = ErrorRun::default();
+    // The USB buffers for these snapshots are already back in flight.
+    for snapshot in early {
+        if !shared.running() || !run.handle(Some(&snapshot), shared, buffer_size) {
+            return;
+        }
+    }
     while shared.running() {
         let completion = ep.wait(EVENT_TIMEOUT);
         if !shared.running() || !run.handle(completion.as_ref(), shared, buffer_size) {
@@ -363,10 +410,29 @@ fn read_transfers(ep: &mut impl BulkEndpoint, shared: &StreamShared, buffer_size
 }
 
 #[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::stream::{BUFFER_SIZE, PACKED_BUFFER_SIZE};
+
+    #[test]
+    fn initial_transfers_require_whole_nonzero_packets() {
+        for size in [BUFFER_SIZE, PACKED_BUFFER_SIZE] {
+            validate_bulk_size(size, 512).expect("high speed");
+        }
+        for (size, packet) in [(BUFFER_SIZE, 0), (0, 512), (BUFFER_SIZE - 1, 512)] {
+            assert!(matches!(
+                validate_bulk_size(size, packet),
+                Err(Error::Transfer(TransferError::InvalidArgument))
+            ));
+        }
+    }
+}
+
+#[cfg(test)]
 pub(crate) mod mock {
-    use super::{BulkEndpoint, UsbTransport, read_transfers};
+    use super::{BulkEndpoint, Sender, UsbTransport, run_bulk_pool};
     use crate::error::{Error, Result};
-    use crate::stream::StreamShared;
+    use crate::stream::{StreamShared, TRANSFER_COUNT};
     use nusb::transfer::{Buffer, Completion, TransferError};
     use std::collections::VecDeque;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -493,9 +559,29 @@ pub(crate) mod mock {
     }
 
     #[derive(Debug)]
-    struct ControlPause {
+    struct Pause {
         entered: mpsc::Sender<()>,
         resume: mpsc::Receiver<()>,
+    }
+
+    impl Pause {
+        fn arm(slot: &Mutex<Option<Self>>) -> (mpsc::Receiver<()>, mpsc::Sender<()>) {
+            let (entered, started) = mpsc::channel();
+            let (release, resume) = mpsc::channel();
+            *slot.lock().expect("mock lock") = Some(Self { entered, resume });
+            (started, release)
+        }
+
+        fn wait(slot: &Mutex<Option<Self>>) {
+            let pause = slot.lock().expect("mock lock").take();
+            if let Some(pause) = pause {
+                pause.entered.send(()).expect("test waiting");
+                pause
+                    .resume
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("resume");
+            }
+        }
     }
 
     /// Recording, scriptable [`UsbTransport`] for boundary tests.
@@ -505,11 +591,18 @@ pub(crate) mod mock {
     #[derive(Debug, Default)]
     pub(crate) struct MockTransport {
         pub(crate) calls: Mutex<Vec<ControlCall>>,
-        pause: Mutex<Option<ControlPause>>,
+        pause: Mutex<Option<Pause>>,
         pub(crate) bulk_calls: Mutex<Vec<BulkCall>>,
         write_responses: Mutex<VecDeque<Scripted>>,
         read_responses: Mutex<VecDeque<Scripted>>,
         bulk: Mutex<VecDeque<BulkRead>>,
+        bulk_open_error: Mutex<Option<Error>>,
+        initial: Mutex<VecDeque<BulkRead>>,
+        reject_submission: Mutex<Option<(usize, Error)>>,
+        startup_pause: Mutex<Option<Pause>>,
+        pub(crate) submitted: AtomicUsize,
+        pub(crate) cancelled: AtomicUsize,
+        pub(crate) drained: AtomicUsize,
         unexpected_read: AtomicBool,
         pub(crate) resubmissions: AtomicUsize,
     }
@@ -553,6 +646,20 @@ pub(crate) mod mock {
             *self.read_responses.lock().expect("mock lock") = responses.into();
         }
 
+        pub(crate) fn fail_bulk_open(&self, error: Error) {
+            *self.bulk_open_error.lock().expect("mock lock") = Some(error);
+        }
+
+        /// Simulate a backend rejecting a request before taking the buffer.
+        pub(crate) fn reject_submission(&self, index: usize, error: Error) {
+            *self.reject_submission.lock().expect("mock lock") = Some((index, error));
+        }
+
+        /// Completions already visible at the end of initial submission.
+        pub(crate) fn script_initial(&self, reads: Vec<BulkRead>) {
+            *self.initial.lock().expect("mock lock") = reads.into();
+        }
+
         /// Queue outcomes in order. End with a terminal event or
         /// `WaitForStop`. Reading past the script is a test failure.
         pub(crate) fn script_bulk(&self, reads: Vec<BulkRead>) {
@@ -568,24 +675,17 @@ pub(crate) mod mock {
         /// Pause one control transfer after recording it. The test can
         /// inspect the log and attempt competing requests while it waits.
         pub(crate) fn pause_next_control(&self) -> (mpsc::Receiver<()>, mpsc::Sender<()>) {
-            let (entered, started) = mpsc::channel();
-            let (release, resume) = mpsc::channel();
-            *self.pause.lock().expect("mock lock") = Some(ControlPause { entered, resume });
-            (started, release)
+            Pause::arm(&self.pause)
+        }
+
+        /// Hold the first nonblocking poll after all buffers were queued.
+        pub(crate) fn pause_startup(&self) -> (mpsc::Receiver<()>, mpsc::Sender<()>) {
+            Pause::arm(&self.startup_pause)
         }
 
         fn record_control(&self, call: ControlCall) {
             self.calls.lock().expect("mock lock").push(call);
-            // Hold neither mock mutex while waiting. Bound the wait so a
-            // regression to a blocking driver lock cannot hang the suite.
-            let pause = self.pause.lock().expect("mock lock").take();
-            if let Some(pause) = pause {
-                pause.entered.send(()).expect("test waiting for control");
-                pause
-                    .resume
-                    .recv_timeout(Duration::from_secs(5))
-                    .expect("resume control");
-            }
+            Pause::wait(&self.pause);
         }
 
         fn next_write_response(&self) -> Option<Scripted> {
@@ -597,35 +697,80 @@ pub(crate) mod mock {
         }
     }
 
-    /// One reusable buffer suffices to model ordered completions. It must
-    /// be returned by the reader before the next completion can arrive.
+    /// Return buffers in submission order, as nusb does.
     struct ScriptedEndpoint<'a> {
         transport: &'a MockTransport,
         endpoint: u8,
         shared: &'a StreamShared,
-        buffer: Option<Buffer>,
+        buffers: VecDeque<Buffer>,
+        cancelling: bool,
     }
 
-    impl BulkEndpoint for ScriptedEndpoint<'_> {
-        fn wait(&mut self, timeout: Duration) -> Option<Completion> {
-            let next = self.transport.bulk.lock().expect("mock lock").pop_front();
-            let Some(next) = next else {
-                // Reader panics are lost when the owner joins the thread.
-                // Stop now and report the overrun on the owning test thread.
+    impl ScriptedEndpoint<'_> {
+        fn next_read(&self, timeout: Duration) -> Option<BulkRead> {
+            let Some(next) = self.transport.bulk.lock().expect("mock lock").pop_front() else {
                 self.transport.unexpected_read.store(true, Ordering::SeqCst);
                 self.shared.streaming.store(false, Ordering::SeqCst);
                 return None;
             };
-            let mut buffer = self.buffer.take().expect("missing bulk resubmission");
             self.transport
                 .bulk_calls
                 .lock()
                 .expect("mock lock")
                 .push(BulkCall {
                     endpoint: self.endpoint,
-                    buf_len: buffer.requested_len(),
+                    buf_len: self
+                        .buffers
+                        .front()
+                        .expect("pending transfer")
+                        .requested_len(),
                     timeout,
                 });
+            Some(next)
+        }
+    }
+
+    impl BulkEndpoint for ScriptedEndpoint<'_> {
+        fn submit_initial(&mut self, buffer_size: usize) -> Result<()> {
+            let mut reject = self.transport.reject_submission.lock().expect("mock lock");
+            if let Some((_, err)) = reject.take_if(|(index, _)| *index == self.pending()) {
+                return Err(err);
+            }
+            self.transport.submitted.fetch_add(1, Ordering::SeqCst);
+            self.buffers.push_back(Buffer::new(buffer_size));
+            Ok(())
+        }
+
+        fn pending(&self) -> usize {
+            self.buffers.len()
+        }
+
+        fn cancel_all(&mut self) {
+            self.transport
+                .cancelled
+                .fetch_add(self.pending(), Ordering::SeqCst);
+            self.cancelling = true;
+        }
+
+        fn wait(&mut self, timeout: Duration) -> Option<Completion> {
+            if !self.cancelling {
+                // nusb caches only one completed transfer for reuse.
+                assert_eq!(self.pending(), TRANSFER_COUNT, "replenish before polling");
+            }
+            let next = if self.cancelling {
+                self.transport.drained.fetch_add(1, Ordering::SeqCst);
+                BulkRead::Fail(TransferError::Cancelled)
+            } else if timeout.is_zero() {
+                Pause::wait(&self.transport.startup_pause);
+                self.transport
+                    .initial
+                    .lock()
+                    .expect("mock lock")
+                    .pop_front()?
+            } else {
+                self.next_read(timeout)?
+            };
+            let mut buffer = self.buffers.pop_front().expect("pending transfer");
             buffer.clear();
             let status = match next {
                 BulkRead::Fill(byte) => {
@@ -638,11 +783,12 @@ pub(crate) mod mock {
                 }
                 BulkRead::Fail(err) => Err(err),
                 BulkRead::Timeout => {
-                    self.buffer = Some(buffer);
+                    self.buffers.push_front(buffer);
                     return None;
                 }
                 BulkRead::WaitForStop => {
-                    while self.shared.running() {
+                    self.buffers.push_front(buffer);
+                    while !timeout.is_zero() && self.shared.running() {
                         std::thread::sleep(Duration::from_millis(5));
                     }
                     return None;
@@ -657,7 +803,7 @@ pub(crate) mod mock {
 
         fn resubmit(&mut self, buffer: Buffer) {
             self.transport.resubmissions.fetch_add(1, Ordering::SeqCst);
-            self.buffer = Some(buffer);
+            self.buffers.push_back(buffer);
         }
     }
 
@@ -736,16 +882,24 @@ pub(crate) mod mock {
         }
 
         /// Feed scripted waits into the same retry and delivery code as nusb.
-        fn run_bulk_stream(&self, endpoint: u8, shared: &StreamShared, buffer_size: usize) {
+        fn run_bulk_stream(
+            &self,
+            endpoint: u8,
+            shared: &StreamShared,
+            buffer_size: usize,
+            ready: &Sender<Result<()>>,
+        ) -> Result<()> {
+            if let Some(error) = self.bulk_open_error.lock().expect("mock lock").take() {
+                return Err(error);
+            }
             let mut ep = ScriptedEndpoint {
                 transport: self,
                 endpoint,
                 shared,
-                buffer: Some(Buffer::new(buffer_size)),
+                buffers: VecDeque::new(),
+                cancelling: false,
             };
-            read_transfers(&mut ep, shared, buffer_size);
-            shared.streaming.store(false, Ordering::SeqCst);
-            shared.queue.shutdown();
+            run_bulk_pool(&mut ep, shared, buffer_size, ready)
         }
 
         fn release_interface(&self, _iface: u8) -> Result<()> {

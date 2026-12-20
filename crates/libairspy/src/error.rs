@@ -29,18 +29,13 @@ pub enum Error {
     #[error("AIRSPY_ERROR_UNSUPPORTED (-12): operation unsupported")]
     Unsupported,
     /// `AIRSPY_ERROR_LIBUSB` (-1000), carrying an underlying `nusb`
-    /// device/enumeration error (open, claim, configuration). Clear-halt
-    /// goes through `Interface::control_out`, so its failures surface as
-    /// [`Error::Transfer`], not this variant.
+    /// device or enumeration error, including a failed bulk endpoint open.
     #[error("AIRSPY_ERROR_LIBUSB (-1000): {0}")]
     Usb(#[from] nusb::Error),
     /// `AIRSPY_ERROR_LIBUSB` (-1000), carrying an underlying `nusb`
-    /// transfer error from a **control** transfer — the caller-visible
-    /// path. Bulk-completion errors are handled inside the streaming worker
-    /// (dropped and resubmitted, or, when unrecoverable, they stop the
-    /// stream) and are never returned here. C folds every libusb failure
-    /// into `AIRSPY_ERROR_LIBUSB`; both USB variants keep that code/name
-    /// for reporting parity.
+    /// control transfer error or a bulk transfer error observed during
+    /// [`crate::Device::start_rx`] setup. Once startup succeeds the reader
+    /// handles subsequent bulk failures through its retry and stop policy.
     #[error("AIRSPY_ERROR_LIBUSB (-1000): {0}")]
     Transfer(#[from] nusb::transfer::TransferError),
     /// A control transfer moved a different byte count than the
