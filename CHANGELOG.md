@@ -23,6 +23,12 @@ by crates.io publishes of `libairspy-rs`.
 
 ### Fixed
 
+- `Device::set_samplerate` rejects invalid table indices and off-table
+  rates that would round or overflow before touching the USB endpoint.
+  The new `Device::select_samplerate` also returns the configured output
+  Hz. `airspy_rx` uses that result for display and WAV headers and rejects
+  signed or overflowing `-a` arguments
+  ([#100](https://github.com/jasonherald/libairspy-rs/issues/100)).
 - `Device::set_samplerate` now matches literal Hz against the rates
   advertised for the selected sample type. Previously, a real or RAW
   rate could select an IQ table entry and double the requested capture

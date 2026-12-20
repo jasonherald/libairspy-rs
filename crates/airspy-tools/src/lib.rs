@@ -35,11 +35,16 @@ impl std::error::Error for ParseU64Error {}
 /// `strtoull` semantics, and the whole string must be consumed
 /// (`(s != s_end) && (*s_end == 0)`).
 pub fn parse_u64(s: &str) -> Result<u64, ParseU64Error> {
+    let (tail, base) = numeric_parts(s);
+    strtoull_whole(tail, base).ok_or(ParseU64Error)
+}
+
+fn numeric_parts(s: &str) -> (&str, u32) {
     // Prefix detection inspects raw bytes before any whitespace
     // handling, exactly as the C code indexes s[0]/s[1]; both prefix
     // bytes are ASCII so slicing at 2 is boundary-safe when matched.
     let bytes = s.as_bytes();
-    let (tail, base) = if s.len() > 2 && bytes[0] == b'0' {
+    if s.len() > 2 && bytes[0] == b'0' {
         match bytes[1] {
             b'x' | b'X' => (&s[2..], 16),
             b'b' | b'B' => (&s[2..], 2),
@@ -47,8 +52,7 @@ pub fn parse_u64(s: &str) -> Result<u64, ParseU64Error> {
         }
     } else {
         (s, 10)
-    };
-    strtoull_whole(tail, base).ok_or(ParseU64Error)
+    }
 }
 
 /// `strtoull(s, &end, base)` with C's `parse_u64` acceptance check

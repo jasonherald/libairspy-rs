@@ -13,6 +13,12 @@ const FALLBACK_SAMPLERATES: [u32; 2] = [10_000_000, 2_500_000];
 /// Smaller values are table indices (`MIN_SAMPLERATE_BY_VALUE` in `airspy.c`).
 pub const MIN_SAMPLERATE_BY_VALUE: u32 = 1_000_000;
 
+/// Largest firmware table index. The active table can be shorter.
+/// From rc7 onward, the firmware interprets USB indices starting at
+/// [64](https://github.com/airspy/airspyone_firmware/blob/v1.0.0-rc10-6/common/airspy_conf.h#L46)
+/// as rates in kHz.
+pub const MAX_SAMPLERATE_INDEX: u16 = 63;
+
 /// The non-IQ rate multiplier in `airspy_get_samplerates`'s
 /// `buffer[i] *= 2` (airspy.c).
 const NON_IQ_RATE_FACTOR: u32 = 2;
@@ -43,8 +49,9 @@ impl Device {
     ///
     /// Like C, every non-IQ type — including RAW — reports the cached
     /// firmware rates doubled (`!SAMPLE_TYPE_IS_IQ` in airspy.c). Select
-    /// the sample type first. Pass a listed rate or its zero-based index
-    /// to [`Device::set_samplerate`] while that type is selected.
+    /// the sample type first. Pass a listed rate at or above 1 MHz or
+    /// its zero-based index to [`Device::set_samplerate`] while that type
+    /// is selected. Use the index for rates below 1 MHz.
     #[must_use]
     pub fn samplerates(&self) -> Vec<u32> {
         self.output_rates().collect()
@@ -89,6 +96,37 @@ impl Device {
         Ok(samplerates_from_le_bytes(&raw[..n]))
     }
 
+    /// Resolve the USB `wIndex` and output Hz together, before any USB I/O.
+    fn encode_samplerate(&self, request: u32) -> Result<(u16, u32)> {
+        let (index, hz) = if request < MIN_SAMPLERATE_BY_VALUE {
+            let index = usize::try_from(request).map_err(|_| Error::InvalidParam)?;
+            let hz = self.output_rates().nth(index).ok_or(Error::InvalidParam)?;
+            (index, hz)
+        } else if let Some(index) = self.output_rates().position(|rate| rate == request) {
+            (index, request)
+        } else {
+            return Ok((self.adc_khz(request)?, request));
+        };
+        let index = u16::try_from(index).map_err(|_| Error::InvalidParam)?;
+        if index > MAX_SAMPLERATE_INDEX {
+            return Err(Error::InvalidParam);
+        }
+        Ok((index, hz))
+    }
+
+    // Unlike C, never round down to kHz or wrap into a table index.
+    fn adc_khz(&self, output_hz: u32) -> Result<u16> {
+        let adc_hz = if self.sample_type.is_iq() {
+            output_hz.checked_mul(2).ok_or(Error::InvalidParam)?
+        } else {
+            output_hz
+        };
+        if !adc_hz.is_multiple_of(1000) {
+            return Err(Error::InvalidParam);
+        }
+        u16::try_from(adc_hz / 1000).map_err(|_| Error::InvalidParam)
+    }
+
     /// Select a zero-based table index or an output rate in Hz.
     /// Values at or above [`MIN_SAMPLERATE_BY_VALUE`] are literal Hz.
     /// Call [`Device::set_sample_type`] first.
@@ -99,21 +137,25 @@ impl Device {
     /// real or RAW output. To select a particular firmware entry across
     /// sample types, pass its index.
     ///
-    /// Rates absent from the active table use the firmware's kHz request.
-    /// This uses twice the output rate for IQ and the output rate itself
-    /// for real and RAW. Support for these requests depends on firmware.
+    /// For rates absent from the active table, the firmware must support
+    /// the requested ADC rate in whole kHz. IQ output uses twice the
+    /// requested rate, so 500 Hz steps are exact. Real and RAW output
+    /// require 1,000 Hz steps.
+    ///
+    /// Returns [`Error::InvalidParam`] before USB access for an index
+    /// outside the table or above [`MAX_SAMPLERATE_INDEX`], or an off-table
+    /// ADC rate that cannot be expressed exactly in 16-bit kHz.
+    /// Use [`Device::select_samplerate`] to also obtain the output Hz.
     pub fn set_samplerate(&self, samplerate: u32) -> Result<()> {
-        let mut value = samplerate;
-        if value >= MIN_SAMPLERATE_BY_VALUE {
-            if let Some(i) = self.output_rates().position(|rate| rate == value) {
-                value = u32::try_from(i).map_err(|_| Error::InvalidParam)?;
-            } else {
-                if self.sample_type().is_iq() {
-                    value = value.wrapping_mul(2);
-                }
-                value /= 1000;
-            }
-        }
+        self.select_samplerate(samplerate).map(|_| ())
+    }
+
+    /// Apply the same request as [`Device::set_samplerate`] and return
+    /// the selected output rate in Hz after the USB request succeeds.
+    /// This resolves an index using the active sample type's cached table.
+    /// The result describes the configuration. Actual throughput can vary.
+    pub fn select_samplerate(&self, request: u32) -> Result<u32> {
+        let (index, hz) = self.encode_samplerate(request)?;
         // C clears the bulk endpoint halt before the request and ignores
         // the result. nusb's Endpoint::clear_halt claims the endpoint and
         // must NOT run while transfers are in flight on it, so we skip the
@@ -124,9 +166,8 @@ impl Device {
         if !self.is_streaming() {
             let _ = self.usb_handle().clear_halt(BULK_ENDPOINT);
         }
-        // C passes the u32 into libusb's u16 wIndex — same truncation.
-        #[allow(clippy::cast_possible_truncation)]
-        self.in_setter(Command::SetSamplerate, value as u16)
+        self.in_setter(Command::SetSamplerate, index)?;
+        Ok(hz)
     }
 }
 

@@ -39,8 +39,15 @@ twice the IQ rates at the same index.
 
 With 0.3.1, pass the zero-based index to `device.set_samplerate()` for
 real and RAW formats. Its literal lookup uses the undoubled IQ table.
-The development branch matches literal Hz against the active format's
-rates. Index selection stays the same.
+The development branch matches literal Hz from 1,000,000 upward against
+the active format's rates. Smaller values must be valid table indices
+in the range 0–63. Use `device.select_samplerate(request)?` to set the
+rate and get the selected output Hz in one call.
+
+Off-table requests must fit the firmware's 16-bit ADC rate in whole kHz.
+That allows multiples of 500 Hz up to 32,767,500 Hz for IQ or multiples
+of 1,000 Hz up to 65,535,000 Hz for real and RAW. These limits describe
+the USB encoding. The radio must also support the requested rate.
 
 ## SPI flash
 
