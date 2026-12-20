@@ -17,16 +17,16 @@
 //! scripted sequence through the same seam.
 
 use core::time::Duration;
-use std::sync::atomic::Ordering;
-use std::sync::mpsc::Sender;
 
 use nusb::MaybeFuture as _;
 use nusb::transfer::{
     Buffer, Bulk, Completion, ControlIn, ControlOut, ControlType, In, Recipient, TransferError,
 };
 
-use crate::error::{Error, Result};
-use crate::stream::{EVENT_TIMEOUT, RxRetryCause, RxStopReason, StreamShared, TRANSFER_COUNT};
+use crate::error::Result;
+use crate::stream::{
+    EVENT_TIMEOUT, ReaderStartup, RxRetryCause, RxStopReason, StreamShared, TRANSFER_COUNT,
+};
 
 /// Allow 64 retries without a full buffer (#72, #75). The 65th failure
 /// stops RX. At 500 ms per wait, a silent endpoint times out after
@@ -83,7 +83,7 @@ pub(crate) trait UsbTransport: Send + Sync + std::fmt::Debug {
         endpoint: u8,
         shared: &StreamShared,
         buffer_size: usize,
-        ready: &Sender<Result<()>>,
+        startup: &mut ReaderStartup,
     ) -> Result<()>;
 
     /// `libusb_release_interface` (the close half of `airspy_open_exit`).
@@ -201,10 +201,10 @@ impl UsbTransport for NusbTransport {
         endpoint: u8,
         shared: &StreamShared,
         buffer_size: usize,
-        ready: &Sender<Result<()>>,
+        startup: &mut ReaderStartup,
     ) -> Result<()> {
         let mut ep = self.interface.endpoint::<Bulk, In>(endpoint)?;
-        run_bulk_pool(&mut ep, shared, buffer_size, ready)
+        run_bulk_pool(&mut ep, shared, buffer_size, startup)
     }
 
     fn release_interface(&self, _iface: u8) -> Result<()> {
@@ -363,13 +363,19 @@ fn run_bulk_pool(
     ep: &mut impl BulkEndpoint,
     shared: &StreamShared,
     buffer_size: usize,
-    ready: &Sender<Result<()>>,
+    startup: &mut ReaderStartup,
 ) -> Result<()> {
-    let result = prime_pool(ep, buffer_size).and_then(|early| {
-        ready.send(Ok(())).map_err(|_| Error::Thread)?;
+    // Keep the endpoint alive to cancel outstanding transfers on unwind.
+    // Only use it for cleanup after a panic, never for new submissions.
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let early = prime_pool(ep, buffer_size)?;
+        startup.ready()?;
         read_transfers(ep, shared, buffer_size, early);
         Ok(())
-    });
+    }));
+    if result.is_err() {
+        shared.reader_panicked();
+    }
 
     ep.cancel_all();
     while ep.pending() > 0 {
@@ -378,9 +384,10 @@ fn run_bulk_pool(
             break;
         }
     }
-    shared.streaming.store(false, Ordering::SeqCst);
-    shared.queue.shutdown();
-    result
+    match result {
+        Ok(started) => started,
+        Err(payload) => std::panic::resume_unwind(payload),
+    }
 }
 
 /// Process the primed pool until a stop request or a terminal failure.
@@ -418,6 +425,7 @@ fn read_transfers(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Error;
     use crate::stream::{BUFFER_SIZE, PACKED_BUFFER_SIZE};
 
     #[test]
@@ -436,7 +444,7 @@ mod tests {
 
 #[cfg(test)]
 pub(crate) mod mock {
-    use super::{BulkEndpoint, Sender, UsbTransport, run_bulk_pool};
+    use super::{BulkEndpoint, ReaderStartup, UsbTransport, run_bulk_pool};
     use crate::error::{Error, Result};
     use crate::stream::{StreamShared, TRANSFER_COUNT};
     use nusb::transfer::{Buffer, Completion, TransferError};
@@ -564,6 +572,8 @@ pub(crate) mod mock {
         Timeout,
         /// Hold the pending transfer until the test explicitly stops RX.
         WaitForStop,
+        /// Simulate unwinding inside the endpoint wait.
+        Unwind,
     }
 
     #[derive(Debug)]
@@ -798,6 +808,7 @@ pub(crate) mod mock {
                     Ok(())
                 }
                 BulkRead::Fail(err) => Err(err),
+                BulkRead::Unwind => std::panic::resume_unwind(Box::new("mock endpoint panic")),
                 BulkRead::FailAfterDelivery(err) => {
                     self.shared.queue.wait_for_delivery();
                     Err(err)
@@ -907,7 +918,7 @@ pub(crate) mod mock {
             endpoint: u8,
             shared: &StreamShared,
             buffer_size: usize,
-            ready: &Sender<Result<()>>,
+            startup: &mut ReaderStartup,
         ) -> Result<()> {
             if let Some(error) = self.bulk_open_error.lock().expect("mock lock").take() {
                 return Err(error);
@@ -919,7 +930,7 @@ pub(crate) mod mock {
                 buffers: VecDeque::new(),
                 cancelling: false,
             };
-            run_bulk_pool(&mut ep, shared, buffer_size, ready)
+            run_bulk_pool(&mut ep, shared, buffer_size, startup)
         }
 
         fn release_interface(&self, _iface: u8) -> Result<()> {

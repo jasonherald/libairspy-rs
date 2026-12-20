@@ -17,6 +17,7 @@
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -268,6 +269,18 @@ impl StreamShared {
         self.stop_requested.store(true, Ordering::SeqCst);
     }
 
+    fn shutdown(&self) {
+        self.streaming.store(false, Ordering::SeqCst);
+        self.queue.shutdown();
+    }
+
+    /// Publish the failure before waking consumers, even if USB cleanup
+    /// has yet to finish. Repeating this at the reader boundary is safe.
+    pub(crate) fn reader_panicked(&self) {
+        self.status.record_panic(RxStopReason::ReaderPanicked);
+        self.shutdown();
+    }
+
     /// A failed automatic OFF leaves the caller free to retry with `stop_rx`.
     fn stop_receiver(&self, handle: &dyn UsbTransport) -> Result<()> {
         let mut off = self
@@ -305,7 +318,7 @@ pub(crate) fn run_consumer(
     impl Drop for ConsumerExit<'_> {
         fn drop(&mut self) {
             if std::thread::panicking() {
-                self.0.status.record(RxStopReason::ConsumerPanicked);
+                self.0.status.record_panic(RxStopReason::ConsumerPanicked);
             }
             self.0.streaming.store(false, Ordering::SeqCst);
         }
@@ -346,24 +359,56 @@ pub(crate) fn run_consumer(
     }
 }
 
-/// Notify the caller of a setup failure only after the transport has
-/// released the endpoint. The owner alone rolls back an unsuccessful start.
+/// A successful readiness notification transfers responsibility for
+/// automatic OFF from the startup caller to the reader.
+pub(crate) struct ReaderStartup(Option<Sender<Result<()>>>);
+
+impl ReaderStartup {
+    fn channel() -> (Self, Receiver<Result<()>>) {
+        let (tx, rx) = mpsc::channel();
+        (Self(Some(tx)), rx)
+    }
+
+    pub(crate) fn ready(&mut self) -> Result<()> {
+        self.0
+            .as_ref()
+            .ok_or(Error::Thread)?
+            .send(Ok(()))
+            .map_err(|_| Error::Thread)?;
+        self.0 = None;
+        Ok(())
+    }
+}
+
 fn run_reader(
     handle: &dyn UsbTransport,
     shared: &StreamShared,
     buffer_size: usize,
-    ready: &std::sync::mpsc::Sender<Result<()>>,
+    mut startup: ReaderStartup,
 ) {
-    if let Err(err) = handle.run_bulk_stream(BULK_ENDPOINT, shared, buffer_size, ready) {
-        let _ = ready.send(Err(err));
-        return;
+    // Also cover unwinds opening the endpoint or draining the pool. Run
+    // OFF outside the unwind, after the endpoint drops, then resume for join.
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        handle.run_bulk_stream(BULK_ENDPOINT, shared, buffer_size, &mut startup)
+    }));
+    if result.is_err() {
+        shared.reader_panicked();
+    } else {
+        shared.shutdown();
     }
-    // A terminal transfer error or a callback returning false can end
-    // RX long before the caller stops or drops Device.
-    if !shared.stop_requested.load(Ordering::SeqCst)
+    if let Some(tx) = startup.0 {
+        // Before readiness the caller alone rolls back after joining us.
+        if let Ok(Err(err)) = result {
+            let _ = tx.send(Err(err));
+            return;
+        }
+    } else if !shared.stop_requested.load(Ordering::SeqCst)
         && let Err(err) = shared.stop_receiver(handle)
     {
         tracing::warn!(?err, "could not switch receiver off after stream ended");
+    }
+    if let Err(payload) = result {
+        std::panic::resume_unwind(payload);
     }
 }
 
@@ -372,6 +417,34 @@ pub(crate) struct StreamWorkers {
     pub(crate) shared: Arc<StreamShared>,
     reader: Option<JoinHandle<()>>,
     consumer: Option<JoinHandle<()>>,
+}
+
+impl StreamWorkers {
+    fn is_current(&self) -> bool {
+        let current = std::thread::current().id();
+        [&self.reader, &self.consumer]
+            .into_iter()
+            .flatten()
+            .any(|worker| worker.thread().id() == current)
+    }
+
+    /// Only the owner can join. Always wait for both workers, even if the
+    /// first one failed or the receiver could not be switched off.
+    fn join(self) -> Result<()> {
+        let mut result = Ok(());
+        for (worker, reason) in [
+            (self.reader, RxStopReason::ReaderPanicked),
+            (self.consumer, RxStopReason::ConsumerPanicked),
+        ] {
+            if let Some(worker) = worker
+                && worker.join().is_err()
+            {
+                self.shared.status.record_panic(reason);
+                result = Err(Error::StreamingThread);
+            }
+        }
+        result
+    }
 }
 
 /// Allow tests to fail either spawn without exhausting system resources.
@@ -434,8 +507,16 @@ impl Device {
     /// The sample type and packing mode are latched here (see
     /// [`Device::set_sample_type`]); every sample type is supported.
     ///
-    /// The callback runs on the consumer thread; return `true` to
-    /// keep streaming, `false` to stop (C's nonzero-return stop).
+    /// The callback runs on the consumer thread. Return `true` to keep
+    /// streaming or `false` to cancel. Let the owner call [`Device::stop_rx`]
+    /// to join the workers. Never wait in the callback for shutdown to
+    /// finish. Release any locks the callback needs before stopping,
+    /// preparing, restarting or dropping the device. These operations can
+    /// wait for the callback to return.
+    ///
+    /// Dropping the device inside its own callback leaves the OFF attempt
+    /// to the reader. Drop can return before OFF completes. Keep the device
+    /// on the owner thread and check [`Device::stop_rx`] to confirm shutdown.
     ///
     /// The reader retries up to 64 consecutive short reads, transient
     /// transfer errors or 500 ms waits with no completion. A full transfer
@@ -482,6 +563,10 @@ impl Device {
     /// [`Device::start_rx`] performs the same checks. It reuses an acknowledged
     /// OFF on this handle until the next RX attempt. Explicit [`Device::stop_rx`]
     /// still requests OFF. Enabling RX and starting workers can still fail.
+    ///
+    /// Joining a previous stream can return [`Error::StreamingThread`] if
+    /// a worker panicked. Inspect [`Device::rx_termination`] before retrying.
+    /// Calling this from the callback returns [`Error::Busy`].
     pub fn prepare_rx(&mut self) -> Result<bool> {
         self.iq_samplerates()?;
         let reaped = self.reap_finished_workers()?;
@@ -521,48 +606,43 @@ impl Device {
         let reader_shared = Arc::clone(&shared);
         let reader_handle = self.usb_handle_arc();
         let buffer_size = buffer_size_for(packing_enabled);
-        let (ready, startup) = std::sync::mpsc::channel();
+        let (ready, startup) = ReaderStartup::channel();
         let reader = threads
             .spawn("airspy-reader", move || {
-                run_reader(reader_handle.as_ref(), &reader_shared, buffer_size, &ready);
+                run_reader(reader_handle.as_ref(), &reader_shared, buffer_size, ready);
             })
             .ok();
+        let workers = StreamWorkers {
+            shared,
+            reader,
+            consumer: Some(consumer),
+        };
         // A failed spawn drops the last sender along with its closure.
         // A reader unwinding before readiness likewise cannot strand us.
         let started = startup.recv().map_err(|_| Error::Thread).flatten();
         if let Err(err) = started {
-            shared.streaming.store(false, Ordering::SeqCst);
-            shared.queue.shutdown();
-            if let Some(reader) = reader {
-                let _ = reader.join();
+            workers.shared.shutdown();
+            if workers.join().is_err() {
+                tracing::warn!("RX worker panicked during startup");
             }
-            let _ = consumer.join();
             return Err(err);
         }
-        Ok(StreamWorkers {
-            shared,
-            reader,
-            consumer: Some(consumer),
-        })
+        Ok(workers)
     }
 
     /// C gates on `streaming || stop_requested` only, so a device
     /// whose callback stopped the stream can be restarted; reap any
     /// finished workers, or report [`Error::Busy`] for a live stream.
     fn reap_finished_workers(&mut self) -> Result<Option<Arc<RxStatus>>> {
-        if let Some(mut workers) = self.take_stream_workers() {
-            if workers.shared.running() {
+        if let Some(workers) = self.take_stream_workers() {
+            if workers.shared.running() || workers.is_current() {
                 self.set_stream_workers(Some(workers));
                 return Err(Error::Busy);
             }
-            workers.shared.queue.shutdown();
-            if let Some(t) = workers.reader.take() {
-                let _ = t.join();
-            }
-            if let Some(t) = workers.consumer.take() {
-                let _ = t.join();
-            }
-            return Ok(Some(Arc::clone(&workers.shared.status)));
+            let status = Arc::clone(&workers.shared.status);
+            workers.shared.shutdown();
+            workers.join()?;
+            return Ok(Some(status));
         }
         Ok(None)
     }
@@ -587,6 +667,15 @@ impl Device {
     /// a new handle and again after RX, even after an automatic stop.
     /// A successful stop can follow a failed stream. Check
     /// [`Device::rx_termination`] for the original cause.
+    ///
+    /// This waits for an in-progress callback. Release locks it needs
+    /// first. From the callback, prefer returning `false`. A call here
+    /// from a worker requests cancellation and returns [`Error::Busy`].
+    /// Call again from the owner to finish shutdown.
+    ///
+    /// If either worker panicked, both are joined and this returns
+    /// [`Error::StreamingThread`]. A simultaneous OFF failure is preserved
+    /// in [`RxTermination::receiver_off_error`]. Retry to confirm OFF.
     pub fn stop_rx(&mut self) -> Result<()> {
         let result = self.stop_and_join();
         self.rx_off_confirmed = result.is_ok();
@@ -594,24 +683,22 @@ impl Device {
     }
 
     fn stop_and_join(&mut self) -> Result<()> {
-        let Some(mut workers) = self.take_stream_workers() else {
+        if let Some(workers) = self.stream_workers()
+            && workers.is_current()
+        {
+            // Leave both handles for the owner. Setting stop_requested
+            // would suppress automatic OFF when the callback drops Device.
+            workers.shared.status.record(RxStopReason::Requested);
+            workers.shared.shutdown();
+            return Err(Error::Busy);
+        }
+        let Some(workers) = self.take_stream_workers() else {
             return set_receiver_mode(self.usb_handle(), ReceiverMode::Off);
         };
         workers.shared.request_stop();
         let mode_result = workers.shared.stop_receiver(self.usb_handle());
-
-        // kill_io_threads: clear flags, wake the consumer, join both.
-        workers.shared.streaming.store(false, Ordering::SeqCst);
-        workers.shared.queue.shutdown();
-        if let Some(t) = workers.reader.take() {
-            let _ = t.join();
-        }
-        if let Some(t) = workers.consumer.take() {
-            let _ = t.join();
-        }
-        workers.shared.stop_requested.store(false, Ordering::SeqCst);
-
-        mode_result
+        workers.shared.shutdown();
+        workers.join().and(mode_result)
     }
 
     /// `airspy_is_streaming`: true between a successful
@@ -1535,7 +1622,6 @@ mod tests {
 
     #[test]
     fn only_completed_transfers_are_resubmitted() {
-        use crate::transport::UsbTransport;
         use crate::transport::mock::{BulkRead, MockTransport};
         use nusb::transfer::TransferError;
 
@@ -1550,10 +1636,8 @@ mod tests {
         ]);
         let shared = StreamShared::new(make_queue());
         shared.streaming.store(true, Ordering::SeqCst);
-        let (ready, startup) = std::sync::mpsc::channel();
-        transport
-            .run_bulk_stream(BULK_ENDPOINT, &shared, BUFFER_SIZE, &ready)
-            .expect("reader");
+        let (ready, startup) = ReaderStartup::channel();
+        run_reader(&transport, &shared, BUFFER_SIZE, ready);
         startup.recv().expect("startup").expect("ready");
         assert!(!shared.running());
         assert_eq!(transport.bulk_calls.lock().expect("mock lock").len(), 6);
@@ -1563,8 +1647,8 @@ mod tests {
 
     #[test]
     fn full_usb_transfer_resets_retries_even_when_dropped() {
+        use crate::transport::MAX_BULK_RETRIES;
         use crate::transport::mock::{BulkRead, MockTransport};
-        use crate::transport::{MAX_BULK_RETRIES, UsbTransport};
         use nusb::transfer::TransferError;
 
         // No consumer. The first transfer uses the only queue buffer,
@@ -1579,10 +1663,8 @@ mod tests {
         let waits = script.len();
         transport.script_bulk(script);
         shared.streaming.store(true, Ordering::SeqCst);
-        let (ready, startup) = std::sync::mpsc::channel();
-        transport
-            .run_bulk_stream(BULK_ENDPOINT, &shared, BUFFER_SIZE, &ready)
-            .expect("reader");
+        let (ready, startup) = ReaderStartup::channel();
+        run_reader(&transport, &shared, BUFFER_SIZE, ready);
         startup.recv().expect("startup").expect("ready");
         assert_eq!(transport.bulk_calls.lock().expect("mock lock").len(), waits);
         assert_eq!(shared.queue.state.lock().expect("queue").dropped, 1);
@@ -1798,3 +1880,6 @@ mod startup;
 
 #[cfg(test)]
 mod test_support;
+
+#[cfg(test)]
+mod teardown;

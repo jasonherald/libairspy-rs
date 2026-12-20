@@ -16,6 +16,8 @@ pub enum RxStopReason {
     Callback,
     /// Sample conversion or the callback unwound on the consumer thread.
     ConsumerPanicked,
+    /// The USB reader unwound after announcing readiness.
+    ReaderPanicked,
     /// A bulk transfer failed with an unrecoverable USB error.
     Transfer(TransferError),
     /// The reader used all consecutive retries. Carries the final failure.
@@ -49,6 +51,9 @@ pub enum RxRetryCause {
 pub struct RxTermination {
     /// First stop cause recorded by the reader, consumer or caller.
     pub reason: RxStopReason,
+    /// A worker panicked, possibly after a different stop cause won the race.
+    /// Check again after teardown for panics discovered while joining.
+    pub worker_panicked: bool,
     /// First failure switching the receiver off during stream teardown,
     /// including confirmation by [`Device::prepare_rx`] when it joins the
     /// previous stream. Later idle commands are independent.
@@ -64,6 +69,7 @@ pub struct RxTermination {
 #[derive(Default)]
 pub(crate) struct RxStatus {
     reason: OnceLock<RxStopReason>,
+    worker_panicked: AtomicBool,
     receiver_off_error: OnceLock<Error>,
     drain_timed_out: AtomicBool,
 }
@@ -71,6 +77,11 @@ pub(crate) struct RxStatus {
 impl RxStatus {
     pub(crate) fn record(&self, reason: RxStopReason) {
         let _ = self.reason.set(reason);
+    }
+
+    pub(super) fn record_panic(&self, reason: RxStopReason) {
+        self.worker_panicked.store(true, Ordering::Release);
+        self.record(reason);
     }
 
     pub(super) fn record_off_error(&self, err: &Error) {
@@ -84,6 +95,7 @@ impl RxStatus {
     fn snapshot(&self) -> Option<RxTermination> {
         Some(RxTermination {
             reason: *self.reason.get()?,
+            worker_panicked: self.worker_panicked.load(Ordering::Acquire),
             receiver_off_error: self.receiver_off_error.get().cloned(),
             drain_timed_out: self.drain_timed_out.load(Ordering::Acquire),
         })
