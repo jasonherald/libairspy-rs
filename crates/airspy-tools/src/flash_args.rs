@@ -7,27 +7,10 @@
 //! the builders so the confusion has nothing meaningful to swallow.
 //! The real fix belongs upstream in Lizard.
 
-/// `parse_u32` for flash addresses and lengths: [`crate::parse_u64`]
-/// semantics with a checked narrowing. Deviation: C's `strtoul`
-/// truncates on LP64, so `-a 0x100000000` became address 0 — with a
-/// forced write, an erase and a firmware write at the wrong address;
-/// out-of-range values reject here.
-fn parse_flash_u32(s: &str) -> Result<u32, crate::ParseU64Error> {
-    u32::try_from(crate::parse_u64(s)?).map_err(|_| crate::ParseU64Error)
-}
-
-// A selector must identify the exact board. C-style saturation and
-// unsigned wraparound can silently turn bad input into another serial.
+// A zero selector is a wildcard for ordinary opens. Flash operations
+// require an exact serial whenever a selector is provided.
 fn parse_flash_serial(input: &str) -> Result<u64, &'static str> {
-    let (digits, radix) = match input.get(..2) {
-        Some("0x" | "0X") => (&input[2..], 16),
-        Some("0b" | "0B") => (&input[2..], 2),
-        _ => (input, 10),
-    };
-    if digits.starts_with('+') {
-        return Err("expected an unsigned board serial");
-    }
-    u64::from_str_radix(digits, radix)
+    crate::parse_u64(input)
         .ok()
         .filter(|&n| n != 0)
         .ok_or("expected a nonzero 64-bit serial (use 0x for hexadecimal)")
@@ -73,13 +56,13 @@ fn range_args() -> Vec<clap::Arg> {
             .short('a')
             .long("address")
             .value_name("n")
-            .value_parser(parse_flash_u32)
+            .value_parser(crate::parse_u32)
             .help("Starting address (default 0, only 0 allowed for writes)"),
         clap::Arg::new("length")
             .short('l')
             .long("length")
             .value_name("n")
-            .value_parser(parse_flash_u32)
+            .value_parser(crate::parse_u32)
             .conflicts_with("write")
             .help("Number of bytes to read (read only)"),
         clap::Arg::new("read")

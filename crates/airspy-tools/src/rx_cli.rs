@@ -19,16 +19,11 @@ use crate::wav::{WavParams, wav_filename};
 /// `AIRSPY_RX_VERSION` in `airspy_rx.c`.
 pub const AIRSPY_RX_VERSION: &str = "1.0.5 23 April 2016";
 
-// C's truncating parse_u32 can turn an oversized rate into a valid
-// index. Reject impossible indices before opening the radio. A literal
+// Reject impossible indices before opening the radio. A literal
 // rate may match the device table even if it cannot be sent as kHz.
 fn parse_sample_rate(input: &str) -> Result<u32, &'static str> {
-    let (digits, radix) = crate::numeric_parts(input);
-    if digits.starts_with('+') {
-        return Err("expected an unsigned index or output rate in Hz");
-    }
-    let value = u32::from_str_radix(digits, radix)
-        .map_err(|_| "expected an unsigned 32-bit index or output rate in Hz")?;
+    let value =
+        parse_u32(input).map_err(|_| "expected an unsigned 32-bit index or output rate in Hz")?;
     if value > u32::from(MAX_SAMPLERATE_INDEX) && value < MIN_SAMPLERATE_BY_VALUE {
         return Err("expected a table index (0-63) or output Hz (at least 1000000)");
     }
@@ -291,16 +286,7 @@ pub fn build_config(args: &Args, date_time: &str) -> Result<Config, String> {
         None => Some(SampleType::Int16Iq),
         Some(v) => sample_type_from_u32(v),
     };
-    // The WAV parameters fall back to the int16 defaults while the
-    // sample type is invalid, exactly as C's globals do; the
-    // sample_type range check below fires before they are used.
-    let wav_params = WavParams::for_sample_type(sample_type.unwrap_or(SampleType::Int16Iq));
-
     let samples_to_xfer = args.num_samples.unwrap_or(0);
-    let effective_type = sample_type.unwrap_or(SampleType::Int16Iq);
-    let packing = args.packing == Some(1);
-    let bytes = bytes_to_xfer(samples_to_xfer, &wav_params, effective_type, packing);
-
     if samples_to_xfer >= SAMPLES_TO_XFER_MAX {
         return Err(format!(
             "argument error: num_samples must be less than {SAMPLES_TO_XFER_MAX}/{}Mio",
@@ -319,6 +305,9 @@ pub fn build_config(args: &Args, date_time: &str) -> Result<Config, String> {
         return Err("argument error: sample_type out of range".into());
     };
     let (biast_val, vga_gain, mixer_gain, lna_gain) = validate_ranges(args)?;
+    let packing = args.packing == Some(1);
+    let wav_params = WavParams::for_sample_type(sample_type);
+    let bytes = bytes_to_xfer(samples_to_xfer, &wav_params, sample_type, packing);
 
     Ok(Config {
         path,
@@ -392,6 +381,53 @@ mod tests {
     }
 
     #[test]
+    fn oversized_options_cannot_alias_valid_settings() {
+        for (flag, max) in [
+            ("-b", BIAST_MAX),
+            ("-p", 1),
+            ("-t", SampleType::Raw as u32),
+            ("-v", VGA_GAIN_MAX),
+            ("-m", MIXER_GAIN_MAX),
+            ("-l", LNA_GAIN_MAX),
+            ("-g", LINEARITY_GAIN_MAX),
+            ("-h", SENSITIVITY_GAIN_MAX),
+            ("-a", u32::from(MAX_SAMPLERATE_INDEX)),
+        ] {
+            for value in 0..=max {
+                let args = parse(&["-r", "-", flag, &value.to_string()]);
+                build_config(&args, "").expect("valid setting");
+                let oversized = (u64::from(value) + (1_u64 << 32)).to_string();
+                let result = Args::try_parse_from(["airspy_rx", "-r", "-", flag, &oversized]);
+                assert!(result.is_err(), "accepted {flag} {oversized}");
+            }
+        }
+    }
+
+    #[test]
+    fn serial_and_count_keep_their_full_width_without_wrapping() {
+        for flag in ["-s", "-n"] {
+            for input in [
+                "+1",
+                "0x-ffffffffffffffff",
+                "0b+1",
+                "0x0x01",
+                "18446744073709551616",
+                "0x10000000000000000",
+            ] {
+                let result = Args::try_parse_from(["airspy_rx", "-r", "-", flag, input]);
+                assert!(result.is_err(), "accepted {flag} {input}");
+            }
+        }
+        let args = parse(&["-r", "-", "-s", "0xFFFFFFFFFFFFFFFF", "-n", "4294967297"]);
+        let config = build_config(&args, "").expect("64-bit arguments");
+        assert_eq!(config.serial_number, Some(u64::MAX));
+        assert_eq!(config.samples_to_xfer, 4_294_967_297);
+        let max = parse(&["-r", "-", "-n", "18446744073709551615"]);
+        assert_eq!(max.num_samples, Some(u64::MAX));
+        assert!(build_config(&max, "").is_err());
+    }
+
+    #[test]
     fn sample_rate_cannot_wrap_to_a_different_request() {
         for input in [
             "64",
@@ -399,6 +435,7 @@ mod tests {
             "65536",
             "999999",
             "4294967296",
+            "4295967296", // 2^32 plus a valid 1 MHz request
             "0x100000001",
             "0x-ffffffffffffffff",
             "18446744073709551616",

@@ -138,6 +138,17 @@ cargo test -p libairspy-rs --test device --release -- --ignored --test-threads=1
 cargo test -p airspy-tools --bin airspy_rx --release -- --ignored --test-threads=1
 ```
 
+## Unsigned command-line values
+
+For board serials, flash addresses and lengths, and integer options in
+`airspy_rx`, use decimal digits, hexadecimal with `0x`, or binary with
+`0b`. Uppercase prefixes work too. Omit signs and whitespace. For
+example, `-g 14`, `-g 0xE` and `-g 0b1110` select the same gain.
+
+The tools reject malformed or overflowing values before opening a radio.
+In particular, `airspy_rx -b 4294967297` is an error. Use `-b 1` only
+when you intend to enable bias power.
+
 ## Selecting a radio for firmware or calibration
 
 Both `airspy_spiflash` and `airspy_calibrate` accept `-s` or `--serial`.

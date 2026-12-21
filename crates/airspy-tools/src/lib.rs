@@ -15,7 +15,7 @@ pub mod rx;
 pub mod rx_cli;
 pub mod wav;
 
-/// Failure to parse a `parse_u64`-style argument
+/// Invalid syntax or overflow in an unsigned CLI argument
 /// (C returns `AIRSPY_ERROR_INVALID_PARAM`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ParseU64Error;
@@ -28,88 +28,28 @@ impl std::fmt::Display for ParseU64Error {
 
 impl std::error::Error for ParseU64Error {}
 
-/// Parse a numeric CLI argument exactly as `parse_u64` in the C tools
-/// does: a `0x`/`0X` prefix on the raw string selects base 16 and
-/// `0b`/`0B` selects base 2 — but only when the string is longer than
-/// two characters — otherwise base 10. The tail then goes through
-/// `strtoull` semantics, and the whole string must be consumed
-/// (`(s != s_end) && (*s_end == 0)`).
+/// Parse unsigned decimal, hexadecimal (`0x` or `0X`) or binary (`0b` or
+/// `0B`) input. Require digits immediately after the optional prefix.
+/// Unlike C's `strtoull`, never wrap a negative value or clamp overflow
+/// to a valid serial number or sample count.
 pub fn parse_u64(s: &str) -> Result<u64, ParseU64Error> {
-    let (tail, base) = numeric_parts(s);
-    strtoull_whole(tail, base).ok_or(ParseU64Error)
+    let (digits, radix) = match s.get(..2) {
+        Some("0x" | "0X") => (&s[2..], 16),
+        Some("0b" | "0B") => (&s[2..], 2),
+        _ => (s, 10),
+    };
+    // Unsigned from_str_radix accepts a leading plus, even after a prefix.
+    if digits.starts_with('+') {
+        return Err(ParseU64Error);
+    }
+    u64::from_str_radix(digits, radix).map_err(|_| ParseU64Error)
 }
 
-fn numeric_parts(s: &str) -> (&str, u32) {
-    // Prefix detection inspects raw bytes before any whitespace
-    // handling, exactly as the C code indexes s[0]/s[1]; both prefix
-    // bytes are ASCII so slicing at 2 is boundary-safe when matched.
-    let bytes = s.as_bytes();
-    if s.len() > 2 && bytes[0] == b'0' {
-        match bytes[1] {
-            b'x' | b'X' => (&s[2..], 16),
-            b'b' | b'B' => (&s[2..], 2),
-            _ => (s, 10),
-        }
-    } else {
-        (s, 10)
-    }
-}
-
-/// `strtoull(s, &end, base)` with C's `parse_u64` acceptance check
-/// (`s != s_end && *s_end == 0`): skip `isspace()` whitespace, accept
-/// one optional sign (`-` negates with unsigned wraparound), in base
-/// 16 strip one more `0x`/`0X` when a hex digit follows, consume
-/// digits (saturating to `u64::MAX` on overflow, as strtoull clamps to
-/// `ULLONG_MAX`) — and require that digits were consumed and nothing
-/// remains.
-fn strtoull_whole(s: &str, base: u32) -> Option<u64> {
-    // C isspace(): space, \t, \n, \v, \f, \r.
-    let s = s.trim_start_matches([' ', '\t', '\n', '\x0B', '\x0C', '\r']);
-    let (negative, s) = match s.strip_prefix(['+', '-']) {
-        Some(rest) => (s.starts_with('-'), rest),
-        None => (false, s),
-    };
-    let s = if base == 16 {
-        match s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
-            Some(rest) if rest.starts_with(|c: char| c.is_ascii_hexdigit()) => rest,
-            _ => s,
-        }
-    } else {
-        s
-    };
-    let mut value: u64 = 0;
-    let mut saturated = false;
-    let mut digits = 0usize;
-    let mut chars = s.chars();
-    for c in chars.by_ref() {
-        let Some(d) = c.to_digit(base) else {
-            // A non-digit before the end means the whole string was
-            // not consumed — C's *s_end != 0 reject path.
-            return None;
-        };
-        digits += 1;
-        if !saturated {
-            match value
-                .checked_mul(u64::from(base))
-                .and_then(|v| v.checked_add(u64::from(d)))
-            {
-                Some(v) => value = v,
-                None => saturated = true,
-            }
-        }
-    }
-    if digits == 0 {
-        return None;
-    }
-    // On overflow strtoull returns ULLONG_MAX without applying the
-    // sign; otherwise '-' negates with unsigned wraparound.
-    Some(if saturated {
-        u64::MAX
-    } else if negative {
-        value.wrapping_neg()
-    } else {
-        value
-    })
+/// Parse the same forms as [`parse_u64`] and require a 32-bit result.
+/// C's narrowing cast can turn 2^32 + 1 into an instruction to enable
+/// bias power, or 2^32 into flash address zero.
+pub fn parse_u32(s: &str) -> Result<u32, ParseU64Error> {
+    u32::try_from(parse_u64(s)?).map_err(|_| ParseU64Error)
 }
 
 /// On Unix, restore SIGPIPE's default disposition so a closed pipe
@@ -168,27 +108,64 @@ mod tests {
     }
 
     #[test]
-    fn inherits_strtoull_semantics_after_prefix_detection() {
-        // C's parse_u64 detects the base prefix on the raw string,
-        // then hands the tail to strtoull — which itself skips leading
-        // whitespace, accepts one sign ('-' wraps as unsigned),
-        // saturates on overflow, and in base 16 strips another 0x.
-        assert_eq!(parse_u64(" 10"), Ok(10));
-        assert_eq!(parse_u64("+10"), Ok(10));
-        assert_eq!(parse_u64("-1"), Ok(u64::MAX));
-        assert_eq!(parse_u64("99999999999999999999999"), Ok(u64::MAX));
-        assert_eq!(parse_u64("0x0x10"), Ok(0x10));
-        // Whitespace inside the prefix defeats detection: base stays
-        // 10 and strtoull stops at 'x'.
-        assert_eq!(parse_u64(" 0x10"), Err(ParseU64Error));
+    fn unsigned_arguments_require_digits_without_signs_or_whitespace() {
+        for input in [
+            "-0",
+            "-1",
+            "+1",
+            " 10",
+            "10 ",
+            "0x 1",
+            "0b+1",
+            "0X-1",
+            "0b-0",
+            "0x0x10",
+            "0B0b1",
+            "0b2",
+            "0b",
+            "0x+1",
+            "0x-ffffffffffffffff",
+            "0x10_",
+            "0é",
+            "０１２",
+        ] {
+            assert_eq!(parse_u64(input), Err(ParseU64Error), "{input:?}");
+        }
     }
 
     #[test]
-    fn short_strings_skip_prefix_detection() {
-        // C only inspects prefixes when strlen(s) > 2, so "0x" alone
-        // is a base-10 parse that fails at 'x', and "0b" likewise.
-        assert_eq!(parse_u64("0b"), Err(ParseU64Error));
-        // Two-char decimals still parse.
-        assert_eq!(parse_u64("42"), Ok(42));
+    fn unsigned_limits_are_exact_in_each_radix() {
+        for (input, expected) in [
+            ("0", 0),
+            ("00042", 42),
+            ("0x0B", 11),
+            ("18446744073709551615", u64::MAX),
+            ("0XFFFFFFFFFFFFFFFF", u64::MAX),
+        ] {
+            assert_eq!(parse_u64(input), Ok(expected));
+        }
+        assert_eq!(parse_u64(&format!("0b{:b}", u64::MAX)), Ok(u64::MAX));
+        for input in [
+            "18446744073709551616",
+            "0x10000000000000000",
+            "99999999999999999999999",
+        ] {
+            assert_eq!(parse_u64(input), Err(ParseU64Error));
+        }
+        assert_eq!(
+            parse_u64(&format!("0B1{}", "0".repeat(64))),
+            Err(ParseU64Error)
+        );
+
+        assert_eq!(parse_u32("4294967295"), Ok(u32::MAX));
+        assert_eq!(parse_u32("0xffffffff"), Ok(u32::MAX));
+        assert_eq!(parse_u32(&format!("0b{:b}", u32::MAX)), Ok(u32::MAX));
+        for input in ["4294967296", "0x100000000", "18446744073709551615", "-1"] {
+            assert_eq!(parse_u32(input), Err(ParseU64Error));
+        }
+        assert_eq!(
+            parse_u32(&format!("0b1{}", "0".repeat(32))),
+            Err(ParseU64Error)
+        );
     }
 }

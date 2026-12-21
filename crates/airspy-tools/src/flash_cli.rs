@@ -240,6 +240,39 @@ mod tests {
     }
 
     #[test]
+    fn flash_ranges_reject_signed_inputs_and_overflow() {
+        for flag in ["--address", "--length"] {
+            for input in [
+                "+1",
+                "0x-ffffffffffffffff",
+                "0b+1",
+                "0x0x1",
+                "4294967296",
+                "0x100000001",
+                "18446744073709551616",
+            ] {
+                let parsed =
+                    flash_command().try_get_matches_from(["t", flag, input, "-r", "backup"]);
+                assert!(parsed.is_err(), "accepted {flag} {input}");
+            }
+        }
+        let args = flash_command()
+            .try_get_matches_from(["t", "-a", "0b1000", "-l", "0XFF", "-r", "backup"])
+            .expect("valid range");
+        assert_eq!(args.get_one::<u32>("address"), Some(&8));
+        assert_eq!(args.get_one::<u32>("length"), Some(&255));
+    }
+
+    #[test]
+    fn write_address_cannot_alias_zero() {
+        for input in ["0x-0", "0b+0", "0x0x0", "0x100000000", "4294967296"] {
+            let result = flash_command()
+                .try_get_matches_from(["t", "-a", input, "-w", "firmware", "--force"]);
+            assert!(result.is_err(), "accepted address {input}");
+        }
+    }
+
+    #[test]
     fn firmware_requires_confirmation_and_uses_the_whole_input_file() {
         for args in [
             vec!["t"],

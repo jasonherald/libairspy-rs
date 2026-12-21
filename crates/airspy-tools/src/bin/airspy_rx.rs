@@ -95,14 +95,23 @@ fn on_transfer(
 
 fn main() {
     airspy_tools::reset_sigpipe();
-    let args = Args::parse();
+    let status = run_cli(std::env::args_os(), run).unwrap_or_else(|err| err.exit());
+    std::process::exit(status);
+}
+
+/// Finish parsing and validation before allowing any USB or output setup.
+fn run_cli(
+    argv: impl IntoIterator<Item = std::ffi::OsString>,
+    capture: impl FnOnce(&Config) -> i32,
+) -> Result<i32, clap::Error> {
+    let options = Args::try_parse_from(argv)?;
     let date_time = format_wav_time(&jiff::ZonedDateTime::now());
-    let config = match build_config(&args, &date_time) {
+    let config = match build_config(&options, &date_time) {
         Ok(config) => config,
         Err(message) => {
             eprintln!("{message}");
             usage();
-            std::process::exit(1);
+            return Ok(1);
         }
     };
     if config.receive_wav {
@@ -111,7 +120,7 @@ fn main() {
     if config.verbose {
         print_verbose(&config);
     }
-    std::process::exit(run(&config));
+    Ok(capture(&config))
 }
 
 /// The rate table depends on the format selected on this receiver.
@@ -567,10 +576,37 @@ fn rewrite_wav_header(config: &Config, wav_sample_per_sec: u32) -> Result<(), St
 mod tests {
     use super::{
         Args, CaptureStep, Config, Error, RateDevice, SampleType, build_config, capture_status,
-        configure_receiver, configure_samplerate, format_samplerate, rewrite_wav_header,
+        configure_receiver, configure_samplerate, format_samplerate, rewrite_wav_header, run_cli,
         wav_header_placeholder,
     };
     use clap::Parser;
+
+    #[test]
+    fn invalid_unsigned_options_never_reach_capture_setup() {
+        let mut starts = 0;
+        let mut invoke = |flag: &str, input: &str| {
+            let args = ["airspy_rx", "-r", "-", flag, input].map(Into::into);
+            run_cli(args, |_| {
+                starts += 1;
+                0
+            })
+        };
+        for flag in ["-b", "-p", "-t", "-v", "-m", "-l", "-g", "-h", "-a"] {
+            let err = invoke(flag, "4294967297").expect_err("32-bit overflow");
+            assert_eq!(err.kind(), clap::error::ErrorKind::ValueValidation);
+        }
+        for flag in ["-s", "-n"] {
+            assert!(invoke(flag, "0x-ffffffffffffffff").is_err());
+            assert!(invoke(flag, "18446744073709551616").is_err());
+        }
+        assert_eq!(invoke("-b", "2").expect("range error"), 1);
+        assert_eq!(
+            invoke("-n", "18446744073709551615").expect("limit error"),
+            1
+        );
+        assert_eq!(invoke("-b", "0b1").expect("valid bias request"), 0);
+        assert_eq!(starts, 1);
+    }
 
     fn capture_config(options: &[&str]) -> Config {
         let args = Args::try_parse_from(
