@@ -102,7 +102,8 @@ pub struct Args {
     #[arg(short = 'h', value_name = "sensitivity_gain", value_parser = parse_u32)]
     pub sensitivity_gain: Option<u32>,
 
-    /// Number of samples to transfer (default is unlimited)
+    /// Number of samples to transfer (default is unlimited). Use a
+    /// multiple of 8 for packed RAW (-t 5 -p 1)
     #[arg(short = 'n', value_name = "num_samples", value_parser = parse_u64)]
     pub num_samples: Option<u64>,
 
@@ -152,6 +153,7 @@ pub fn usage() {
         "[-h sensivity_gain]: Set sensitivity simplified gain, 0-{SENSITIVITY_GAIN_MAX}"
     );
     rx_diagnostic!("[-n num_samples]: Number of samples to transfer (default is unlimited)");
+    rx_diagnostic!(" Packed RAW (-t 5 -p 1) requires a multiple of 8 samples");
     rx_diagnostic!("[-d]: Verbose mode");
 }
 
@@ -563,57 +565,5 @@ mod tests {
         let args = parse(&["-r", "-", "-n", "576460752303423488"]);
         let config = build_config(&args, "").expect("2^59 IQ pairs fit in bytes");
         assert_eq!(config.bytes_to_xfer, 1_u64 << 61);
-    }
-
-    fn config_for_count(format: &str, packing: &str, count: u64) -> Result<Config, String> {
-        let count = count.to_string();
-        let args = parse(&["-r", "-", "-t", format, "-p", packing, "-n", &count]);
-        build_config(&args, "")
-    }
-
-    #[test]
-    fn sample_count_boundaries_for_every_output_format() {
-        // Output bits per frame for each -t. Packing only changes RAW.
-        for (format, unpacked_bits) in [
-            ("0", 64_u64),
-            ("1", 32),
-            ("2", 32),
-            ("3", 16),
-            ("4", 16),
-            ("5", 16),
-        ] {
-            for packing in ["0", "1"] {
-                let packed_raw = format == "5" && packing == "1";
-                let bits = if packed_raw { 12 } else { unpacked_bits };
-                let first_bit_overflow = u64::MAX / bits + 1;
-                let max = if packed_raw {
-                    // Two packed samples take three bytes. u64::MAX is
-                    // divisible by three, so the final pair fits exactly.
-                    u64::MAX / 3 * 2
-                } else {
-                    u64::MAX / (bits / 8)
-                };
-                for count in [0, 1000, first_bit_overflow - 1, first_bit_overflow, max] {
-                    let expected = if packed_raw {
-                        count + count / 2
-                    } else {
-                        count * (bits / 8)
-                    };
-                    let capture =
-                        config_for_count(format, packing, count).expect("representable byte count");
-                    assert!(capture.limit_num_samples);
-                    assert_eq!(
-                        capture.bytes_to_xfer, expected,
-                        "-t {format} -p {packing} -n {count}"
-                    );
-                }
-                let error = config_for_count(format, packing, max + 1)
-                    .expect_err("unrepresentable byte count");
-                assert!(
-                    error.contains(&format!("num_samples must be at most {max}")),
-                    "{error}"
-                );
-            }
-        }
     }
 }

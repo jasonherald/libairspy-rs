@@ -229,6 +229,13 @@ pair. WAV mode checks the requested length before applying its smaller
 file size cap. Omit `-n` for unlimited samples, subject to that cap.
 An explicit `-n 0` requests zero sample bytes.
 
+For packed RAW output (`-t 5 -p 1`), use a multiple of eight with `-n`.
+Eight 12-bit samples occupy three little-endian 32-bit words. For
+example, `-n 16` writes 24 bytes. The development branch rejects partial
+groups before opening the radio or output. Omit `-n` to stream the
+original bytes unchanged. For other sample counts, use unpacked RAW
+(`-t 5 -p 0`) or a converted sample type.
+
 ## Selecting a radio for firmware or calibration
 
 Both `airspy_spiflash` and `airspy_calibrate` accept `-s` or `--serial`.

@@ -7,8 +7,10 @@
 use libairspy_rs::Samples;
 use libairspy_rs::commands::SampleType;
 
+mod budget;
+
 pub use crate::parse_u32;
-use crate::wav::WavParams;
+pub use budget::{apply_byte_budget, bytes_to_xfer};
 
 /// `FREQ_ONE_MHZ` in `airspy_rx.c`.
 pub const FREQ_ONE_MHZ: u32 = 1_000_000;
@@ -206,36 +208,6 @@ pub fn parse_freq_mhz(s: &str) -> u32 {
     }
 }
 
-/// Compute the uncapped `-n` byte count from the output format.
-///
-/// The formula in `airspy_rx.c` uses 12 bits even for unpacked RAW.
-/// Count the full 16-bit words in that mode. For packed RAW retain
-/// the existing whole-byte floor.
-///
-/// # Errors
-///
-/// Returns the format-specific sample limit if the byte count exceeds
-/// `u64::MAX`. Validate the request before applying any WAV size cap.
-pub fn bytes_to_xfer(
-    samples_to_xfer: u64,
-    sample_type: SampleType,
-    packing: bool,
-) -> Result<u64, String> {
-    let params = WavParams::for_sample_type(sample_type);
-    let bits_per_frame = if sample_type == SampleType::Raw && !packing {
-        u128::from(u16::BITS)
-    } else {
-        u128::from(params.bits_per_sample) * u128::from(params.channels)
-    };
-    // A u64 frame count times at most 64 bits fits in u128. Narrow
-    // only after division, since the bit count can exceed u64 first.
-    let bits = u128::from(samples_to_xfer) * bits_per_frame;
-    u64::try_from(bits / u128::from(u8::BITS)).map_err(|_| {
-        let max = u128::from(u64::MAX) * u128::from(u8::BITS) / bits_per_frame;
-        format!("argument error: num_samples must be at most {max} for this output format")
-    })
-}
-
 /// The streaming-rate bookkeeping from `rx_callback` in `airspy_rx.c`:
 /// the first packet latches the start times; afterwards every
 /// 50th buffer (`RATE_WINDOW_BUFFERS`) computes the window rate, applies
@@ -296,25 +268,6 @@ impl RateTracker {
             self.buffer_count = 0;
         }
     }
-}
-
-/// The `-n` limiting from `rx_callback` in `airspy_rx.c`: clamp the
-/// block to the remaining budget and deduct what will be written.
-/// Returns the byte count to write; `None` means unlimited.
-#[allow(clippy::cast_possible_truncation)]
-pub fn apply_byte_budget(remaining: &mut Option<u64>, block_len: usize) -> usize {
-    let Some(remaining) = remaining.as_mut() else {
-        return block_len;
-    };
-    // C: if (bytes_to_write >= bytes_to_xfer) bytes_to_write =
-    // bytes_to_xfer; bytes_to_xfer -= bytes_to_write;
-    let bytes_to_write = if block_len as u64 >= *remaining {
-        *remaining as usize
-    } else {
-        block_len
-    };
-    *remaining -= bytes_to_write as u64;
-    bytes_to_write
 }
 
 /// C's `transfer->sample_count` for a delivered block: frames (IQ
@@ -448,13 +401,6 @@ mod tests {
     }
 
     #[test]
-    fn raw_size_uses_wire_width_and_preserves_the_packed_byte_floor() {
-        assert_eq!(bytes_to_xfer(1000, SampleType::Raw, false), Ok(2000));
-        assert_eq!(bytes_to_xfer(1000, SampleType::Raw, true), Ok(1500));
-        assert_eq!(bytes_to_xfer(3, SampleType::Raw, true), Ok(4));
-    }
-
-    #[test]
     fn rate_tracker_mirrors_c_averaging() {
         // rx_callback in airspy_rx.c: the first packet only latches
         // the start times; afterwards every 50th buffer computes
@@ -473,25 +419,6 @@ mod tests {
         assert_eq!(tracker.rate_samples, 1);
         assert!((tracker.average_rate - 10_000.0).abs() < 1.0);
         assert!((tracker.global_average_rate - 10_000.0).abs() < 1.0);
-    }
-
-    #[test]
-    fn apply_byte_budget_clamps_and_deducts_like_c() {
-        // No -n: everything is written, nothing tracked.
-        let mut unlimited = None;
-        assert_eq!(apply_byte_budget(&mut unlimited, 4096), 4096);
-        assert_eq!(unlimited, None);
-        // Budget larger than the block: full write, deducted.
-        let mut remaining = Some(10_000u64);
-        assert_eq!(apply_byte_budget(&mut remaining, 4096), 4096);
-        assert_eq!(remaining, Some(5904));
-        // Budget smaller than the block: clamp, then exhausted.
-        let mut remaining = Some(100u64);
-        assert_eq!(apply_byte_budget(&mut remaining, 4096), 100);
-        assert_eq!(remaining, Some(0));
-        // Exhausted budget writes nothing.
-        assert_eq!(apply_byte_budget(&mut remaining, 4096), 0);
-        assert_eq!(remaining, Some(0));
     }
 
     #[test]

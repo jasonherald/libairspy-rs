@@ -12,6 +12,8 @@ use Step::{Data, Flush, Handler, Header, Off, On, Open, Ready, Start, Stop, Stre
 
 #[path = "tests/named.rs"]
 mod named;
+#[path = "tests/packed.rs"]
+mod packed;
 
 // Simulated output rate shared by the fake radio and WAV assertions.
 const FIXTURE_RATE_HZ: u32 = 6_000_000;
@@ -316,6 +318,25 @@ fn delayed_callbacks_cannot_bypass_settling() {
     check_packed_raw_settling(started);
 }
 
+fn deliver_raw(
+    shared: &Mutex<crate::RxShared>,
+    started: Instant,
+    config: &crate::Config,
+    bytes: &[u8],
+) -> bool {
+    crate::on_transfer(
+        shared,
+        started,
+        config.sample_type,
+        config.packing,
+        &Transfer {
+            samples: Samples::Raw(bytes),
+            sample_type: config.sample_type,
+            dropped_samples: 0,
+        },
+    )
+}
+
 fn check_packed_raw_settling(started: Instant) {
     let config = capture_config(&["-t", "5", "-p", "1", "-n", "8"]);
     let script = Script::default();
@@ -324,19 +345,7 @@ fn check_packed_raw_settling(started: Instant) {
     let output =
         super::prepare_output(&config, Box::new(script.clone()), 1_000_001).expect("open output");
     let shared = Mutex::new(output);
-    let deliver = |bytes: &[u8]| {
-        crate::on_transfer(
-            &shared,
-            started,
-            config.sample_type,
-            config.packing,
-            &Transfer {
-                samples: Samples::Raw(bytes),
-                sample_type: config.sample_type,
-                dropped_samples: 0,
-            },
-        )
-    };
+    let deliver = |bytes: &[u8]| deliver_raw(&shared, started, &config, bytes);
     // 15,000 packed bytes contain 10,000 ADC samples. The next eight
     // samples straddle the cutoff. Neither transfer belongs in the file.
     assert!(deliver(&vec![11; 15_000]));
