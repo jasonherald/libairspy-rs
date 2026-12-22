@@ -102,7 +102,8 @@ pub struct Args {
     #[arg(short = 'h', value_name = "sensitivity_gain", value_parser = parse_u32)]
     pub sensitivity_gain: Option<u32>,
 
-    /// Number of samples to transfer (default is unlimited)
+    /// Number of samples to transfer (default is unlimited). Use a
+    /// multiple of 8 for packed RAW (-t 5 -p 1)
     #[arg(short = 'n', value_name = "num_samples", value_parser = parse_u64)]
     pub num_samples: Option<u64>,
 
@@ -152,6 +153,7 @@ pub fn usage() {
         "[-h sensivity_gain]: Set sensitivity simplified gain, 0-{SENSITIVITY_GAIN_MAX}"
     );
     rx_diagnostic!("[-n num_samples]: Number of samples to transfer (default is unlimited)");
+    rx_diagnostic!(" Packed RAW (-t 5 -p 1) requires a multiple of 8 samples");
     rx_diagnostic!("[-d]: Verbose mode");
 }
 
@@ -571,6 +573,12 @@ mod tests {
         build_config(&args, "")
     }
 
+    // Independent wire dimensions from airspy.c's unpack_samples.
+    const PACKED_BITS: u64 = 12;
+    const GROUP_SAMPLES: u64 = 8;
+    const GROUP_BYTES: u64 = 3 * size_of::<u32>() as u64;
+    const MAX_PACKED_SAMPLES: u64 = u64::MAX / GROUP_BYTES * GROUP_SAMPLES;
+
     #[test]
     fn sample_count_boundaries_for_every_output_format() {
         // Output bits per frame for each -t. Packing only changes RAW.
@@ -584,36 +592,41 @@ mod tests {
         ] {
             for packing in ["0", "1"] {
                 let packed_raw = format == "5" && packing == "1";
-                let bits = if packed_raw { 12 } else { unpacked_bits };
-                let first_bit_overflow = u64::MAX / bits + 1;
-                let max = if packed_raw {
-                    // Two packed samples take three bytes. u64::MAX is
-                    // divisible by three, so the final pair fits exactly.
-                    u64::MAX / 3 * 2
+                let (bits, step, max) = if packed_raw {
+                    (PACKED_BITS, GROUP_SAMPLES, MAX_PACKED_SAMPLES)
                 } else {
-                    u64::MAX / (bits / 8)
+                    (unpacked_bits, 1, u64::MAX / (unpacked_bits / 8))
                 };
-                for count in [0, 1000, first_bit_overflow - 1, first_bit_overflow, max] {
-                    let expected = if packed_raw {
-                        count + count / 2
-                    } else {
-                        count * (bits / 8)
-                    };
+                // Check both sides of the old intermediate bit-count overflow.
+                let last_fit = u64::MAX / bits / step * step;
+                for count in [0, step, 1000, last_fit, last_fit + step, max] {
+                    let expected = u128::from(count) * u128::from(bits) / 8;
                     let capture =
                         config_for_count(format, packing, count).expect("representable byte count");
                     assert!(capture.limit_num_samples);
                     assert_eq!(
-                        capture.bytes_to_xfer, expected,
+                        u128::from(capture.bytes_to_xfer),
+                        expected,
                         "-t {format} -p {packing} -n {count}"
                     );
                 }
-                let error = config_for_count(format, packing, max + 1)
+                let error = config_for_count(format, packing, max + step)
                     .expect_err("unrepresentable byte count");
                 assert!(
                     error.contains(&format!("num_samples must be at most {max}")),
                     "{error}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn packed_raw_limit_reports_the_largest_complete_group() {
+        let max = MAX_PACKED_SAMPLES;
+        assert_eq!(max, 12_297_829_382_473_034_408);
+        for count in [max + 1, u64::MAX] {
+            let error = config_for_count("5", "1", count).expect_err("over limit");
+            assert!(error.contains(&format!("at most {max}")), "{error}");
         }
     }
 }

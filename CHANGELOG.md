@@ -74,6 +74,11 @@ by crates.io publishes of `libairspy-rs`.
   zero bytes and report success. WAV mode validates the full request
   before applying the file size cap
   ([#110](https://github.com/jasonherald/libairspy-rs/issues/110)).
+- Packed RAW captures (`airspy_rx -t 5 -p 1`) now require `-n` to be a
+  multiple of eight. Previously a successful capture could end with too
+  few bytes to decode the requested samples. Omit `-n` for an unrestricted
+  stream or use `-p 0` for single-sample limits
+  ([#111](https://github.com/jasonherald/libairspy-rs/issues/111)).
 
 ## [0.4.0] - 2026-12-19
 

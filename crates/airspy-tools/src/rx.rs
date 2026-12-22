@@ -39,6 +39,11 @@ pub const BIAST_MAX: u32 = 1;
 /// `FD_BUFFER_SIZE` in `airspy_rx.c` — the `setvbuf` output buffer.
 pub const FD_BUFFER_SIZE: usize = 16 * 1024;
 
+/// `unpack_samples` in airspy.c advances eight samples per three
+/// little-endian 32-bit words. Some samples span word boundaries.
+const PACKED_GROUP_SAMPLES: u64 = 8;
+const PACKED_GROUP_BYTES: u64 = 12;
+
 /// The per-buffer window of the C rate average (`buffer_count == 50`
 /// in `rx_callback`).
 const RATE_WINDOW_BUFFERS: u32 = 50;
@@ -208,32 +213,41 @@ pub fn parse_freq_mhz(s: &str) -> u32 {
 
 /// Compute the uncapped `-n` byte count from the output format.
 ///
-/// The formula in `airspy_rx.c` uses 12 bits even for unpacked RAW.
-/// Count the full 16-bit words in that mode. For packed RAW retain
-/// the existing whole-byte floor.
+/// Unlike `airspy_rx.c`, count unpacked RAW as 16-bit words and require
+/// whole eight-sample groups for packed RAW. A byte prefix can omit
+/// high bits of a little-endian word needed to decode the last sample.
 ///
 /// # Errors
 ///
-/// Returns the format-specific sample limit if the byte count exceeds
-/// `u64::MAX`. Validate the request before applying any WAV size cap.
+/// Rejects partial packed RAW groups and counts above the largest
+/// complete output that fits in `u64` bytes, before any WAV size cap.
 pub fn bytes_to_xfer(
     samples_to_xfer: u64,
     sample_type: SampleType,
     packing: bool,
 ) -> Result<u64, String> {
-    let params = WavParams::for_sample_type(sample_type);
-    let bits_per_frame = if sample_type == SampleType::Raw && !packing {
-        u128::from(u16::BITS)
-    } else {
-        u128::from(params.bits_per_sample) * u128::from(params.channels)
+    let (group_samples, group_bytes) = match sample_type {
+        SampleType::Raw if packing => (PACKED_GROUP_SAMPLES, PACKED_GROUP_BYTES),
+        SampleType::Raw => (1, u64::from(u16::BITS / u8::BITS)),
+        _ => (
+            1,
+            u64::from(WavParams::for_sample_type(sample_type).block_align()),
+        ),
     };
-    // A u64 frame count times at most 64 bits fits in u128. Narrow
-    // only after division, since the bit count can exceed u64 first.
-    let bits = u128::from(samples_to_xfer) * bits_per_frame;
-    u64::try_from(bits / u128::from(u8::BITS)).map_err(|_| {
-        let max = u128::from(u64::MAX) * u128::from(u8::BITS) / bits_per_frame;
-        format!("argument error: num_samples must be at most {max} for this output format")
-    })
+    // Each group has at least one byte per sample. Divide first so
+    // both the sample limit and the validated byte count fit in u64.
+    let max = u64::MAX / group_bytes * group_samples;
+    if samples_to_xfer > max {
+        return Err(format!(
+            "argument error: num_samples must be at most {max} for this output format"
+        ));
+    }
+    if !samples_to_xfer.is_multiple_of(group_samples) {
+        return Err(format!(
+            "argument error: num_samples must be a multiple of {group_samples} for packed RAW (-t 5 -p 1)"
+        ));
+    }
+    Ok(samples_to_xfer / group_samples * group_bytes)
 }
 
 /// The streaming-rate bookkeeping from `rx_callback` in `airspy_rx.c`:
@@ -448,10 +462,12 @@ mod tests {
     }
 
     #[test]
-    fn raw_size_uses_wire_width_and_preserves_the_packed_byte_floor() {
+    fn raw_size_requires_whole_wire_groups_only_when_packed() {
         assert_eq!(bytes_to_xfer(1000, SampleType::Raw, false), Ok(2000));
         assert_eq!(bytes_to_xfer(1000, SampleType::Raw, true), Ok(1500));
-        assert_eq!(bytes_to_xfer(3, SampleType::Raw, true), Ok(4));
+        assert_eq!(bytes_to_xfer(3, SampleType::Raw, false), Ok(6));
+        let error = bytes_to_xfer(3, SampleType::Raw, true).expect_err("partial group");
+        assert!(error.contains("multiple of 8"), "{error}");
     }
 
     #[test]
