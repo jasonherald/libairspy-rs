@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use airspy_tools::wav::{WAV_HEADER_LEN, WAV_MAX_DATA_BYTES};
+use airspy_tools::wav::WAV_HEADER_LEN;
 use libairspy_rs::{Error, Samples, commands::SampleType};
 
 use super::{Radio, Session, Transfer, record};
@@ -14,6 +14,8 @@ use Step::{Data, Flush, Handler, Header, Off, On, Open, Ready, Start, Stop, Stre
 mod named;
 #[path = "tests/packed.rs"]
 mod packed;
+#[path = "tests/wav.rs"]
+mod wav;
 
 // Simulated output rate shared by the fake radio and WAV assertions.
 const FIXTURE_RATE_HZ: u32 = 6_000_000;
@@ -108,6 +110,7 @@ const SETTLED_IQ: [i16; 2] = [41, -42];
 struct FakeRadio<'a> {
     script: &'a Script,
     deliver: Option<Box<dyn FnOnce(bool) -> bool>>,
+    settled_frames: usize,
     powered: bool,
     checked_ready: bool,
 }
@@ -125,6 +128,7 @@ impl<'a> FakeRadio<'a> {
         Self {
             script,
             deliver: None,
+            settled_frames: 1,
             powered: false,
             checked_ready: false,
         }
@@ -150,6 +154,7 @@ impl Radio for FakeRadio<'_> {
         }
         let before_power = vec![17; QUEUED_FRAMES * 2];
         let queued = [vec![22; QUEUED_FRAMES * 2], vec![33; QUEUED_FRAMES * 2]];
+        let settled_frames = self.settled_frames;
         self.deliver = Some(Box::new(move |powered| {
             if powered {
                 // The last block includes the tail of the device buffer.
@@ -164,7 +169,7 @@ impl Radio for FakeRadio<'_> {
                     return false;
                 }
             }
-            callback(block(&SETTLED_IQ))
+            (0..settled_frames).all(|_| callback(block(&SETTLED_IQ)))
         }));
         Ok(())
     }
@@ -207,7 +212,34 @@ fn wav_cap_applies_to_the_validated_byte_count() {
         assert_eq!(config.bytes_to_xfer, bytes);
         let output = super::prepare_output(&config, Box::new(io::sink()), FIXTURE_RATE_HZ)
             .expect("prepare WAV");
-        assert_eq!(output.remaining, Some(bytes.min(WAV_MAX_DATA_BYTES)));
+        assert_eq!(
+            output.remaining,
+            Some(bytes.min(config.wav_params.max_data_bytes()))
+        );
+    }
+}
+
+#[test]
+fn non_wav_output_keeps_the_full_budget_and_skips_the_header() {
+    let prepare = |options: &[&str]| {
+        let config = capture_config(options);
+        let script = Script::default();
+        let output = super::prepare_output(&config, Box::new(script.clone()), FIXTURE_RATE_HZ)
+            .expect("prepare non-WAV output");
+        assert_eq!(script.steps(), []);
+        assert_eq!(
+            output.remaining,
+            config.limit_num_samples.then_some(config.bytes_to_xfer)
+        );
+        output.remaining
+    };
+    for kind in ["0", "1", "2", "3", "4", "5"] {
+        for packing in ["0", "1"] {
+            assert_eq!(prepare(&["-t", kind, "-p", packing]), None);
+            assert_eq!(prepare(&["-t", kind, "-p", packing, "-n", "0"]), Some(0));
+            let large = prepare(&["-t", kind, "-p", packing, "-n", FIRST_IQ_BIT_OVERFLOW]);
+            assert!(large.expect("explicit budget") > u64::from(u32::MAX));
+        }
     }
 }
 
@@ -234,11 +266,9 @@ fn setup_failures_replace_the_flushed_wav_placeholder_with_an_empty_header() {
     let mut config = capture_config(&["-b", "1"]);
     config.receive_wav = true;
     config.path = path.to_str().expect("fixture path").to_owned();
-    let expected = crate::wav_header_finalized(
-        u32::try_from(WAV_HEADER_LEN).expect("header length"),
-        &config.wav_params,
-        FIXTURE_RATE_HZ,
-    );
+    let expected =
+        crate::wav_header_finalized(WAV_HEADER_LEN as u64, &config.wav_params, FIXTURE_RATE_HZ)
+            .expect("empty WAV");
     for (failures, steps) in [
         (&[Handler][..], &[Handler][..]),
         (&[Tune], &[Handler, Tune, Stop]),
@@ -297,11 +327,8 @@ fn one_frame_wav_contains_only_settled_iq_after_queued_blocks() {
     assert_eq!(iq, SETTLED_IQ.map(i16::to_le_bytes).as_flattened());
     assert_eq!(
         header,
-        crate::wav_header_finalized(
-            u32::try_from(bytes.len()).expect("short capture"),
-            &config.wav_params,
-            FIXTURE_RATE_HZ,
-        )
+        crate::wav_header_finalized(bytes.len() as u64, &config.wav_params, FIXTURE_RATE_HZ)
+            .expect("one-frame WAV")
     );
 }
 

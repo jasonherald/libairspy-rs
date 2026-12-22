@@ -195,7 +195,7 @@ fn format_samplerate(config: &Config, wav_sample_per_sec: u32) -> String {
         "sample_rate -a {} ({:.6} MSPS {})",
         config.sample_rate_val,
         f64::from(wav_sample_per_sec) * HZ_TO_MSPS,
-        if config.wav_params.channels == 1 {
+        if config.wav_params.channels() == 1 {
             "Real"
         } else {
             "IQ"
@@ -366,7 +366,7 @@ fn print_summary(config: &Config, shared: &Mutex<RxShared>, started: Instant, sh
         rx_diagnostic!(
             "Average speed {:2.4} MSPS {}",
             global_average_rate * RATE_TO_MSPS / rate_samples as f32,
-            if config.wav_params.channels == 2 {
+            if config.wav_params.channels() == 2 {
                 "IQ"
             } else {
                 "Real"
@@ -439,10 +439,8 @@ fn finalize_output(config: &Config, shared: &Mutex<RxShared>, wav_sample_per_sec
 }
 
 /// Reopen the finished capture and overwrite the 44-byte header.
-/// The streaming budget keeps `-w` files inside the RIFF limit, so
-/// an unrepresentable size here (deviation: C wrapped its `uint32_t`
-/// `ftell` position and wrote corrupt fields) can only mean outside
-/// interference — refuse to finalize rather than truncate.
+/// A failed write can leave fewer bytes on disk than the callback
+/// deducted from its budget. Validate the actual length before writing.
 fn rewrite_wav_header(config: &Config, wav_sample_per_sec: u32) -> Result<(), String> {
     let fail = || format!("Failed to write file: {}", config.path);
     let mut file = std::fs::OpenOptions::new()
@@ -450,13 +448,8 @@ fn rewrite_wav_header(config: &Config, wav_sample_per_sec: u32) -> Result<(), St
         .open(&config.path)
         .map_err(|_| fail())?;
     let len = file.metadata().map_err(|_| fail())?.len();
-    let Ok(file_pos) = u32::try_from(len) else {
-        return Err(format!(
-            "{} exceeds the 4 GiB WAV size limit; header left unfinalized",
-            config.path
-        ));
-    };
-    let header = wav_header_finalized(file_pos, &config.wav_params, wav_sample_per_sec);
+    let header = wav_header_finalized(len, &config.wav_params, wav_sample_per_sec)
+        .map_err(|reason| format!("Cannot finalize {}: {reason}", config.path))?;
     file.seek(SeekFrom::Start(0)).map_err(|_| fail())?;
     file.write_all(&header).map_err(|_| fail())?;
     Ok(())
