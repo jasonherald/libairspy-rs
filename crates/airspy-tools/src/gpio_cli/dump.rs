@@ -259,46 +259,18 @@ mod tests {
     #[test]
     fn single_pin_dumps_keep_the_c_output_format() {
         let mut lines = Vec::new();
-        let scope = ReadScope::PortPin(GpioPort::Port0, GpioPin::Pin0);
-        dump_levels(
-            scope,
-            |_, _| Ok(1),
-            |_, _| Ok(0),
-            |line| {
-                lines.push(line);
-                Ok(())
-            },
-        )
-        .expect("level");
-        dump_directions(
-            scope,
-            |_, _| Ok(0),
-            |line| {
-                lines.push(line);
-                Ok(())
-            },
-        )
-        .expect("direction");
-        let scope = ReadScope::PortPin(GpioPort::Port3, GpioPin::Pin12);
-        dump_levels(
-            scope,
-            |_, _| Ok(0),
-            |_, _| Ok(1),
-            |line| {
-                lines.push(line);
-                Ok(())
-            },
-        )
-        .expect("level");
-        dump_directions(
-            scope,
-            |_, _| Ok(1),
-            |line| {
-                lines.push(line);
-                Ok(())
-            },
-        )
-        .expect("direction");
+        let mut record = |line| {
+            lines.push(line);
+            Ok(())
+        };
+        for (port, pin, level, direction) in [
+            (GpioPort::Port0, GpioPin::Pin0, 1, 0),
+            (GpioPort::Port3, GpioPin::Pin12, 0, 1),
+        ] {
+            let scope = ReadScope::PortPin(port, pin);
+            dump_levels(scope, |_, _| Ok(level), |_, _| Ok(direction), &mut record).expect("level");
+            dump_directions(scope, |_, _| Ok(direction), &mut record).expect("direction");
+        }
         assert_eq!(
             lines,
             [

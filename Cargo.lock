@@ -12,6 +12,7 @@ dependencies = [
  "landlock",
  "libairspy-rs",
  "libc",
+ "nix",
  "rustix",
  "tempfile",
  "windows-sys",

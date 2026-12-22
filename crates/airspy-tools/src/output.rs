@@ -67,6 +67,9 @@ pub fn finish(result: io::Result<ExitCode>) -> ExitCode {
 fn broken_pipe() -> ExitCode {
     use rustix::process::{Signal, getpid, kill_process};
 
+    // Shells report a fatal signal as this offset plus the signal number.
+    const SHELL_SIGNAL_OFFSET: libc::c_int = 128;
+
     // SAFETY: Install only the system default, never a Rust handler.
     // This changes the process-wide disposition at terminal exit, after
     // cleanup. No device access or further output follows this point.
@@ -76,7 +79,7 @@ fn broken_pipe() -> ExitCode {
         let _ = kill_process(getpid(), Signal::PIPE);
     }
     // A blocked signal may not be delivered. Preserve the shell status.
-    ExitCode::from(u8::try_from(128 + libc::SIGPIPE).unwrap_or(1))
+    ExitCode::from(u8::try_from(SHELL_SIGNAL_OFFSET + libc::SIGPIPE).unwrap_or(1))
 }
 
 #[cfg(test)]

@@ -30,6 +30,8 @@ tempfile = "3"
 rustix = { version = "1", features = ["fs", "process"] }
 windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }
 landlock = "0.4.8"
+# The Linux CLI tests use the same safe signal API already pulled in by ctrlc.
+nix = { version = "0.31", features = ["signal"] }
 
 # Async-runtime integrations (optional, feature-gated in libairspy-rs;
 # same pattern as librtlsdr-rs)

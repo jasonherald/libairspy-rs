@@ -185,8 +185,7 @@ mod tests {
     use super::{ExitCode, inventory_rates, samplerate_heading};
     use libairspy_rs::Error;
 
-    #[test]
-    fn broken_inventory_drops_current_and_unvisited_boards() {
+    fn interrupt_inventory() -> std::io::Result<ExitCode> {
         use std::{io, rc::Rc};
         let handles = Rc::new(());
         let boards = vec![handles.clone(), handles.clone()];
@@ -198,12 +197,72 @@ mod tests {
             drop(reader.take());
             Ok(())
         });
-        assert_eq!(
-            result.expect_err("close line").kind(),
-            io::ErrorKind::BrokenPipe
-        );
         assert_eq!(visited, [1]);
         assert_eq!(Rc::strong_count(&handles), 1);
+        result
+    }
+
+    #[test]
+    fn broken_inventory_drops_current_and_unvisited_boards() {
+        assert_eq!(
+            interrupt_inventory().expect_err("close line").kind(),
+            std::io::ErrorKind::BrokenPipe
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn inventory_cleanup_precedes_sigpipe_even_when_blocked() {
+        use nix::sys::signal::{SigSet, Signal};
+        use std::os::unix::process::ExitStatusExt;
+        use std::process::Command;
+
+        const CASE: &str = "AIRSPY_TEST_INVENTORY_PIPE";
+        // Bash's exit-status convention (128 + signal) with Linux SIGPIPE (13).
+        const EXPECTED_SIGPIPE_STATUS: u8 = 141;
+
+        if let Ok(mode) = std::env::var(CASE) {
+            let mask = SigSet::thread_get_mask().expect("child signal mask");
+            assert_eq!(mask.contains(Signal::SIGPIPE), mode == "blocked");
+            let result = interrupt_inventory();
+            eprintln!("both boards released");
+            let status = super::output::finish(result);
+            assert_eq!(mode, "blocked");
+            assert_eq!(status, ExitCode::from(EXPECTED_SIGPIPE_STATUS));
+            return;
+        }
+
+        for mode in ["default", "blocked"] {
+            // The child inherits its spawning thread's mask. Use a fresh
+            // thread so the runner and all its other tests are unaffected.
+            let child = std::thread::spawn(move || {
+                let mut mask = SigSet::empty();
+                mask.add(Signal::SIGPIPE);
+                if mode == "blocked" {
+                    mask.thread_block().expect("block SIGPIPE");
+                } else {
+                    mask.thread_unblock().expect("unblock SIGPIPE");
+                }
+                Command::new("/proc/self/exe")
+                    .args([
+                        "--exact",
+                        "tests::inventory_cleanup_precedes_sigpipe_even_when_blocked",
+                        "--nocapture",
+                    ])
+                    .env(CASE, mode)
+                    .output()
+                    .expect("spawn inventory child")
+            })
+            .join()
+            .expect("inventory launcher");
+            let events = String::from_utf8(child.stderr).expect("inventory events");
+            assert_eq!(events, "both boards released\n", "{mode}");
+            if mode == "blocked" {
+                assert!(child.status.success(), "{}", child.status);
+            } else {
+                assert_eq!(child.status.signal(), Some(libc::SIGPIPE));
+            }
+        }
     }
 
     #[test]
