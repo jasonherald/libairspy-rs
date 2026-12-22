@@ -300,16 +300,15 @@ impl CaptureStep {
 
 // An R2 can retain both AGCs from the last session (#73). Select manual
 // mode even for default gains. Bias power is independent of receiver
-// mode. Honor bias-off before any packing, shutdown or gain failure.
+// mode. Clear any retained bias before packing, shutdown or gain setup,
+// even if this capture will later request power.
 // Bias ON belongs to the capture session, after startup and tuning.
 #[allow(clippy::cast_possible_truncation)] // build_config validates all gain ranges.
 fn configure_receiver(
     config: &Config,
     mut apply: impl FnMut(CaptureStep) -> Result<(), ()>,
 ) -> Result<(), ()> {
-    if !config.biast {
-        apply(CaptureStep::BiasOff)?;
-    }
+    apply(CaptureStep::BiasOff)?;
     if config.call_set_packing {
         apply(CaptureStep::Packing(config.packing))?;
     }
@@ -678,7 +677,10 @@ mod tests {
                     },
                 ],
             ),
-            (&["-b", "1", "-g", "14"][..], vec![PrepareRx, Linearity(14)]),
+            (
+                &["-b", "1", "-g", "14"][..],
+                vec![BiasOff, PrepareRx, Linearity(14)],
+            ),
             (&["-h", "11"][..], vec![BiasOff, PrepareRx, Sensitivity(11)]),
         ] {
             let mut settings = Vec::new();
@@ -698,7 +700,7 @@ mod tests {
         for options in [&[][..], &["-b", "0"], &["-b", "1"]] {
             let args = [options, &["-p", "1", "-g", "14"]].concat();
             let config = capture_config(&args);
-            for failed in [Packing(true), PrepareRx, Linearity(14)] {
+            for failed in [BiasOff, Packing(true), PrepareRx, Linearity(14)] {
                 let mut calls = Vec::new();
                 let result = configure_receiver(&config, |step| {
                     calls.push(step);
@@ -706,7 +708,7 @@ mod tests {
                 });
                 assert!(result.is_err());
                 assert_eq!(calls.last(), Some(&failed));
-                assert_eq!(calls.first() == Some(&BiasOff), !config.biast);
+                assert_eq!(calls.first(), Some(&BiasOff));
             }
         }
     }
@@ -723,11 +725,7 @@ mod tests {
                 if step == PrepareRx { Err(()) } else { Ok(()) }
             });
             assert!(result.is_err());
-            if config.biast {
-                assert_eq!(calls, [PrepareRx]);
-            } else {
-                assert_eq!(calls, [BiasOff, PrepareRx]);
-            }
+            assert_eq!(calls, [BiasOff, PrepareRx]);
         }
     }
 

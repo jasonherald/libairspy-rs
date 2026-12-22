@@ -57,6 +57,11 @@ struct Session<R: Radio> {
     bias_pending: bool,
 }
 
+enum SetupError {
+    Command(&'static str, Error),
+    Stopped,
+}
+
 impl<R: Radio> Session<R> {
     fn start(
         &mut self,
@@ -64,7 +69,7 @@ impl<R: Radio> Session<R> {
         shared: Arc<Mutex<RxShared>>,
         started: Instant,
         interrupted: &AtomicBool,
-    ) -> Result<(), ()> {
+    ) -> Result<(), SetupError> {
         let (sample_type, packing) = (config.sample_type, config.packing);
         let accepting = Arc::clone(&self.accepting);
         self.radio
@@ -74,7 +79,7 @@ impl<R: Radio> Session<R> {
                 !accepting.load(Ordering::Acquire)
                     || on_transfer(&shared, started, sample_type, packing, &transfer)
             })
-            .map_err(|err| print_error("airspy_start_rx()", &err))?;
+            .map_err(|err| SetupError::Command("airspy_start_rx()", err))?;
 
         // As in airspy_rx.c, the receiver must be running for tuning.
         if interrupted.load(Ordering::SeqCst) {
@@ -82,20 +87,19 @@ impl<R: Radio> Session<R> {
         }
         self.radio
             .tune(config.freq_hz)
-            .map_err(|err| print_error("airspy_set_freq()", &err))?;
+            .map_err(|err| SetupError::Command("airspy_set_freq()", err))?;
         if interrupted.load(Ordering::SeqCst) {
             return Ok(());
         }
         if !self.radio.streaming() {
-            rx_diagnostic!("RX stopped during setup");
-            return Err(());
+            return Err(SetupError::Stopped);
         }
         if config.biast && !interrupted.load(Ordering::SeqCst) {
             // A failed status stage does not prove that the GPIO stayed off.
             self.bias_pending = true;
             self.radio
                 .bias(true)
-                .map_err(|err| print_error("airspy_set_rf_bias(true)", &err))?;
+                .map_err(|err| SetupError::Command("airspy_set_rf_bias(true)", err))?;
         }
         if !interrupted.load(Ordering::SeqCst) {
             self.accepting.store(true, Ordering::Release);
@@ -103,14 +107,35 @@ impl<R: Radio> Session<R> {
         Ok(())
     }
 
-    fn shutdown(&mut self) -> bool {
+    fn stream_loop(&mut self, shared: &Mutex<RxShared>, interrupted: &AtomicBool) {
+        while !interrupted.load(Ordering::SeqCst) && self.radio.streaming() {
+            // A full stderr can block indefinitely. Never print while we
+            // may own power, or wait on a callback holding the writer lock.
+            if !self.bias_pending
+                && let Ok(state) = shared.try_lock()
+            {
+                let rate = state.tracker.average_rate * RATE_TO_MSPS;
+                drop(state);
+                rx_diagnostic!("Streaming at {rate:>5.3} MSPS");
+            }
+            std::thread::sleep(LOOP_SLEEP);
+        }
+    }
+
+    fn shutdown(mut self) -> bool {
         self.accepting.store(false, Ordering::Release);
-        // Request OFF before stop_rx can block joining an output callback.
-        // A failed OFF must not skip the join, or vice versa.
+        // Retry a failed OFF before stop_rx can block joining a writer.
+        // Drop makes one final attempt after stop if both requests failed.
+        // Complete all power commands before writing any diagnostics.
         let bias = self.disable_bias();
+        let retry = self.disable_bias();
         let stop = self.radio.stop();
+        drop(self);
         if let Err(err) = &bias {
             print_error("airspy_set_rf_bias(false)", err);
+        }
+        if let Err(err) = &retry {
+            print_error("airspy_set_rf_bias(false) retry", err);
         }
         if let Err(err) = &stop {
             print_error("airspy_stop_rx()", err);
@@ -134,20 +159,6 @@ impl<R: Radio> Drop for Session<R> {
         if let Err(err) = self.disable_bias() {
             rx_diagnostic!("Bias power may still be enabled: {err}");
         }
-    }
-}
-
-fn stream_loop(radio: &mut impl Radio, shared: &Mutex<RxShared>, interrupted: &AtomicBool) {
-    rx_diagnostic!("Stop with Ctrl-C");
-    while !interrupted.load(Ordering::SeqCst) && radio.streaming() {
-        // A callback may hold this lock across a blocking write. Skip a
-        // progress update rather than delaying the bias OFF request.
-        if let Ok(state) = shared.try_lock() {
-            let rate = state.tracker.average_rate * RATE_TO_MSPS;
-            drop(state);
-            rx_diagnostic!("Streaming at {rate:>5.3} MSPS");
-        }
-        std::thread::sleep(LOOP_SLEEP);
     }
 }
 
@@ -196,6 +207,7 @@ pub(super) fn record(
         return 1;
     };
     let shared = Arc::new(Mutex::new(output));
+    rx_diagnostic!("Stop with Ctrl-C");
     if install_handler().is_err() {
         // Replace the WAV placeholder with a valid empty header.
         finalize_output(config, &shared, rate);
@@ -213,15 +225,18 @@ pub(super) fn record(
         session.start(config, Arc::clone(&shared), started, interrupted)
     };
     if setup.is_ok() && !interrupted.load(Ordering::SeqCst) {
-        stream_loop(&mut session.radio, &shared, interrupted);
+        session.stream_loop(&shared, interrupted);
     }
 
     // A signal during teardown must not hide an unexpected stream end.
     let cancelled = interrupted.load(Ordering::SeqCst);
     let stopped = session.shutdown();
-    drop(session);
     let output_ok = finalize_output(config, &shared, rate);
-    if setup.is_err() {
+    if let Err(error) = setup {
+        match error {
+            SetupError::Command(name, err) => print_error(name, &err),
+            SetupError::Stopped => rx_diagnostic!("RX stopped during setup"),
+        }
         return 1;
     }
     let remaining = lock_shared(&shared).remaining;

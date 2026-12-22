@@ -38,10 +38,13 @@ by crates.io publishes of `libairspy-rs`.
 
 ### Capture bias power
 
-- `airspy_rx -b 1` now waits for output setup, signal handling, RX startup
+- `airspy_rx` clears retained bias power during receiver setup. With
+  `-b 1`, it now waits for output setup, signal handling, RX startup
   and tuning before enabling bias. It requests OFF after every ON attempt,
   including on normal completion, interruption, a broken pipe or an error.
-  A broken pipe, failed OFF or failed RX shutdown returns status 1.
+  It skips live rate messages while powered so blocked diagnostics
+  cannot delay cleanup. A broken output pipe, failed OFF or failed RX
+  shutdown returns status 1.
   Library callers retain explicit control of bias power
   ([#108](https://github.com/jasonherald/libairspy-rs/issues/108)).
 

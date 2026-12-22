@@ -38,11 +38,14 @@ struct Script {
 
 impl Script {
     fn step(&self, step: Step) -> bool {
-        self.log.lock().expect("log").push(step);
+        let mut log = self.log.lock().expect("log");
+        log.push(step);
         if self.interrupt_at == Some(step) {
             self.interrupted.store(true, Ordering::SeqCst);
         }
-        !self.failures.contains(&step)
+        // Each entry fails one attempt, so a retry can succeed.
+        let attempts = log.iter().filter(|&&item| item == step).count();
+        attempts > self.failures.iter().filter(|&&item| item == step).count()
     }
 
     fn steps(&self) -> Vec<Step> {
@@ -201,7 +204,7 @@ fn failed_handler_leaves_a_valid_empty_wav_without_starting_rx() {
 
 #[test]
 fn startup_tuning_and_live_stream_are_required_for_bias() {
-    for failures in [&[Start], &[Tune], &[Ready]] {
+    for failures in [&[Start], &[Tune]] {
         let script = Script {
             failures,
             ..Script::default()
@@ -211,6 +214,19 @@ fn startup_tuning_and_live_stream_are_required_for_bias() {
         assert!(!steps.contains(&On));
         assert!(steps.ends_with(&[failures[0], Stop, Flush]));
     }
+}
+
+#[test]
+fn rx_stopping_after_tune_before_bias_still_stops_and_flushes() {
+    let script = Script {
+        failures: &[Ready],
+        ..Script::default()
+    };
+    assert_eq!(script.capture("1", false), 1);
+    assert_eq!(
+        script.steps(),
+        [Open, Handler, Start, Tune, Ready, Stop, Flush]
+    );
 }
 
 #[test]
@@ -273,14 +289,24 @@ fn stream_write_flush_and_stop_failures_preserve_cleanup_and_fail_capture() {
 }
 
 #[test]
-fn failed_off_is_retried_after_stop_and_never_reports_success() {
-    for failures in [&[Off][..], &[Off, Stop], &[On, Off]] {
+fn failed_off_is_retried_before_stop_and_never_reports_success() {
+    let script = Script {
+        failures: &[Off],
+        ..Script::default()
+    };
+    assert_eq!(script.capture("1", false), 1);
+    assert!(script.steps().ends_with(&[Off, Off, Stop, Flush]));
+}
+
+#[test]
+fn two_failed_off_commands_get_a_final_attempt_after_stop() {
+    for failures in [&[Off, Off][..], &[Off, Off, Stop], &[On, Off, Off]] {
         let script = Script {
             failures,
             ..Script::default()
         };
         assert_eq!(script.capture("1", false), 1);
-        assert!(script.steps().ends_with(&[Off, Stop, Off, Flush]));
+        assert!(script.steps().ends_with(&[Off, Off, Stop, Off, Flush]));
     }
 }
 
@@ -379,7 +405,7 @@ fn sigterm_during_capture_reports_failed_power_cleanup() {
     }
 
     let script = Script {
-        failures: &[Off],
+        failures: &[Off, Off, Off],
         ..Script::default()
     };
     let status = record(
@@ -391,5 +417,5 @@ fn sigterm_during_capture_reports_failed_power_cleanup() {
         &crate::DO_EXIT,
     );
     assert_eq!(status, 1);
-    assert!(script.steps().ends_with(&[On, Stream, Off, Stop, Off]));
+    assert!(script.steps().ends_with(&[On, Stream, Off, Off, Stop, Off]));
 }
