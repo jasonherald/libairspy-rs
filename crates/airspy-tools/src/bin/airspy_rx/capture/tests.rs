@@ -1,0 +1,395 @@
+use std::io::{self, Write};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+
+use airspy_tools::wav::WAV_HEADER_LEN;
+use libairspy_rs::{Error, Samples, commands::SampleType};
+
+use super::{Radio, Session, Transfer, record};
+use crate::tests::capture_config;
+use Step::{Data, Flush, Handler, Header, Off, On, Open, Ready, Start, Stop, Stream, Tune};
+
+// Simulated output rate shared by the fake radio and WAV assertions.
+const FIXTURE_RATE_HZ: u32 = 6_000_000;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Step {
+    Open,
+    Header,
+    Flush,
+    Handler,
+    Start,
+    Tune,
+    Ready,
+    On,
+    Stream,
+    Data,
+    Off,
+    Stop,
+}
+
+#[derive(Clone, Default)]
+struct Script {
+    log: Arc<Mutex<Vec<Step>>>,
+    failures: &'static [Step],
+    interrupt_at: Option<Step>,
+    interrupted: Arc<AtomicBool>,
+}
+
+impl Script {
+    fn step(&self, step: Step) -> bool {
+        self.log.lock().expect("log").push(step);
+        if self.interrupt_at == Some(step) {
+            self.interrupted.store(true, Ordering::SeqCst);
+        }
+        !self.failures.contains(&step)
+    }
+
+    fn steps(&self) -> Vec<Step> {
+        self.log.lock().expect("log").clone()
+    }
+
+    fn capture(&self, bias: &str, wav: bool) -> i32 {
+        let mut config = capture_config(&["-n", "1", "-b", bias]);
+        config.receive_wav = wav;
+        record(
+            FakeRadio::new(self),
+            &config,
+            FIXTURE_RATE_HZ,
+            |_| {
+                if !self.step(Open) {
+                    return Err(());
+                }
+                Ok(Box::new(self.clone()))
+            },
+            || self.step(Handler).then_some(()).ok_or(()),
+            &self.interrupted,
+        )
+    }
+}
+
+impl Write for Script {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let step = if buf.len() == WAV_HEADER_LEN {
+            Header
+        } else {
+            Data
+        };
+        self.step(step)
+            .then_some(buf.len())
+            .ok_or_else(|| io::Error::other("write failed"))
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.step(Flush)
+            .then_some(())
+            .ok_or_else(|| io::Error::other("flush failed"))
+    }
+}
+
+type Callback = Box<dyn FnMut(Transfer<'_>) -> bool + Send>;
+
+struct FakeRadio<'a> {
+    script: &'a Script,
+    callback: Option<Callback>,
+    checked_ready: bool,
+}
+
+fn block() -> Transfer<'static> {
+    Transfer {
+        samples: Samples::Int16(&[1, 2]),
+        sample_type: SampleType::Int16Iq,
+        dropped_samples: 0,
+    }
+}
+
+impl<'a> FakeRadio<'a> {
+    fn new(script: &'a Script) -> Self {
+        Self {
+            script,
+            callback: None,
+            checked_ready: false,
+        }
+    }
+}
+
+impl Radio for FakeRadio<'_> {
+    fn start(
+        &mut self,
+        mut callback: impl FnMut(Transfer<'_>) -> bool + Send + 'static,
+    ) -> Result<(), Error> {
+        if !self.script.step(Start) {
+            return Err(Error::Other);
+        }
+        // Early data must not consume the single frame or stop the receiver.
+        assert!(callback(block()));
+        self.callback = Some(Box::new(callback));
+        Ok(())
+    }
+
+    fn tune(&mut self, _: u32) -> Result<(), Error> {
+        self.script.step(Tune).then_some(()).ok_or(Error::Other)
+    }
+
+    fn bias(&mut self, enabled: bool) -> Result<(), Error> {
+        self.script
+            .step(if enabled { On } else { Off })
+            .then_some(())
+            .ok_or(Error::Other)
+    }
+
+    fn streaming(&mut self) -> bool {
+        if !self.checked_ready {
+            self.checked_ready = true;
+            return self.script.step(Ready);
+        }
+        if self.script.step(Stream)
+            && !self.script.interrupted.load(Ordering::SeqCst)
+            && let Some(mut callback) = self.callback.take()
+        {
+            return callback(block());
+        }
+        false
+    }
+
+    fn stop(&mut self) -> Result<(), Error> {
+        self.script.step(Stop).then_some(()).ok_or(Error::Other)
+    }
+}
+
+#[test]
+fn output_and_signal_handling_must_be_ready_before_rx() {
+    for (failures, expected) in [
+        (&[Open][..], &[Open][..]),
+        (&[Header], &[Open, Header]),
+        (&[Flush], &[Open, Header, Flush]),
+    ] {
+        let script = Script {
+            failures,
+            ..Script::default()
+        };
+        assert_eq!(script.capture("1", true), 1);
+        assert_eq!(script.steps(), expected);
+    }
+}
+
+#[test]
+fn failed_handler_leaves_a_valid_empty_wav_without_starting_rx() {
+    let directory = tempfile::tempdir().expect("WAV directory");
+    let path = directory.path().join("capture.wav");
+    let mut config = capture_config(&["-b", "1"]);
+    config.receive_wav = true;
+    config.path = path.to_str().expect("fixture path").to_owned();
+    let script = Script::default();
+    let status = record(
+        FakeRadio::new(&script),
+        &config,
+        FIXTURE_RATE_HZ,
+        crate::open_output,
+        || Err(()),
+        &script.interrupted,
+    );
+    assert_eq!(status, 1);
+    assert_eq!(script.steps(), []);
+    let expected = crate::wav_header_finalized(
+        u32::try_from(WAV_HEADER_LEN).expect("header length"),
+        &config.wav_params,
+        FIXTURE_RATE_HZ,
+    );
+    assert_eq!(std::fs::read(path).expect("empty WAV"), expected);
+}
+
+#[test]
+fn startup_tuning_and_live_stream_are_required_for_bias() {
+    for failures in [&[Start], &[Tune], &[Ready]] {
+        let script = Script {
+            failures,
+            ..Script::default()
+        };
+        assert_eq!(script.capture("1", false), 1);
+        let steps = script.steps();
+        assert!(!steps.contains(&On));
+        assert!(steps.ends_with(&[failures[0], Stop, Flush]));
+    }
+}
+
+#[test]
+fn successful_capture_only_powers_the_recording() {
+    let script = Script::default();
+    assert_eq!(script.capture("1", false), 0);
+    assert_eq!(
+        script.steps(),
+        [
+            Open, Handler, Start, Tune, Ready, On, Stream, Data, Off, Stop, Flush
+        ]
+    );
+    let script = Script::default();
+    assert_eq!(script.capture("0", false), 0);
+    assert_eq!(
+        script.steps(),
+        [Open, Handler, Start, Tune, Ready, Stream, Data, Stop, Flush]
+    );
+}
+
+#[test]
+fn unconfirmed_enable_still_requests_off() {
+    let script = Script {
+        failures: &[On],
+        ..Script::default()
+    };
+    assert_eq!(script.capture("1", false), 1);
+    assert!(script.steps().ends_with(&[On, Off, Stop, Flush]));
+}
+
+#[test]
+fn interruption_during_setup_or_capture_cleans_up_only_owned_power() {
+    for step in [Handler, Start, Tune, Ready, On, Stream] {
+        let script = Script {
+            interrupt_at: Some(step),
+            ..Script::default()
+        };
+        assert_eq!(script.capture("1", false), 0);
+        let steps = script.steps();
+        assert!(!steps.contains(&Data));
+        if matches!(step, On | Stream) {
+            assert!(steps.contains(&On));
+            assert!(steps.ends_with(&[Off, Stop, Flush]));
+        } else {
+            assert!(!steps.contains(&On) && !steps.contains(&Off));
+        }
+    }
+}
+
+#[test]
+fn stream_write_flush_and_stop_failures_preserve_cleanup_and_fail_capture() {
+    for failures in [&[Stream], &[Data], &[Flush], &[Stop]] {
+        let script = Script {
+            failures,
+            ..Script::default()
+        };
+        assert_eq!(script.capture("1", false), 1);
+        assert!(script.steps().ends_with(&[Off, Stop, Flush]));
+    }
+}
+
+#[test]
+fn failed_off_is_retried_after_stop_and_never_reports_success() {
+    for failures in [&[Off][..], &[Off, Stop], &[On, Off]] {
+        let script = Script {
+            failures,
+            ..Script::default()
+        };
+        assert_eq!(script.capture("1", false), 1);
+        assert!(script.steps().ends_with(&[Off, Stop, Off, Flush]));
+    }
+}
+
+#[test]
+fn unwinding_with_unconfirmed_power_requests_off() {
+    let script = Script::default();
+    let result = std::panic::catch_unwind(|| {
+        let _session = Session {
+            radio: FakeRadio::new(&script),
+            accepting: Arc::default(),
+            bias_pending: true,
+        };
+        std::panic::resume_unwind(Box::new("capture interrupted"));
+    });
+    assert!(result.is_err());
+    assert_eq!(script.steps(), [Off]);
+}
+
+#[test]
+fn signal_during_cleanup_does_not_hide_a_disconnect() {
+    let script = Script {
+        failures: &[Stream],
+        interrupt_at: Some(Off),
+        ..Script::default()
+    };
+    assert_eq!(script.capture("1", false), 1);
+    assert!(script.steps().ends_with(&[Off, Stop, Flush]));
+}
+
+#[test]
+fn closed_pipe_reaches_power_cleanup() {
+    let (reader, writer) = io::pipe().expect("pipe");
+    drop(reader);
+    let script = Script::default();
+    let config = capture_config(&["-b", "1", "-n", "1"]);
+    let status = record(
+        FakeRadio::new(&script),
+        &config,
+        FIXTURE_RATE_HZ,
+        |_| Ok(Box::new(io::BufWriter::new(writer))),
+        || Ok(()),
+        &script.interrupted,
+    );
+    assert_eq!(status, 1);
+    assert!(script.steps().ends_with(&[On, Stream, Off, Stop]));
+}
+
+// Isolate the process-wide signal handler and keep real USB out of the test.
+#[cfg(target_os = "linux")]
+#[test]
+fn sigterm_during_capture_reports_failed_power_cleanup() {
+    use std::process::Command;
+    const CHILD: &str = "AIRSPY_RX_SIGNAL_TEST_CHILD";
+
+    // Signal only once power is on and the first write begins.
+    struct Interrupt;
+    impl Write for Interrupt {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            let status = Command::new("kill")
+                .args(["-TERM", &std::process::id().to_string()])
+                .status()?;
+            assert!(status.success());
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    if std::env::var_os(CHILD).is_none() {
+        let mut command = Command::new("/proc/self/exe");
+        command
+            .args([
+                "--exact",
+                "capture::tests::sigterm_during_capture_reports_failed_power_cleanup",
+                "--nocapture",
+            ])
+            .env(CHILD, "1");
+        let output = command.output().expect("run isolated capture");
+        let log = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{log}");
+        for message in [
+            "User cancel",
+            "airspy_set_rf_bias(false) failed",
+            "Bias power may still be enabled",
+        ] {
+            assert!(log.contains(message), "missing {message} in {log}");
+        }
+        // EPIPE on stderr must not panic or skip the retry.
+        let (reader, writer) = io::pipe().expect("diagnostic pipe");
+        drop(reader);
+        let closed = command.stderr(writer).output().expect("closed stderr");
+        assert!(closed.status.success(), "{closed:?}");
+        return;
+    }
+
+    let script = Script {
+        failures: &[Off],
+        ..Script::default()
+    };
+    let status = record(
+        FakeRadio::new(&script),
+        &capture_config(&["-b", "1"]),
+        FIXTURE_RATE_HZ,
+        |_| Ok(Box::new(Interrupt)),
+        crate::install_signal_handler,
+        &crate::DO_EXIT,
+    );
+    assert_eq!(status, 1);
+    assert!(script.steps().ends_with(&[On, Stream, Off, Stop, Off]));
+}

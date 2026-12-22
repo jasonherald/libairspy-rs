@@ -6,24 +6,30 @@
 
 use std::io::{Seek, SeekFrom, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Mutex, MutexGuard};
 use std::time::Instant;
 
 use airspy_tools::rx::{
     FD_BUFFER_SIZE, RateTracker, apply_byte_budget, extend_sample_bytes, frame_count,
 };
 use airspy_tools::rx_cli::{Args, Config, build_config, print_verbose, usage};
-use airspy_tools::wav::{
-    WAV_MAX_DATA_BYTES, format_wav_time, wav_header_finalized, wav_header_placeholder,
-};
+use airspy_tools::rx_diagnostic;
+use airspy_tools::wav::{format_wav_time, wav_header_finalized, wav_header_placeholder};
 use clap::Parser;
 use libairspy_rs::commands::SampleType;
 use libairspy_rs::stream::Transfer;
 use libairspy_rs::{Device, Error};
 
+#[path = "airspy_rx/capture.rs"]
+mod capture;
+
 /// The `0.000001f` Hz→MSPS factor in the C tool's verbose
 /// `sample_rate -a` print (`airspy_rx.c` `main()`).
 const HZ_TO_MSPS: f64 = 0.000_001;
+
+/// The same factor at single precision for the streaming and summary
+/// rate displays in `airspy_rx.c` `main()`.
+const RATE_TO_MSPS: f32 = 0.000_001;
 
 /// One second — the C main loop's `sleep(1)` cadence.
 const LOOP_SLEEP: std::time::Duration = std::time::Duration::from_secs(1);
@@ -33,7 +39,7 @@ static DO_EXIT: AtomicBool = AtomicBool::new(false);
 
 /// `context() failed: name (code)` — the C error-print pattern.
 fn print_error(context: &str, err: &Error) {
-    eprintln!("{context} failed: {} ({})", err.name(), err.code());
+    rx_diagnostic!("{context} failed: {} ({})", err.name(), err.code());
 }
 
 /// The callback-side state shared with the main loop — C's globals
@@ -94,7 +100,7 @@ fn on_transfer(
 }
 
 fn main() {
-    airspy_tools::reset_sigpipe();
+    // Keep Rust's ignored SIGPIPE. A closed pipe must reach bias cleanup.
     let args = Args::parse();
     std::process::exit(run_cli(&args, run));
 }
@@ -105,13 +111,13 @@ fn run_cli(args: &Args, capture: impl FnOnce(&Config) -> i32) -> i32 {
     let config = match build_config(args, &date_time) {
         Ok(config) => config,
         Err(message) => {
-            eprintln!("{message}");
+            rx_diagnostic!("{message}");
             usage();
             return 1;
         }
     };
     if config.receive_wav {
-        eprintln!("Receive wav file: {}", config.path);
+        rx_diagnostic!("Receive wav file: {}", config.path);
     }
     if config.verbose {
         print_verbose(&config);
@@ -149,16 +155,17 @@ fn configure_samplerate(device: &mut impl RateDevice, config: &Config) -> Result
     let rate = match device.select_samplerate(config.sample_rate_val) {
         Ok(rate) => rate,
         Err(Error::InvalidParam) => {
-            eprintln!(
+            rx_diagnostic!(
                 "argument error: unsupported sample rate {} for {:?}",
-                config.sample_rate_val, config.sample_type
+                config.sample_rate_val,
+                config.sample_type
             );
             return Err(());
         }
         Err(err) => {
             // The bias GPIO is independent of rate discovery. Honor OFF
             // on a radio error even though capture setup ends here.
-            eprintln!("airspy_set_samplerate() failed: {err}");
+            rx_diagnostic!("airspy_set_samplerate() failed: {err}");
             if !config.biast
                 && let Err(bias_err) = device.disable_bias()
             {
@@ -168,7 +175,7 @@ fn configure_samplerate(device: &mut impl RateDevice, config: &Config) -> Result
         }
     };
     if config.verbose {
-        eprintln!("{}", format_samplerate(config, rate));
+        rx_diagnostic!("{}", format_samplerate(config, rate));
     }
     Ok(rate)
 }
@@ -192,9 +199,10 @@ fn format_samplerate(config: &Config, wav_sample_per_sec: u32) -> String {
 fn print_device_serial(device: &Device) -> Result<(), ()> {
     match device.partid_serialno() {
         Ok(partid_serialno) => {
-            eprintln!(
+            rx_diagnostic!(
                 "Device Serial Number: 0x{:08X}{:08X}",
-                partid_serialno.serial_no[2], partid_serialno.serial_no[3]
+                partid_serialno.serial_no[2],
+                partid_serialno.serial_no[3]
             );
             Ok(())
         }
@@ -226,7 +234,7 @@ fn open_configured_device(config: &Config) -> Result<(Device, u32), ()> {
     };
 
     if let Some(notice) = samplerate_notice(device.samplerates_inferred()) {
-        eprintln!("{notice}");
+        rx_diagnostic!("{notice}");
     }
     let wav_sample_per_sec = configure_samplerate(&mut device, config)?;
     print_device_serial(&device)?;
@@ -249,14 +257,14 @@ fn open_output(config: &Config) -> Result<Box<dyn Write + Send>, ()> {
             file,
         )))
     } else {
-        eprintln!("Failed to open file: {}", config.path);
+        rx_diagnostic!("Failed to open file: {}", config.path);
         Err(())
     }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CaptureStep {
-    Bias(bool),
+    BiasOff,
     Packing(bool),
     PrepareRx,
     Linearity(u8),
@@ -267,11 +275,11 @@ enum CaptureStep {
 impl CaptureStep {
     fn apply(self, device: &mut Device) -> Result<(), ()> {
         let (context, result) = match self {
-            Self::Bias(on) => ("airspy_set_rf_bias()", device.set_rf_bias(on)),
+            Self::BiasOff => ("airspy_set_rf_bias(false)", device.set_rf_bias(false)),
             Self::Packing(packed) => ("airspy_set_packing()", device.set_packing(packed)),
             Self::PrepareRx => {
                 return device.prepare_rx().map(|_| ()).map_err(|err| {
-                    eprintln!("Could not prepare receiver: {err}");
+                    rx_diagnostic!("Could not prepare receiver: {err}");
                 });
             }
             Self::Linearity(gain) => (
@@ -293,14 +301,14 @@ impl CaptureStep {
 // An R2 can retain both AGCs from the last session (#73). Select manual
 // mode even for default gains. Bias power is independent of receiver
 // mode. Honor bias-off before any packing, shutdown or gain failure.
-// Only enable power after all three have succeeded.
+// Bias ON belongs to the capture session, after startup and tuning.
 #[allow(clippy::cast_possible_truncation)] // build_config validates all gain ranges.
 fn configure_receiver(
     config: &Config,
     mut apply: impl FnMut(CaptureStep) -> Result<(), ()>,
 ) -> Result<(), ()> {
     if !config.biast {
-        apply(CaptureStep::Bias(false))?;
+        apply(CaptureStep::BiasOff)?;
     }
     if config.call_set_packing {
         apply(CaptureStep::Packing(config.packing))?;
@@ -317,45 +325,17 @@ fn configure_receiver(
             vga: config.vga_gain as u8,
         }
     };
-    apply(gain)?;
-    if config.biast {
-        apply(CaptureStep::Bias(true))?;
-    }
-    Ok(())
-}
-
-/// The 1 Hz status loop from C `main()`: print the smoothed rate,
-/// and — exactly as C does — flip `do_exit` when the `-n` byte budget
-/// empties (C then reports "User cancel, exiting...", the same as a
-/// signal stop).
-fn stream_loop(device: &Device, shared: &Mutex<RxShared>) {
-    while device.is_streaming() && !DO_EXIT.load(Ordering::SeqCst) {
-        let (average_rate, exhausted) = {
-            let state = lock_shared(shared);
-            (state.tracker.average_rate, state.remaining == Some(0))
-        };
-        eprintln!(
-            "Streaming at {:>5} MSPS",
-            format!("{:.3}", average_rate * 1e-6)
-        );
-        if exhausted {
-            // C: do_exit = true when the -n budget empties (the WAV
-            // size cap uses the same mechanism).
-            DO_EXIT.store(true, Ordering::SeqCst);
-        } else {
-            std::thread::sleep(LOOP_SLEEP);
-        }
-    }
+    apply(gain)
 }
 
 /// The exit summary from C `main()`: cancel/exit message, total time
 /// from the first packet, and the windowed average speed.
 #[allow(clippy::cast_precision_loss)]
-fn print_summary(config: &Config, shared: &Mutex<RxShared>, started: Instant) {
-    if DO_EXIT.load(Ordering::SeqCst) {
-        eprintln!("\nUser cancel, exiting...");
+fn print_summary(config: &Config, shared: &Mutex<RxShared>, started: Instant, show_cancel: bool) {
+    if show_cancel {
+        rx_diagnostic!("\nUser cancel, exiting...");
     } else {
-        eprintln!("\nExiting...");
+        rx_diagnostic!("\nExiting...");
     }
 
     let (total_time, global_average_rate, rate_samples) = {
@@ -366,11 +346,11 @@ fn print_summary(config: &Config, shared: &Mutex<RxShared>, started: Instant) {
             state.tracker.rate_samples,
         )
     };
-    eprintln!("Total time: {total_time:5.4} s");
+    rx_diagnostic!("Total time: {total_time:5.4} s");
     if rate_samples > 0 {
-        eprintln!(
+        rx_diagnostic!(
             "Average speed {:2.4} MSPS {}",
-            global_average_rate * 1e-6 / rate_samples as f32,
+            global_average_rate * RATE_TO_MSPS / rate_samples as f32,
             if config.wav_params.channels == 2 {
                 "IQ"
             } else {
@@ -380,127 +360,26 @@ fn print_summary(config: &Config, shared: &Mutex<RxShared>, started: Instant) {
     }
 }
 
-/// C writes the placeholder header before streaming (fwrite,
-/// unchecked there; a failure here cannot produce a valid capture).
-fn write_wav_placeholder(config: &Config, shared: &Mutex<RxShared>) -> Result<(), ()> {
-    let mut state = lock_shared(shared);
-    if let Some(writer) = state.writer.as_mut()
-        && writer.write_all(&wav_header_placeholder()).is_err()
-    {
-        eprintln!("Failed to open file: {}", config.path);
-        return Err(());
-    }
-    Ok(())
+/// The handler only signals the owner. It must not block on diagnostics
+/// or run USB commands. The termination feature also covers TERM and HUP.
+fn install_signal_handler() -> Result<(), ()> {
+    ctrlc::set_handler(|| DO_EXIT.store(true, Ordering::SeqCst)).map_err(|err| {
+        rx_diagnostic!("Failed to install signal handler: {err}");
+    })
 }
 
-/// C traps INT/ILL/FPE/SEGV/TERM/ABRT; the ctrlc termination feature
-/// covers the catchable INT/TERM (plus HUP), so a SIGTERM still
-/// finalizes the WAV header.
-fn install_signal_handler() {
-    let handler = ctrlc::set_handler(|| {
-        eprintln!("Caught signal, exiting...");
-        DO_EXIT.store(true, Ordering::SeqCst);
-    });
-    if handler.is_err() {
-        eprintln!("Failed to install signal handler");
-    }
-}
-
-/// Failure cleanup once the output (and possibly the stream) exists:
-/// stop, drop the device, and finalize so a `-w` capture keeps a
-/// valid header. Deviation: C exits from these paths leaving the
-/// placeholder header unwritten.
-fn abort_stream(
-    mut device: Device,
-    config: &Config,
-    shared: &Mutex<RxShared>,
-    wav_sample_per_sec: u32,
-) -> i32 {
-    if let Err(err) = device.stop_rx() {
-        print_error("airspy_stop_rx()", &err);
-    }
-    drop(device);
-    finalize_output(config, shared, wav_sample_per_sec);
-    1
-}
-
-/// Open, configure, stream and report the result.
-#[allow(clippy::cast_precision_loss)]
 fn run(config: &Config) -> i32 {
-    let Ok((mut device, wav_sample_per_sec)) = open_configured_device(config) else {
+    let Ok((device, rate)) = open_configured_device(config) else {
         return 1;
     };
-    let Ok(writer) = open_output(config) else {
-        return 1;
-    };
-
-    // The -n byte budget, additionally capped at the RIFF size limit
-    // for WAV output so the finalized header stays representable
-    // (deviation: C wraps its uint32_t sizes past 4 GiB).
-    let limit = config.limit_num_samples.then_some(config.bytes_to_xfer);
-    let remaining = if config.receive_wav {
-        Some(limit.map_or(WAV_MAX_DATA_BYTES, |b| b.min(WAV_MAX_DATA_BYTES)))
-    } else {
-        limit
-    };
-    let shared = Arc::new(Mutex::new(RxShared {
-        writer: Some(writer),
-        tracker: RateTracker::new(wav_sample_per_sec as f32),
-        remaining,
-        buf: Vec::new(),
-        write_failed: false,
-    }));
-
-    if config.receive_wav && write_wav_placeholder(config, &shared).is_err() {
-        return 1;
-    }
-    install_signal_handler();
-
-    let started = Instant::now();
-    let callback_shared = Arc::clone(&shared);
-    let (sample_type, packing) = (config.sample_type, config.packing);
-    if let Err(err) = device.start_rx(move |transfer| {
-        on_transfer(&callback_shared, started, sample_type, packing, &transfer)
-    }) {
-        print_error("airspy_start_rx()", &err);
-        return abort_stream(device, config, &shared, wav_sample_per_sec);
-    }
-
-    // C sets the frequency after starting the stream. On failure C
-    // exits leaving the WAV placeholder header unwritten (an unusable
-    // file); deviation: stop the stream and finalize the output so
-    // whatever was captured stays readable.
-    if let Err(err) = device.set_freq(config.freq_hz) {
-        print_error("airspy_set_freq()", &err);
-        return abort_stream(device, config, &shared, wav_sample_per_sec);
-    }
-
-    eprintln!("Stop with Ctrl-C");
-    std::thread::sleep(LOOP_SLEEP);
-    stream_loop(&device, &shared);
-    let exit_requested = DO_EXIT.load(Ordering::SeqCst);
-    // C's is_streaming stays true after the callback stops the
-    // stream, so its loop always leaves via the budget branch and a
-    // completed -n capture prints "User cancel, exiting...". Our
-    // flag reflects the real stream state, so mirror C's message
-    // path explicitly when the byte budget drove the stop
-    // (hardware-verified against the C tool).
-    if lock_shared(&shared).remaining == Some(0) {
-        DO_EXIT.store(true, Ordering::SeqCst);
-    }
-    print_summary(config, &shared, started);
-
-    if let Err(err) = device.stop_rx() {
-        print_error("airspy_stop_rx()", &err);
-    }
-    drop(device);
-
-    let output_ok = finalize_output(config, &shared, wav_sample_per_sec);
-    // Check after joining the consumer so the final write is accounted for.
-    let remaining = lock_shared(&shared).remaining;
-    let status = capture_status(output_ok, remaining, exit_requested);
-    eprintln!("done");
-    status
+    capture::record(
+        device,
+        config,
+        rate,
+        open_output,
+        install_signal_handler,
+        &DO_EXIT,
+    )
 }
 
 /// Normal stops are a signal, the `-n` limit or the WAV size cap.
@@ -510,7 +389,7 @@ fn capture_status(output_ok: bool, remaining: Option<u64>, exit_requested: bool)
         return 1;
     }
     if !exit_requested && remaining != Some(0) {
-        eprintln!("Capture incomplete: RX stopped unexpectedly");
+        rx_diagnostic!("Capture incomplete: RX stopped unexpectedly");
         return 1;
     }
     0
@@ -526,19 +405,19 @@ fn finalize_output(config: &Config, shared: &Mutex<RxShared>, wav_sample_per_sec
     };
     let mut ok = !write_failed;
     if write_failed {
-        eprintln!("Failed to write file: {}", config.path);
+        rx_diagnostic!("Failed to write file: {}", config.path);
     }
     if let Some(mut writer) = writer
         && writer.flush().is_err()
     {
-        eprintln!("Failed to write file: {}", config.path);
+        rx_diagnostic!("Failed to write file: {}", config.path);
         ok = false;
     }
 
     if config.receive_wav
         && let Err(message) = rewrite_wav_header(config, wav_sample_per_sec)
     {
-        eprintln!("{message}");
+        rx_diagnostic!("{message}");
         ok = false;
     }
     ok
@@ -605,7 +484,7 @@ mod tests {
         assert_eq!(starts, 1);
     }
 
-    fn capture_config(options: &[&str]) -> Config {
+    pub(super) fn capture_config(options: &[&str]) -> Config {
         let args = Args::try_parse_from(
             ["airspy_rx", "-r", "-"]
                 .into_iter()
@@ -772,13 +651,13 @@ mod tests {
 
     #[test]
     fn tuner_selects_manual_defaults_explicit_gains_and_presets() {
-        use CaptureStep::{Bias, Linearity, Manual, PrepareRx, Sensitivity};
+        use CaptureStep::{BiasOff, Linearity, Manual, PrepareRx, Sensitivity};
 
         for (options, expected) in [
             (
                 &[][..],
-                [
-                    Bias(false),
+                vec![
+                    BiasOff,
                     PrepareRx,
                     Manual {
                         lna: 1,
@@ -789,8 +668,8 @@ mod tests {
             ),
             (
                 &["-l", "9", "-m", "6", "-v", "10"][..],
-                [
-                    Bias(false),
+                vec![
+                    BiasOff,
                     PrepareRx,
                     Manual {
                         lna: 9,
@@ -799,11 +678,8 @@ mod tests {
                     },
                 ],
             ),
-            (
-                &["-b", "1", "-g", "14"][..],
-                [PrepareRx, Linearity(14), Bias(true)],
-            ),
-            (&["-h", "11"][..], [Bias(false), PrepareRx, Sensitivity(11)]),
+            (&["-b", "1", "-g", "14"][..], vec![PrepareRx, Linearity(14)]),
+            (&["-h", "11"][..], vec![BiasOff, PrepareRx, Sensitivity(11)]),
         ] {
             let mut settings = Vec::new();
             configure_receiver(&capture_config(options), |setting| {
@@ -817,7 +693,7 @@ mod tests {
 
     #[test]
     fn setup_failure_preserves_bias_off_and_prevents_bias_on() {
-        use CaptureStep::{Bias, Linearity, Packing, PrepareRx};
+        use CaptureStep::{BiasOff, Linearity, Packing, PrepareRx};
 
         for options in [&[][..], &["-b", "0"], &["-b", "1"]] {
             let args = [options, &["-p", "1", "-g", "14"]].concat();
@@ -830,15 +706,14 @@ mod tests {
                 });
                 assert!(result.is_err());
                 assert_eq!(calls.last(), Some(&failed));
-                assert!(!calls.contains(&Bias(true)));
-                assert_eq!(calls.first() == Some(&Bias(false)), !config.biast);
+                assert_eq!(calls.first() == Some(&BiasOff), !config.biast);
             }
         }
     }
 
     #[test]
     fn default_packing_retry_follows_bias_off_and_precedes_bias_on() {
-        use CaptureStep::{Bias, PrepareRx};
+        use CaptureStep::{BiasOff, PrepareRx};
 
         for options in [&[][..], &["-b", "0"], &["-b", "1"]] {
             let config = capture_config(options);
@@ -851,7 +726,7 @@ mod tests {
             if config.biast {
                 assert_eq!(calls, [PrepareRx]);
             } else {
-                assert_eq!(calls, [Bias(false), PrepareRx]);
+                assert_eq!(calls, [BiasOff, PrepareRx]);
             }
         }
     }

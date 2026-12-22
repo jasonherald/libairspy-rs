@@ -116,6 +116,25 @@ Use a new capture filename with `airspy_rx -r`. The tool can still
 truncate an existing file before RX startup or tuning fails
 ([#162](https://github.com/jasonherald/libairspy-rs/issues/162)).
 
+### Bias power during capture
+
+On the development branch, `airspy_rx -b 1` enables the bias tee only
+after opening the output, flushing any WAV header, installing signal
+handling, starting RX and tuning. The default `-b 0` still requests OFF
+during receiver setup.
+
+Once the tool attempts ON, it requests OFF on completion, Ctrl-C,
+handled termination signals and errors, including a broken pipe or
+an unconfirmed ON. If OFF fails, the tool reports an error, retries
+after stopping RX and exits with status 1 even if the retry succeeds.
+**Power may remain on** if the retry fails or the process is forcibly
+killed. Applications using the library still control power explicitly
+with `Device::set_rf_bias`.
+
+Callbacks observed during setup do not consume the sample limit. Samples
+already queued in the receiver can still predate the tune
+([#109](https://github.com/jasonherald/libairspy-rs/issues/109)).
+
 ## Building
 
 The minimum supported Rust version is 1.95. For development, rustup uses

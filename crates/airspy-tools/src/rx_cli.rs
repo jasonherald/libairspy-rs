@@ -19,6 +19,16 @@ use crate::wav::{WavParams, wav_filename};
 /// `AIRSPY_RX_VERSION` in `airspy_rx.c`.
 pub const AIRSPY_RX_VERSION: &str = "1.0.5 23 April 2016";
 
+/// Best-effort RX diagnostics. A broken stderr must never interrupt power
+/// cleanup or WAV finalization. Only capture and cleanup determine status.
+#[macro_export]
+macro_rules! rx_diagnostic {
+    ($($arg:tt)*) => {{
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stderr(), $($arg)*);
+    }};
+}
+
 // Reject impossible indices before opening the radio. A literal
 // rate may match the device table even if it cannot be sent as kHz.
 fn parse_sample_rate(input: &str) -> Result<u32, &'static str> {
@@ -68,7 +78,7 @@ pub struct Args {
     #[arg(short = 't', value_name = "sample_type", value_parser = parse_u32)]
     pub sample_type: Option<u32>,
 
-    /// Set Bias Tee: 1=enabled, 0=disabled
+    /// Bias tee power (1=during capture only, 0=off by default)
     #[arg(short = 'b', value_name = "biast", value_parser = parse_u32)]
     pub biast: Option<u32>,
 
@@ -109,33 +119,39 @@ pub struct Args {
 /// The `usage()` text from `airspy_rx.c`, printed after argument
 /// errors.
 pub fn usage() {
-    eprintln!("airspy_rx v{AIRSPY_RX_VERSION}");
-    eprintln!("Usage:");
-    eprintln!("-r <filename>: Receive data into file");
-    eprintln!("-w Receive data into file with WAV header and automatic name");
-    eprintln!(" This is for SDR# compatibility and may not work with other software");
-    eprintln!("[-s serial_number_64bits]: Open device with specified 64bits serial number");
-    eprintln!("[-p packing]: Set packing for samples, ");
-    eprintln!(" 1=enabled(12bits packed), 0=disabled(default 16bits not packed)");
-    eprintln!(
+    rx_diagnostic!("airspy_rx v{AIRSPY_RX_VERSION}");
+    rx_diagnostic!("Usage:");
+    rx_diagnostic!("-r <filename>: Receive data into file");
+    rx_diagnostic!("-w Receive data into file with WAV header and automatic name");
+    rx_diagnostic!(" This is for SDR# compatibility and may not work with other software");
+    rx_diagnostic!("[-s serial_number_64bits]: Open device with specified 64bits serial number");
+    rx_diagnostic!("[-p packing]: Set packing for samples, ");
+    rx_diagnostic!(" 1=enabled(12bits packed), 0=disabled(default 16bits not packed)");
+    rx_diagnostic!(
         "[-f frequency_MHz]: Set frequency in MHz between [{}, {}] (default {}MHz)",
         FREQ_HZ_MIN / FREQ_ONE_MHZ,
         FREQ_HZ_MAX / FREQ_ONE_MHZ,
         DEFAULT_FREQ_HZ / FREQ_ONE_MHZ
     );
-    eprintln!("[-a sample_rate]: Set a table index (0-63) or output Hz (at least 1000000)");
-    eprintln!("[-t sample_type]: Set sample type, ");
-    eprintln!(
+    rx_diagnostic!("[-a sample_rate]: Set a table index (0-63) or output Hz (at least 1000000)");
+    rx_diagnostic!("[-t sample_type]: Set sample type, ");
+    rx_diagnostic!(
         " 0=FLOAT32_IQ, 1=FLOAT32_REAL, 2=INT16_IQ(default), 3=INT16_REAL, 4=U16_REAL, 5=RAW"
     );
-    eprintln!("[-b biast]: Set Bias Tee, 1=enabled, 0=disabled(default)");
-    eprintln!("[-v vga_gain]: Set VGA/IF gain, 0-{VGA_GAIN_MAX} (default {DEFAULT_VGA_IF_GAIN})");
-    eprintln!("[-m mixer_gain]: Set Mixer gain, 0-{MIXER_GAIN_MAX} (default {DEFAULT_MIXER_GAIN})");
-    eprintln!("[-l lna_gain]: Set LNA gain, 0-{LNA_GAIN_MAX} (default {DEFAULT_LNA_GAIN})");
-    eprintln!("[-g linearity_gain]: Set linearity simplified gain, 0-{LINEARITY_GAIN_MAX}");
-    eprintln!("[-h sensivity_gain]: Set sensitivity simplified gain, 0-{SENSITIVITY_GAIN_MAX}");
-    eprintln!("[-n num_samples]: Number of samples to transfer (default is unlimited)");
-    eprintln!("[-d]: Verbose mode");
+    rx_diagnostic!("[-b biast]: Bias tee power, 1=during capture only, 0=off (default)");
+    rx_diagnostic!(
+        "[-v vga_gain]: Set VGA/IF gain, 0-{VGA_GAIN_MAX} (default {DEFAULT_VGA_IF_GAIN})"
+    );
+    rx_diagnostic!(
+        "[-m mixer_gain]: Set Mixer gain, 0-{MIXER_GAIN_MAX} (default {DEFAULT_MIXER_GAIN})"
+    );
+    rx_diagnostic!("[-l lna_gain]: Set LNA gain, 0-{LNA_GAIN_MAX} (default {DEFAULT_LNA_GAIN})");
+    rx_diagnostic!("[-g linearity_gain]: Set linearity simplified gain, 0-{LINEARITY_GAIN_MAX}");
+    rx_diagnostic!(
+        "[-h sensivity_gain]: Set sensitivity simplified gain, 0-{SENSITIVITY_GAIN_MAX}"
+    );
+    rx_diagnostic!("[-n num_samples]: Number of samples to transfer (default is unlimited)");
+    rx_diagnostic!("[-d]: Verbose mode");
 }
 
 /// The validated capture parameters, C's checked globals after the
@@ -334,36 +350,36 @@ pub fn build_config(args: &Args, date_time: &str) -> Result<Config, String> {
 
 /// The `if (verbose)` argument dump in `airspy_rx.c` `main()`.
 pub fn print_verbose(config: &Config) {
-    eprintln!("airspy_rx v{AIRSPY_RX_VERSION}");
+    rx_diagnostic!("airspy_rx v{AIRSPY_RX_VERSION}");
     if let Some(serial) = config.serial_number {
-        eprintln!(
+        rx_diagnostic!(
             "serial_number_64bits -s 0x{:08X}{:08X}",
             (serial >> 32) as u32,
             (serial & 0xFFFF_FFFF) as u32
         );
     }
-    eprintln!("packing -p {}", u32::from(config.packing));
-    eprintln!(
+    rx_diagnostic!("packing -p {}", u32::from(config.packing));
+    rx_diagnostic!(
         "frequency_MHz -f {:.6}MHz ({}Hz)",
         f64::from(config.freq_hz) / f64::from(FREQ_ONE_MHZ),
         config.freq_hz
     );
-    eprintln!("sample_type -t {}", config.sample_type as u8);
-    eprintln!("biast -b {}", u32::from(config.biast));
+    rx_diagnostic!("sample_type -t {}", config.sample_type as u8);
+    rx_diagnostic!("biast -b {}", u32::from(config.biast));
     if config.linearity_gain.is_none() && config.sensitivity_gain.is_none() {
-        eprintln!("vga_gain -v {}", config.vga_gain);
-        eprintln!("mixer_gain -m {}", config.mixer_gain);
-        eprintln!("lna_gain -l {}", config.lna_gain);
+        rx_diagnostic!("vga_gain -v {}", config.vga_gain);
+        rx_diagnostic!("mixer_gain -m {}", config.mixer_gain);
+        rx_diagnostic!("lna_gain -l {}", config.lna_gain);
     } else {
         if let Some(g) = config.linearity_gain {
-            eprintln!("linearity_gain -g {g}");
+            rx_diagnostic!("linearity_gain -g {g}");
         }
         if let Some(g) = config.sensitivity_gain {
-            eprintln!("sensitivity_gain -h {g}");
+            rx_diagnostic!("sensitivity_gain -h {g}");
         }
     }
     if config.limit_num_samples {
-        eprintln!(
+        rx_diagnostic!(
             "num_samples -n {} ({}M)",
             config.samples_to_xfer,
             config.samples_to_xfer / u64::from(FREQ_ONE_MHZ)

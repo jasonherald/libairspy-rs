@@ -1,0 +1,240 @@
+//! Ownership of RX and bias power in the capture tool. The library
+//! leaves bias control entirely to the application.
+
+use std::io::Write;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+use airspy_tools::rx_diagnostic;
+use airspy_tools::wav::WAV_MAX_DATA_BYTES;
+use libairspy_rs::{Device, Error};
+
+use super::{
+    Config, LOOP_SLEEP, RATE_TO_MSPS, RateTracker, RxShared, Transfer, capture_status,
+    finalize_output, lock_shared, on_transfer, print_error, print_summary, wav_header_placeholder,
+};
+
+pub(super) trait Radio {
+    fn start(
+        &mut self,
+        callback: impl FnMut(Transfer<'_>) -> bool + Send + 'static,
+    ) -> Result<(), Error>;
+    fn tune(&mut self, hz: u32) -> Result<(), Error>;
+    fn bias(&mut self, enabled: bool) -> Result<(), Error>;
+    fn streaming(&mut self) -> bool;
+    fn stop(&mut self) -> Result<(), Error>;
+}
+
+impl Radio for Device {
+    fn start(
+        &mut self,
+        callback: impl FnMut(Transfer<'_>) -> bool + Send + 'static,
+    ) -> Result<(), Error> {
+        self.start_rx(callback)
+    }
+
+    fn tune(&mut self, hz: u32) -> Result<(), Error> {
+        self.set_freq(hz)
+    }
+
+    fn bias(&mut self, enabled: bool) -> Result<(), Error> {
+        self.set_rf_bias(enabled)
+    }
+
+    fn streaming(&mut self) -> bool {
+        self.is_streaming()
+    }
+
+    fn stop(&mut self) -> Result<(), Error> {
+        self.stop_rx()
+    }
+}
+
+struct Session<R: Radio> {
+    radio: R,
+    accepting: Arc<AtomicBool>,
+    bias_pending: bool,
+}
+
+impl<R: Radio> Session<R> {
+    fn start(
+        &mut self,
+        config: &Config,
+        shared: Arc<Mutex<RxShared>>,
+        started: Instant,
+        interrupted: &AtomicBool,
+    ) -> Result<(), ()> {
+        let (sample_type, packing) = (config.sample_type, config.packing);
+        let accepting = Arc::clone(&self.accepting);
+        self.radio
+            .start(move |transfer| {
+                // Keep RX running without writing or counting callbacks during
+                // setup. This gate makes no guarantee about hardware settling.
+                !accepting.load(Ordering::Acquire)
+                    || on_transfer(&shared, started, sample_type, packing, &transfer)
+            })
+            .map_err(|err| print_error("airspy_start_rx()", &err))?;
+
+        // As in airspy_rx.c, the receiver must be running for tuning.
+        if interrupted.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        self.radio
+            .tune(config.freq_hz)
+            .map_err(|err| print_error("airspy_set_freq()", &err))?;
+        if interrupted.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        if !self.radio.streaming() {
+            rx_diagnostic!("RX stopped during setup");
+            return Err(());
+        }
+        if config.biast && !interrupted.load(Ordering::SeqCst) {
+            // A failed status stage does not prove that the GPIO stayed off.
+            self.bias_pending = true;
+            self.radio
+                .bias(true)
+                .map_err(|err| print_error("airspy_set_rf_bias(true)", &err))?;
+        }
+        if !interrupted.load(Ordering::SeqCst) {
+            self.accepting.store(true, Ordering::Release);
+        }
+        Ok(())
+    }
+
+    fn shutdown(&mut self) -> bool {
+        self.accepting.store(false, Ordering::Release);
+        // Request OFF before stop_rx can block joining an output callback.
+        // A failed OFF must not skip the join, or vice versa.
+        let bias = self.disable_bias();
+        let stop = self.radio.stop();
+        if let Err(err) = &bias {
+            print_error("airspy_set_rf_bias(false)", err);
+        }
+        if let Err(err) = &stop {
+            print_error("airspy_stop_rx()", err);
+        }
+        bias.is_ok() && stop.is_ok()
+    }
+
+    fn disable_bias(&mut self) -> Result<(), Error> {
+        if self.bias_pending {
+            self.radio.bias(false)?;
+            self.bias_pending = false;
+        }
+        Ok(())
+    }
+}
+
+impl<R: Radio> Drop for Session<R> {
+    fn drop(&mut self) {
+        // Retry an unconfirmed OFF after receiver shutdown. Also cover
+        // unwinding while powered. Never panic on a broken diagnostic pipe.
+        if let Err(err) = self.disable_bias() {
+            rx_diagnostic!("Bias power may still be enabled: {err}");
+        }
+    }
+}
+
+fn stream_loop(radio: &mut impl Radio, shared: &Mutex<RxShared>, interrupted: &AtomicBool) {
+    rx_diagnostic!("Stop with Ctrl-C");
+    while !interrupted.load(Ordering::SeqCst) && radio.streaming() {
+        // A callback may hold this lock across a blocking write. Skip a
+        // progress update rather than delaying the bias OFF request.
+        if let Ok(state) = shared.try_lock() {
+            let rate = state.tracker.average_rate * RATE_TO_MSPS;
+            drop(state);
+            rx_diagnostic!("Streaming at {rate:>5.3} MSPS");
+        }
+        std::thread::sleep(LOOP_SLEEP);
+    }
+}
+
+#[allow(clippy::cast_precision_loss)]
+fn prepare_output(
+    config: &Config,
+    mut writer: Box<dyn Write + Send>,
+    rate: u32,
+) -> Result<RxShared, ()> {
+    // Flush the placeholder through the buffer before applying power.
+    if config.receive_wav {
+        writer
+            .write_all(&wav_header_placeholder())
+            .and_then(|()| writer.flush())
+            .map_err(|err| {
+                rx_diagnostic!("Failed to write WAV header to {}: {err}", config.path);
+            })?;
+    }
+    let limit = config.limit_num_samples.then_some(config.bytes_to_xfer);
+    let remaining = if config.receive_wav {
+        Some(limit.map_or(WAV_MAX_DATA_BYTES, |b| b.min(WAV_MAX_DATA_BYTES)))
+    } else {
+        limit
+    };
+    Ok(RxShared {
+        writer: Some(writer),
+        tracker: RateTracker::new(rate as f32),
+        remaining,
+        buf: Vec::new(),
+        write_failed: false,
+    })
+}
+
+pub(super) fn record(
+    radio: impl Radio,
+    config: &Config,
+    rate: u32,
+    open: impl FnOnce(&Config) -> Result<Box<dyn Write + Send>, ()>,
+    install_handler: impl FnOnce() -> Result<(), ()>,
+    interrupted: &AtomicBool,
+) -> i32 {
+    // Opening a FIFO can block waiting for a reader. Leave the default
+    // signal dispositions in place until output setup returns. Our handler
+    // only sets a flag and cannot cancel a blocking open.
+    let Ok(output) = open(config).and_then(|writer| prepare_output(config, writer, rate)) else {
+        return 1;
+    };
+    let shared = Arc::new(Mutex::new(output));
+    if install_handler().is_err() {
+        // Replace the WAV placeholder with a valid empty header.
+        finalize_output(config, &shared, rate);
+        return 1;
+    }
+    let mut session = Session {
+        radio,
+        accepting: Arc::default(),
+        bias_pending: false,
+    };
+    let started = Instant::now();
+    let setup = if interrupted.load(Ordering::SeqCst) {
+        Ok(())
+    } else {
+        session.start(config, Arc::clone(&shared), started, interrupted)
+    };
+    if setup.is_ok() && !interrupted.load(Ordering::SeqCst) {
+        stream_loop(&mut session.radio, &shared, interrupted);
+    }
+
+    // A signal during teardown must not hide an unexpected stream end.
+    let cancelled = interrupted.load(Ordering::SeqCst);
+    let stopped = session.shutdown();
+    drop(session);
+    let output_ok = finalize_output(config, &shared, rate);
+    if setup.is_err() {
+        return 1;
+    }
+    let remaining = lock_shared(&shared).remaining;
+    let ok = stopped && output_ok;
+    // C prints "User cancel" on budget exhaustion too. Preserve the text
+    // without treating a completed budget as a signal for the exit status.
+    let show_cancel = cancelled || (ok && remaining == Some(0));
+    print_summary(config, &shared, started, show_cancel);
+    let status = capture_status(ok, remaining, cancelled);
+    rx_diagnostic!("done");
+    status
+}
+
+#[cfg(test)]
+#[path = "capture/tests.rs"]
+mod tests;

@@ -36,6 +36,15 @@ by crates.io publishes of `libairspy-rs`.
   bias power. Decimal, hexadecimal and binary input remain supported
   ([#107](https://github.com/jasonherald/libairspy-rs/issues/107)).
 
+### Capture bias power
+
+- `airspy_rx -b 1` now waits for output setup, signal handling, RX startup
+  and tuning before enabling bias. It requests OFF after every ON attempt,
+  including on normal completion, interruption, a broken pipe or an error.
+  A broken pipe, failed OFF or failed RX shutdown returns status 1.
+  Library callers retain explicit control of bias power
+  ([#108](https://github.com/jasonherald/libairspy-rs/issues/108)).
+
 ## [0.4.0] - 2026-12-19
 
 ### Breaking changes and migration from 0.3.x
