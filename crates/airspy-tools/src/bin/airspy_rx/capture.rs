@@ -7,7 +7,6 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use airspy_tools::rx_diagnostic;
-use airspy_tools::wav::WAV_MAX_DATA_BYTES;
 use libairspy_rs::stream::MAX_RX_BACKLOG_BLOCKS;
 use libairspy_rs::{Device, Error};
 
@@ -200,7 +199,8 @@ fn prepare_output(
     }
     let limit = config.limit_num_samples.then_some(config.bytes_to_xfer);
     let remaining = if config.receive_wav {
-        Some(limit.map_or(WAV_MAX_DATA_BYTES, |b| b.min(WAV_MAX_DATA_BYTES)))
+        let cap = config.wav_params.max_data_bytes();
+        Some(limit.unwrap_or(cap).min(cap))
     } else {
         limit
     };

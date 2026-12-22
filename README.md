@@ -150,7 +150,10 @@ an existing file or FIFO only if it belongs to you or the directory owner.
   `-r - > file` cannot protect a previous recording.
 
 This applies to `-r` only. Automatic WAV output (`-w`) writes a header
-during setup and can leave an empty WAV on failure.
+during setup and can leave an empty WAV on failure. After a write error,
+`airspy_rx` returns status 1 and finalizes the header only if the file
+contains the full header and a whole number of sample frames. It leaves
+an incomplete header or partial frame untouched.
 
 ### Tuning and the first recorded samples
 
@@ -233,7 +236,9 @@ Since 0.4.1, `airspy_rx -n` reports the maximum sample
 count for the selected output format if the requested number of bytes
 exceeds `u64::MAX`. The default 16-bit IQ format uses four bytes per
 pair. WAV mode checks the requested length before applying its smaller
-file size cap. Omit `-n` for unlimited samples, subject to that cap.
+file size cap. It stops at the last complete frame that fits below
+4 GiB, including the 44-byte header. For IQ, one frame is an I/Q pair.
+Omit `-n` for unlimited samples, subject to that cap.
 An explicit `-n 0` requests zero sample bytes.
 
 For packed RAW output (`-t 5 -p 1`), use a multiple of eight with `-n`.

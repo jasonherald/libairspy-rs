@@ -6,7 +6,8 @@ use libairspy_rs::commands::SampleType;
 
 /// `sizeof(t_wav_file_hdr)` — 12-byte RIFF header + 24-byte format
 /// chunk + 8-byte data-chunk header, no padding.
-pub const WAV_HEADER_LEN: usize = 44;
+pub const WAV_HEADER_LEN: usize = WAV_HEADER_BYTES as usize;
+const WAV_HEADER_BYTES: u32 = 44;
 
 /// `wFormatTag` for integer PCM — the "1=PCM8/16" comment on
 /// `t_FormatChunk` in `airspy_rx.c`.
@@ -49,22 +50,20 @@ const DATA_ID_OFFSET: usize = 36;
 /// `t_DataChunk.chunkSize`.
 const DATA_SIZE_OFFSET: usize = 40;
 
-/// The most data bytes a classic RIFF/WAV file can carry: the 32-bit
-/// size fields cap the whole file at `u32::MAX` bytes, header
-/// included. C wraps its `uint32_t` `ftell` position past 4 GiB and
-/// writes corrupt size fields; deviation: `-w` captures stop at this
-/// budget so the finalized header is always representable.
-pub const WAV_MAX_DATA_BYTES: u64 = u32::MAX as u64 - WAV_HEADER_LEN as u64;
+// Deviation from airspy_rx.c: keep the entire file position within
+// u32 instead of wrapping ftell at 4 GiB. This ceiling includes space
+// for a partial frame, so only use it through WavParams::max_data_bytes.
+const WAV_MAX_DATA_BYTES: u64 = u32::MAX as u64 - WAV_HEADER_BYTES as u64;
 
 /// The WAV format-chunk fields selected by `-t` in `airspy_rx.c` `main()`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WavParams {
     /// `wFormatTag`: 1 = PCM, 3 = IEEE float.
-    pub format_tag: u16,
+    format_tag: u16,
     /// `wChannels`: 2 for IQ, 1 for real/raw.
-    pub channels: u16,
+    channels: u16,
     /// `wBitsPerSample`.
-    pub bits_per_sample: u16,
+    bits_per_sample: u16,
 }
 
 impl WavParams {
@@ -101,6 +100,11 @@ impl WavParams {
         }
     }
 
+    /// Number of channels in one frame (two for IQ, one for real or RAW).
+    pub fn channels(&self) -> u16 {
+        self.channels
+    }
+
     /// `wav_nb_byte_per_sample` (`wBitsPerSample / 8`).
     pub fn bytes_per_sample(&self) -> u16 {
         self.bits_per_sample / 8
@@ -108,7 +112,13 @@ impl WavParams {
 
     /// `wBlockAlign` (`wChannels * wBitsPerSample / 8`).
     pub fn block_align(&self) -> u16 {
-        self.channels * (self.bits_per_sample / 8)
+        self.channels * self.bytes_per_sample()
+    }
+
+    /// Largest whole-frame payload below the 4 GiB file limit.
+    pub fn max_data_bytes(&self) -> u64 {
+        let frame = u64::from(self.block_align());
+        WAV_MAX_DATA_BYTES - WAV_MAX_DATA_BYTES % frame
     }
 }
 
@@ -133,30 +143,42 @@ pub fn wav_header_placeholder() -> [u8; WAV_HEADER_LEN] {
 /// wav_nb_byte_per_sample`, dropping the channel count — half the
 /// true byte rate for 2-channel IQ captures. The WAV spec value is
 /// `dwSamplesPerSec * wBlockAlign`, written here.
+///
+/// # Errors
+///
+/// Reject an incomplete header, partial frame, or a file position or
+/// byte rate that cannot be represented in 32 bits.
 pub fn wav_header_finalized(
-    file_pos: u32,
+    file_len: u64,
     params: &WavParams,
     samples_per_sec: u32,
-) -> [u8; WAV_HEADER_LEN] {
+) -> Result<[u8; WAV_HEADER_LEN], &'static str> {
+    let file_pos = u32::try_from(file_len).map_err(|_| "file exceeds the 4 GiB WAV size limit")?;
+    let data_len = file_pos
+        .checked_sub(WAV_HEADER_BYTES)
+        .ok_or("incomplete WAV header")?;
+    let block_align = params.block_align();
+    if !data_len.is_multiple_of(u32::from(block_align)) {
+        return Err("WAV data ends partway through a sample frame");
+    }
+    let avg_bytes_per_sec = samples_per_sec
+        .checked_mul(u32::from(block_align))
+        .ok_or("WAV byte rate exceeds 32 bits")?;
+
     let mut bytes = wav_header_placeholder();
-    let riff_size = file_pos.wrapping_sub(RIFF_SIZE_EXCLUDED);
+    let riff_size = file_pos - RIFF_SIZE_EXCLUDED;
     bytes[RIFF_SIZE_OFFSET..RIFF_TYPE_OFFSET].copy_from_slice(&riff_size.to_le_bytes());
     bytes[FORMAT_TAG_OFFSET..CHANNELS_OFFSET].copy_from_slice(&params.format_tag.to_le_bytes());
     bytes[CHANNELS_OFFSET..SAMPLES_PER_SEC_OFFSET].copy_from_slice(&params.channels.to_le_bytes());
     bytes[SAMPLES_PER_SEC_OFFSET..AVG_BYTES_PER_SEC_OFFSET]
         .copy_from_slice(&samples_per_sec.to_le_bytes());
-    let avg_bytes_per_sec = samples_per_sec.wrapping_mul(u32::from(params.block_align()));
     bytes[AVG_BYTES_PER_SEC_OFFSET..BLOCK_ALIGN_OFFSET]
         .copy_from_slice(&avg_bytes_per_sec.to_le_bytes());
-    bytes[BLOCK_ALIGN_OFFSET..BITS_PER_SAMPLE_OFFSET]
-        .copy_from_slice(&params.block_align().to_le_bytes());
+    bytes[BLOCK_ALIGN_OFFSET..BITS_PER_SAMPLE_OFFSET].copy_from_slice(&block_align.to_le_bytes());
     bytes[BITS_PER_SAMPLE_OFFSET..DATA_ID_OFFSET]
         .copy_from_slice(&params.bits_per_sample.to_le_bytes());
-    // WAV_HEADER_LEN is 44; the cast cannot truncate.
-    #[allow(clippy::cast_possible_truncation)]
-    let data_len = file_pos.wrapping_sub(WAV_HEADER_LEN as u32);
     bytes[DATA_SIZE_OFFSET..WAV_HEADER_LEN].copy_from_slice(&data_len.to_le_bytes());
-    bytes
+    Ok(bytes)
 }
 
 /// Match `airspy_rx.c`'s `strftime` on local time, even though the
@@ -216,19 +238,61 @@ mod tests {
         assert_eq!((raw.channels, raw.bits_per_sample), (1, 12));
     }
 
+    // Independent widths and payload limits for each -w format. The
+    // 44-byte header counts toward the u32 file position limit.
+    const FORMATS: [(SampleType, u16, u32); 5] = [
+        (SampleType::Float32Iq, 8, 4_294_967_248),
+        (SampleType::Float32Real, 4, 4_294_967_248),
+        (SampleType::Int16Iq, 4, 4_294_967_248),
+        (SampleType::Int16Real, 2, 4_294_967_250),
+        (SampleType::Uint16Real, 2, 4_294_967_250),
+    ];
+
     #[test]
-    fn wav_data_budget_keeps_sizes_representable() {
-        // A maximal capture finalizes to file_pos = u32::MAX with
-        // in-range RIFF and data sizes.
-        assert_eq!(
-            WAV_MAX_DATA_BYTES + WAV_HEADER_LEN as u64,
-            u64::from(u32::MAX)
-        );
-        let params = WavParams::for_sample_type(SampleType::Int16Iq);
-        #[allow(clippy::cast_possible_truncation)]
-        let bytes = wav_header_finalized(u32::MAX, &params, 2_500_000);
-        assert_eq!(bytes[4..8], (u32::MAX - 8).to_le_bytes());
-        assert_eq!(bytes[40..44], (u32::MAX - 44).to_le_bytes());
+    fn wav_size_fields_cover_only_complete_frames_within_the_file_limit() {
+        let header_len = u64::from(WAV_HEADER_BYTES);
+        for (kind, width, cap) in FORMATS {
+            let params = WavParams::for_sample_type(kind);
+            assert_eq!(params.max_data_bytes(), u64::from(cap));
+            let finalize = |len| wav_header_finalized(len, &params, 2_500_000);
+            for data in [0, u32::from(width), cap - u32::from(width), cap] {
+                let header = finalize(header_len + u64::from(data)).expect("complete frames");
+                let riff = WAV_HEADER_BYTES - RIFF_SIZE_EXCLUDED + data;
+                assert_eq!(
+                    header[RIFF_SIZE_OFFSET..RIFF_TYPE_OFFSET],
+                    riff.to_le_bytes()
+                );
+                assert_eq!(
+                    header[BLOCK_ALIGN_OFFSET..BITS_PER_SAMPLE_OFFSET],
+                    width.to_le_bytes()
+                );
+                assert_eq!(header[DATA_SIZE_OFFSET..], data.to_le_bytes());
+            }
+            let full = header_len + u64::from(cap);
+            assert!(finalize(full + u64::from(width)).is_err());
+            for len in (0..header_len).chain([u64::from(u32::MAX), u64::MAX]) {
+                assert!(finalize(len).is_err(), "{kind:?}, {len} bytes");
+            }
+            for partial in 1..u64::from(width) {
+                assert!(finalize(header_len + partial).is_err());
+                assert!(finalize(full - partial).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn wav_byte_rate_cannot_wrap() {
+        let header_len = u64::from(WAV_HEADER_BYTES);
+        for (kind, width, _) in FORMATS {
+            let params = WavParams::for_sample_type(kind);
+            let max_rate = u32::MAX / u32::from(width);
+            let header = wav_header_finalized(header_len, &params, max_rate).expect("largest rate");
+            assert_eq!(
+                header[AVG_BYTES_PER_SEC_OFFSET..BLOCK_ALIGN_OFFSET],
+                (max_rate * u32::from(width)).to_le_bytes()
+            );
+            assert!(wav_header_finalized(header_len, &params, max_rate + 1).is_err());
+        }
     }
 
     #[test]
@@ -253,7 +317,7 @@ mod tests {
         // file_pos - 8, data chunkSize = file_pos - sizeof(header),
         // fmt fields from the -t selection.
         let params = WavParams::for_sample_type(SampleType::Int16Iq);
-        let bytes = wav_header_finalized(10_044, &params, 2_500_000);
+        let bytes = wav_header_finalized(10_044, &params, 2_500_000).expect("complete IQ");
         assert_eq!(bytes[4..8], 10_036u32.to_le_bytes());
         assert_eq!(bytes[20..22], 1u16.to_le_bytes()); // wFormatTag
         assert_eq!(bytes[22..24], 2u16.to_le_bytes()); // wChannels

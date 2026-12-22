@@ -9,6 +9,14 @@ by crates.io publishes of `libairspy-rs`.
 
 ## [Unreleased]
 
+### Fixed
+
+- `airspy_rx -w` stops at the last complete sample frame below 4 GiB.
+  Finalization checks the actual file size and byte rate before rewriting
+  the header. An incomplete header or partial frame leaves the file
+  unchanged and returns status 1
+  ([#112](https://github.com/jasonherald/libairspy-rs/issues/112)).
+
 ## [0.4.1] - 2026-12-22
 
 Applications using `libairspy-rs = "0.4.0"` can update their lockfile
