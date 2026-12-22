@@ -57,9 +57,9 @@ pub fn parse_u32(s: &str) -> Result<u32, ParseU64Error> {
 /// die — Rust ignores SIGPIPE by default, which turned
 /// `airspy_si5351c -r | head` into a "failed printing to stdout:
 /// Broken pipe" panic. On non-Unix targets (no SIGPIPE semantics)
-/// this is a no-op. Call before starting any threads. Flash writes
-/// deliberately retain Rust's ignored SIGPIPE so the plan can fail
-/// cleanly and a closed pipe cannot kill a write in progress.
+/// this is a no-op. Call before starting any threads. Flash writes and
+/// RX captures retain Rust's ignored SIGPIPE so a broken pipe cannot
+/// interrupt a flash write or bypass bias power cleanup.
 pub fn reset_sigpipe() {
     // SAFETY: signal(SIGPIPE, SIG_DFL) only restores the process
     // default disposition; it takes no user handler and runs before
