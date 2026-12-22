@@ -1,5 +1,5 @@
 use super::*;
-use crate::flash_cli::fake::{FakeFlash, Fault, PAGE, SECTOR, image};
+use crate::flash_cli::fake::{FakeFlash, FakeHandle, Fault, PAGE, SECTOR, image};
 use libairspy_rs::Error;
 
 const SERIAL: u64 = 0x1234_5678_90AB_CDEF;
@@ -14,13 +14,14 @@ fn assert_rejected(address: u32, size: u64, input: impl Read) {
         None,
         |_| {
             opens += 1;
-            Ok((&mut flash, SERIAL))
+            Ok((flash.open(), SERIAL))
         },
         &mut Vec::new(),
         || Ok(()),
     );
     assert!(result.is_err());
     assert_eq!(opens, 0);
+    assert_eq!(flash.releases, 0);
     assert_eq!(flash.erases, 0);
     assert_eq!(flash.writes, []);
 }
@@ -52,7 +53,7 @@ fn parsed_write_options_reach_the_plan_before_open() {
                 if requested != Some(SERIAL) {
                     return Err(SelectionError::NoMatch);
                 }
-                Ok((&mut flash, SERIAL))
+                Ok((flash.open(), SERIAL))
             },
             &mut Vec::new(),
             || Ok(()),
@@ -65,6 +66,7 @@ fn parsed_write_options_reach_the_plan_before_open() {
     assert!(wrong_board.is_err());
     valid.expect("replace firmware");
     assert_eq!(opens, 2);
+    assert_eq!(flash.releases, 1);
     assert_eq!(flash.erases, 1);
     assert_eq!(&flash.memory[..512], data.as_slice());
 }
@@ -82,7 +84,7 @@ fn reject_missing_and_non_regular_inputs_before_open() {
             &matches,
             |_| {
                 opened = true;
-                Ok((&mut flash, SERIAL))
+                Ok((flash.open(), SERIAL))
             },
             &mut Vec::new(),
             || Ok(()),
@@ -166,7 +168,7 @@ fn target_selection_errors_stop_before_firmware_erase() {
         },
     ] {
         let mut output = Vec::new();
-        let result = update::<&mut FakeFlash>(
+        let result = update::<FakeHandle<'_>>(
             0,
             512,
             image(512).as_slice(),
@@ -200,11 +202,13 @@ fn failure_to_flush_plan_prevents_erase() {
         512,
         image(512).as_slice(),
         None,
-        |_| Ok((&mut flash, SERIAL)),
+        |_| Ok((flash.open(), SERIAL)),
         &mut BrokenOutput,
         || Ok(()),
     );
     assert!(result.is_err());
+    assert_eq!(flash.releases, 1);
+    assert_eq!(flash.off_attempts, 0);
     assert_eq!(flash.erases, 0);
     assert_eq!(flash.writes, []);
 }
@@ -221,7 +225,7 @@ fn release_sized_image_programs_exact_pages_and_leaves_erased_tail() {
         21_556,
         data.as_slice(),
         Some(SERIAL),
-        |_| Ok((&mut flash, SERIAL)),
+        |_| Ok((flash.open(), SERIAL)),
         &mut output,
         || Ok(()),
     )
@@ -250,7 +254,7 @@ fn sector_sized_image_ends_at_last_byte_of_sector_zero() {
         65_536,
         data.as_slice(),
         None,
-        |_| Ok((&mut flash, SERIAL)),
+        |_| Ok((flash.open(), SERIAL)),
         &mut output,
         || Ok(()),
     )
@@ -279,7 +283,7 @@ fn erase_failure_blocks_programming_and_failed_page_stops_the_update() {
             768,
             data.as_slice(),
             None,
-            |_| Ok((&mut flash, SERIAL)),
+            |_| Ok((flash.open(), SERIAL)),
             &mut Vec::new(),
             || Ok(()),
         )
@@ -295,11 +299,12 @@ fn erase_failure_blocks_programming_and_failed_page_stops_the_update() {
         768,
         data.as_slice(),
         None,
-        |_| Ok((&mut flash, SERIAL)),
+        |_| Ok((flash.open(), SERIAL)),
         &mut Vec::new(),
         || Ok(()),
     )
     .expect_err("write");
+    assert_eq!(flash.releases, 1);
     assert!(error.contains("0x000100"));
     assert_eq!(flash.erases, 1);
     assert_eq!(flash.writes, [(0, PAGE as usize), (PAGE, PAGE as usize)]);

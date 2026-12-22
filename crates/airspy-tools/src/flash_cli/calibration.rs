@@ -59,7 +59,7 @@ pub(super) fn write_from_args<T: Flash>(
 mod tests {
     use super::*;
     use crate::calib_args::calib_command;
-    use crate::flash_cli::fake::{FakeFlash, RECORD, RECORD_TRANSFER};
+    use crate::flash_cli::fake::{FakeFlash, FakeHandle, RECORD, RECORD_TRANSFER};
 
     #[test]
     fn serial_and_signed_correction_reach_the_selected_board() {
@@ -72,12 +72,13 @@ mod tests {
             &matches,
             |requested| {
                 assert_eq!(requested, Some(0x1234));
-                Ok((&mut flash, 0x1234))
+                Ok((flash.open(), 0x1234))
             },
             &mut output,
             || Ok(()),
         )
         .expect("calibration");
+        assert_eq!(flash.releases, 1);
         assert_eq!(flash.reads, [RECORD_TRANSFER]);
         let raw = flash.memory[RECORD].try_into().expect("record");
         let record = Calib::from_le_bytes(&raw);
@@ -120,7 +121,7 @@ mod tests {
             .expect("parse calibration");
         let pipe = Pipe::default();
         let mut flash = FakeFlash::new();
-        write_from_args(&matches, |_| Ok((&mut flash, 42)), &mut &pipe, || Ok(()))
+        write_from_args(&matches, |_| Ok((flash.open(), 42)), &mut &pipe, || Ok(()))
             .expect("programming result");
         assert!(pipe.closed.get());
         assert_eq!(flash.reads, [RECORD_TRANSFER]);
@@ -148,8 +149,10 @@ mod tests {
         for mut output in [&mut full as &mut dyn Write, &mut FailedFlush] {
             let mut flash = FakeFlash::new();
             let result =
-                write_from_args(&matches, |_| Ok((&mut flash, 42)), &mut output, || Ok(()));
+                write_from_args(&matches, |_| Ok((flash.open(), 42)), &mut output, || Ok(()));
             assert!(result.is_err());
+            assert_eq!(flash.releases, 1);
+            assert_eq!(flash.off_attempts, 0);
             assert_eq!(flash.erases, 0);
         }
     }
@@ -169,7 +172,7 @@ mod tests {
             },
         ] {
             let mut output = Vec::new();
-            let result = write_from_args::<&mut FakeFlash>(
+            let result = write_from_args::<FakeHandle<'_>>(
                 &matches,
                 |requested| {
                     assert_eq!(requested, None);

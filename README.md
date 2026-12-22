@@ -403,6 +403,13 @@ flash address and never retry an erase automatically. If a firmware
 update fails, keep the radio powered and check the image and backup
 before attempting recovery.
 
+On success or a returned error, both tools release the device before
+exiting. After successful sample-rate discovery, the driver makes a
+final best-effort receiver OFF request before releasing interface 0.
+This request does not retry a flash operation or change its exit status.
+If rate discovery failed, the driver skips that final request. Both
+writers still require a confirmed OFF before erasing.
+
 ### SPI flash access from Rust
 
 Call `device.stop_rx()?` before writing or erasing on **each new handle**
