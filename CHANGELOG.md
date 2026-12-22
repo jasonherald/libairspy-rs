@@ -24,6 +24,10 @@ by crates.io publishes of `libairspy-rs`.
   The header is finalized on the original open file even if it moves
   or another file takes its name during capture
   ([#138](https://github.com/jasonherald/libairspy-rs/issues/138)).
+- `airspy_rx -w` now uses UTC for the `Z` timestamp in automatic filenames.
+  IQ recordings keep the `_IQ.wav` suffix. Scripts collecting real samples
+  (`-t 1`, `-t 3` or `-t 4`) should now match `_REAL.wav`
+  ([#139](https://github.com/jasonherald/libairspy-rs/issues/139)).
 
 ## [0.4.1] - 2026-12-22
 

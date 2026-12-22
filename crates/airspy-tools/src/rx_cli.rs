@@ -4,6 +4,7 @@
 //! whole argument surface is unit-testable.
 
 use clap::Parser;
+use jiff::Timestamp;
 use libairspy_rs::commands::SampleType;
 use libairspy_rs::device::{MAX_SAMPLERATE_INDEX, MIN_SAMPLERATE_BY_VALUE};
 
@@ -13,7 +14,7 @@ use crate::rx::{
     FREQ_HZ_MAX, FREQ_HZ_MIN, FREQ_ONE_MHZ, LINEARITY_GAIN_MAX, LNA_GAIN_MAX, MIXER_GAIN_MAX,
     SENSITIVITY_GAIN_MAX, VGA_GAIN_MAX, bytes_to_xfer, parse_freq_mhz, parse_u32,
 };
-use crate::wav::{WavParams, wav_filename};
+use crate::wav::WavParams;
 
 /// `AIRSPY_RX_VERSION` in `airspy_rx.c`.
 pub const AIRSPY_RX_VERSION: &str = "1.0.5 23 April 2016";
@@ -52,8 +53,9 @@ pub struct Args {
     #[arg(short = 'r', value_name = "filename")]
     pub receive_file: Option<String>,
 
-    /// Write an automatically named WAV file. With -t 4, center and scale
-    /// ADC samples to signed 16-bit PCM. For unsigned words use -t 4 -r FILE without -w
+    /// Write an automatically named WAV file with a UTC timestamp and
+    /// _IQ.wav or _REAL.wav suffix. With -t 4, center and scale ADC samples
+    /// to signed 16-bit PCM. For unsigned words use -t 4 -r FILE without -w
     #[arg(short = 'w')]
     pub receive_wav: bool,
 
@@ -125,8 +127,8 @@ pub fn usage() {
     rx_diagnostic!(
         "-r <filename>: Record to a file (truncate on first settled write) or stdout (-)"
     );
-    rx_diagnostic!("-w Receive data into file with WAV header and automatic name");
-    rx_diagnostic!(" This is for SDR# compatibility and may not work with other software");
+    rx_diagnostic!("-w Write a WAV file with a UTC timestamp and _IQ.wav or _REAL.wav suffix");
+    rx_diagnostic!(" IQ recordings keep the SDR# filename format");
     rx_diagnostic!(
         " -w -t 4 writes signed 16-bit PCM. For unsigned words use -t 4 -r <filename> without -w"
     );
@@ -258,22 +260,20 @@ fn resolve_freq(args: &Args) -> Result<u32, String> {
     }
 }
 
-/// The output-path selection from `airspy_rx.c` `main()`: `-w` rejects
-/// RAW and generates the dated filename; otherwise `-r` is required.
-fn resolve_capture_path(
+/// Check the destination in C's validation order. With `-w`, defer
+/// automatic naming until the sample format has been validated.
+fn explicit_capture_path(
     args: &Args,
     sample_type: Option<SampleType>,
-    freq_hz: u32,
-    date_time: &str,
-) -> Result<String, String> {
+) -> Result<Option<String>, String> {
     if args.receive_wav {
         if sample_type == Some(SampleType::Raw) {
             return Err("The RAW sampling mode is not compatible with Wave files".into());
         }
-        return Ok(wav_filename(date_time, freq_hz));
+        return Ok(None);
     }
     match &args.receive_file {
-        Some(p) => Ok(p.clone()),
+        Some(p) => Ok(Some(p.clone())),
         None => Err("error: you shall specify at least -r <with filename> or -w option".into()),
     }
 }
@@ -314,19 +314,18 @@ fn validate_ranges(args: &Args) -> Result<(u32, u32, u32, u32), String> {
 
 /// Validate capture options before USB or file setup. Unlike the fixed
 /// sample limit in `airspy_rx.c`, the `-n` limit depends on the validated
-/// output format and packing. `date_time` is the pre-formatted
-/// `%Y%m%d_%H%M%S` local time for the `-w` automatic filename.
+/// output format and packing. Only `-w` uses `timestamp` to name the recording.
 ///
 /// Deviation: C's `-b` case sets the *`serial_number`* flag instead of
 /// a bias-T flag (a copy-paste bug that makes a bare `-b 1` open
 /// serial number 0); here `-b` only controls the bias tee.
-pub fn build_config(args: &Args, date_time: &str) -> Result<Config, String> {
+pub fn build_config(args: &Args, timestamp: Timestamp) -> Result<Config, String> {
     let sample_type = match args.sample_type {
         None => Some(SampleType::Int16Iq),
         Some(v) => sample_type_from_u32(v),
     };
     let freq_hz = resolve_freq(args)?;
-    let path = resolve_capture_path(args, sample_type, freq_hz, date_time)?;
+    let explicit_path = explicit_capture_path(args, sample_type)?;
     if let Some(p) = args.packing
         && p > 1
     {
@@ -338,6 +337,7 @@ pub fn build_config(args: &Args, date_time: &str) -> Result<Config, String> {
     let (biast_val, vga_gain, mixer_gain, lna_gain) = validate_ranges(args)?;
     let packing = args.packing == Some(1);
     let wav_params = WavParams::for_sample_type(sample_type);
+    let path = explicit_path.unwrap_or_else(|| wav_params.filename(timestamp, freq_hz));
     let samples_to_xfer = args.num_samples.unwrap_or(0);
     let bytes = bytes_to_xfer(samples_to_xfer, sample_type, packing)?;
 
@@ -427,7 +427,7 @@ mod tests {
         ] {
             for value in 0..=max {
                 let args = parse(&["-r", "-", flag, &value.to_string()]);
-                build_config(&args, "").expect("valid setting");
+                build_config(&args, Timestamp::UNIX_EPOCH).expect("valid setting");
                 let oversized = (u64::from(value) + (1_u64 << 32)).to_string();
                 let result = Args::try_parse_from(["airspy_rx", "-r", "-", flag, &oversized]);
                 assert!(result.is_err(), "accepted {flag} {oversized}");
@@ -451,12 +451,12 @@ mod tests {
             }
         }
         let args = parse(&["-r", "-", "-s", "0xFFFFFFFFFFFFFFFF", "-n", "4294967297"]);
-        let config = build_config(&args, "").expect("64-bit arguments");
+        let config = build_config(&args, Timestamp::UNIX_EPOCH).expect("64-bit arguments");
         assert_eq!(config.serial_number, Some(u64::MAX));
         assert_eq!(config.samples_to_xfer, 4_294_967_297);
         let max = parse(&["-r", "-", "-n", "18446744073709551615"]);
         assert_eq!(max.num_samples, Some(u64::MAX));
-        assert!(build_config(&max, "").is_err());
+        assert!(build_config(&max, Timestamp::UNIX_EPOCH).is_err());
     }
 
     #[test]
@@ -526,7 +526,7 @@ mod tests {
 
     #[test]
     fn config_defaults_match_c_globals() {
-        let config = build_config(&parse(&["-r", "f"]), "20260101_000000").expect("config");
+        let config = build_config(&parse(&["-r", "f"]), Timestamp::UNIX_EPOCH).expect("config");
         assert_eq!(config.freq_hz, DEFAULT_FREQ_HZ);
         assert_eq!(config.sample_type, SampleType::Int16Iq);
         assert_eq!(config.sample_rate_val, 0);
@@ -544,6 +544,9 @@ mod tests {
         let cases: &[(&[&str], &str)] = &[
             (&["-r", "f", "-f", "2000"], "frequency_MHz"),
             (&["-w", "-t", "5"], "RAW sampling mode"),
+            (&["-w", "-t", "5", "-p", "2"], "RAW sampling mode"),
+            (&["-w", "-t", "6", "-p", "2"], "packing out of range"),
+            (&["-w", "-t", "6"], "sample_type out of range"),
             (&[], "you shall specify at least"),
             (&["-r", "f", "-p", "2"], "packing out of range"),
             (&["-r", "f", "-t", "6"], "sample_type out of range"),
@@ -556,7 +559,7 @@ mod tests {
             (&["-r", "f", "-g", "1", "-h", "1"], "both set"),
         ];
         for (argv, expected) in cases {
-            let err = build_config(&parse(argv), "20260101_000000").expect_err(expected);
+            let err = build_config(&parse(argv), Timestamp::UNIX_EPOCH).expect_err(expected);
             assert!(err.contains(expected), "{argv:?}: {err}");
         }
     }
@@ -567,22 +570,57 @@ mod tests {
         // copy-paste bug), silently switching a bare `-b 1` run to
         // airspy_open_sn(0). Here -b only drives the bias tee.
         let config =
-            build_config(&parse(&["-r", "f", "-b", "1"]), "20260101_000000").expect("config");
+            build_config(&parse(&["-r", "f", "-b", "1"]), Timestamp::UNIX_EPOCH).expect("config");
         assert!(config.biast);
         assert_eq!(config.serial_number, None);
     }
 
     #[test]
-    fn wav_mode_generates_c_filename() {
-        let config = build_config(&parse(&["-w", "-f", "100"]), "20261225_101112").expect("config");
+    fn default_wav_keeps_the_iq_filename_even_with_an_explicit_path() {
+        let instant = "2026-12-25T10:11:12Z".parse().expect("UTC instant");
+        let config =
+            build_config(&parse(&["-w", "-f", "100", "-r", "ignored"]), instant).expect("config");
         assert!(config.receive_wav);
         assert_eq!(config.path, "AirSpy_20261225_101112Z_100000kHz_IQ.wav");
     }
 
     #[test]
+    fn wav_names_use_the_utc_date_and_selected_channel_layout() {
+        // The same instant falls on the previous and next local dates.
+        for local in ["2026-12-24T23:11:12-11:00", "2026-12-26T00:11:12+14:00"] {
+            let instant = local.parse().expect("offset timestamp");
+            for (kind, suffix) in [
+                ("0", "IQ"),
+                ("1", "REAL"),
+                ("2", "IQ"),
+                ("3", "REAL"),
+                ("4", "REAL"),
+            ] {
+                let args = parse(&["-w", "-f", "100", "-t", kind]);
+                let config = build_config(&args, instant).expect("WAV config");
+                assert_eq!(
+                    config.path,
+                    format!("AirSpy_20261225_101112Z_100000kHz_{suffix}.wav"),
+                    "{local} -t {kind}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn explicit_recordings_keep_their_paths_in_real_mode() {
+        for path in ["-", "samples_IQ.wav"] {
+            let args = parse(&["-r", path, "-t", "4"]);
+            let config = build_config(&args, Timestamp::UNIX_EPOCH).expect("raw recording");
+            assert_eq!(config.path, path);
+        }
+    }
+
+    #[test]
     fn default_iq_budget_survives_the_first_bit_count_overflow() {
         let args = parse(&["-r", "-", "-n", "576460752303423488"]);
-        let config = build_config(&args, "").expect("2^59 IQ pairs fit in bytes");
+        let config =
+            build_config(&args, Timestamp::UNIX_EPOCH).expect("2^59 IQ pairs fit in bytes");
         assert_eq!(config.bytes_to_xfer, 1_u64 << 61);
     }
 }

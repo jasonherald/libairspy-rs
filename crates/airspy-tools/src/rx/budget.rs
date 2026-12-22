@@ -116,7 +116,7 @@ mod tests {
             &count,
         ])
         .expect("valid count syntax");
-        build_config(&args, "")
+        build_config(&args, jiff::Timestamp::UNIX_EPOCH)
     }
 
     // Independent wire dimensions from airspy.c's unpack_samples.
