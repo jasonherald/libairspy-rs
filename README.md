@@ -52,8 +52,11 @@ all-MIT upstream revision, hence `AND MIT`), airspy-tools are GPL. See
 
 ```toml
 [dependencies]
-libairspy-rs = "0.4.0"
+libairspy-rs = "0.4.1"
 ```
+
+If your application already uses `libairspy-rs = "0.4.0"`, run
+`cargo update -p libairspy-rs --precise 0.4.1` to update the lockfile.
 
 **Upgrading from 0.3.x** requires changing the dependency in
 `Cargo.toml`. Before writing or erasing flash, call `device.stop_rx()?`
@@ -74,7 +77,7 @@ Set the sample type before calling `device.samplerates()`. A firmware
 entry that produces 3 million IQ samples per second produces 6 million
 real or RAW samples per second. Its zero-based index stays the same.
 
-In 0.4.0, `device.set_samplerate()` and `airspy_rx -a`
+Since 0.4.0, `device.set_samplerate()` and `airspy_rx -a`
 interpret values from 1,000,000 upward as output Hz for the selected
 type. With IQ rates of 6 and 3 MHz, `-t 3 -a 6000000` and `-t 3 -a 1`
 both select 6 MHz real output.
@@ -107,17 +110,21 @@ report endpoint setup errors and immediately visible transfer failures
 to the caller. Startup returns once the reader has queued and checked
 the initial batch, without waiting for the first samples.
 
-On the development branch, call [`rx_termination()`](crates/libairspy/README.md#why-rx-ended-development-branch)
+In 0.4.1, call [`rx_termination()`](crates/libairspy/README.md#why-rx-ended)
 on the device, iterator or async stream to distinguish a requested stop
 from a disconnect or exhausted retries. A successful `stop_rx()` alone
 cannot tell you why the stream ended.
+
+To stop from a callback, return `false` and let the owner call
+`stop_rx()`. Calling it inside the callback requests cancellation and
+returns `Error::Busy`. See [Stopping callback streams](crates/libairspy/README.md#stopping-callback-streams).
 
 ### Recording to a file
 
 With the 0.4.0 tools, use a fresh filename for `airspy_rx -r`. A failed
 tune or RX startup can truncate an existing recording.
 
-On the development branch, `airspy_rx -r <file>` leaves the destination
+Since 0.4.1, `airspy_rx -r <file>` leaves the destination
 untouched until the first nonempty write after settling. Use a fresh
 filename to keep a previous recording even if capture starts successfully.
 Choose a directory you control. Keep its path and symlinks stable
@@ -147,8 +154,8 @@ during setup and can leave an empty WAV on failure.
 
 ### Tuning and the first recorded samples
 
-On the development branch, `airspy_rx` tunes in standby before starting
-RX. This keeps transfers from the previous frequency out of the new
+`airspy_rx` tunes in standby before starting RX. This keeps
+transfers from the previous frequency out of the new
 stream. The firmware [saves the frequency](https://github.com/airspy/airspyone_firmware/blob/v1.0.0-rc10-6/common/r820t.c#L579-L595)
 and [restores it after calibration](https://github.com/airspy/airspyone_firmware/blob/v1.0.0-rc10-6/common/r820t.c#L685-L710).
 If tuning fails, the tool never starts RX or enables bias.
@@ -171,8 +178,8 @@ External equipment powered by the bias tee may need more time.
 
 ### Bias power during capture
 
-On the development branch, `airspy_rx` requests bias OFF during receiver
-setup to clear power left on by a previous application. The default
+`airspy_rx` requests bias OFF during receiver setup to clear power
+left on by a previous application. The default
 `-b 0` leaves it off. With `-b 1`, the tool enables the bias tee only
 after opening the output, flushing any WAV header, installing signal
 handling, tuning and starting RX. It skips per-second rate messages
@@ -222,7 +229,7 @@ The tools reject malformed or overflowing values before opening a radio.
 In particular, `airspy_rx -b 4294967297` is an error. Use `-b 1` only
 when you intend to enable bias power.
 
-On the development branch, `airspy_rx -n` reports the maximum sample
+Since 0.4.1, `airspy_rx -n` reports the maximum sample
 count for the selected output format if the requested number of bytes
 exceeds `u64::MAX`. The default 16-bit IQ format uses four bytes per
 pair. WAV mode checks the requested length before applying its smaller
@@ -231,7 +238,7 @@ An explicit `-n 0` requests zero sample bytes.
 
 For packed RAW output (`-t 5 -p 1`), use a multiple of eight with `-n`.
 Eight 12-bit samples occupy three little-endian 32-bit words. For
-example, `-n 16` writes 24 bytes. The development branch rejects partial
+example, `-n 16` writes 24 bytes. The tool rejects partial
 groups before opening the radio or output. Omit `-n` to stream the
 original bytes unchanged. For other sample counts, use unpacked RAW
 (`-t 5 -p 0`) or a converted sample type.
