@@ -155,6 +155,33 @@ fn invalid_destination_fails_before_tuning_or_power() {
 #[cfg(target_os = "linux")]
 #[test]
 fn named_fifo_streams_settled_samples_without_replacing_the_pipe() {
+    // A concurrent process launch can temporarily inherit the writer
+    // before exec, delaying EOF on our nonblocking reader. Run alone so
+    // a missing EOF still exposes a leaked capture handle immediately.
+    const CHILD: &str = "AIRSPY_RX_FIFO_TEST_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        check_fifo_capture();
+        return;
+    }
+    let result = std::process::Command::new("/proc/self/exe")
+        .args([
+            "--exact",
+            "capture::tests::named::named_fifo_streams_settled_samples_without_replacing_the_pipe",
+            "--nocapture",
+        ])
+        .env(CHILD, "1")
+        .output()
+        .expect("run isolated FIFO capture");
+    let log = String::from_utf8_lossy(&result.stderr);
+    assert!(result.status.success(), "{log}");
+    assert!(
+        log.lines().any(|line| line == "done"),
+        "capture did not run: {log}"
+    );
+}
+
+#[cfg(target_os = "linux")]
+fn check_fifo_capture() {
     use std::io::Read;
     use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
     use std::process::Command;

@@ -12,7 +12,9 @@ use super::{
     FIXTURE_RATE_HZ, FakeRadio, SETTLED_IQ, Script, WAV_HEADER_LEN, capture_config, record,
 };
 use crate::tests::configured_format;
-use crate::{apply_byte_budget, capture_status, finalize_output, wav_header_placeholder};
+use crate::{
+    Destination, apply_byte_budget, capture_status, finalize_output, wav_header_placeholder,
+};
 
 // The real-mode converter in airspy.c delivers (ADC - 2048) << 4
 // for INT16_REAL and the original ADC words for UINT16_REAL.
@@ -91,10 +93,14 @@ fn wav_limits_with_and_without_a_count_stop_on_the_last_frame() {
         let frames = (u64::from(u32::MAX) - WAV_HEADER_LEN as u64) / width;
         let remaining = |options: &[&str]| {
             let config = capture_config(options);
-            prepare_output(&config, Box::new(io::sink()), FIXTURE_RATE_HZ)
-                .expect("prepare WAV")
-                .remaining
-                .expect("WAV cap")
+            prepare_output(
+                &config,
+                Destination::wav(io::Cursor::new(Vec::new())),
+                FIXTURE_RATE_HZ,
+            )
+            .expect("prepare WAV")
+            .remaining
+            .expect("WAV cap")
         };
         for count in [frames - 1, frames, frames + 1] {
             let limit = remaining(&["-w", "-t", kind, "-n", &count.to_string()]);
@@ -113,12 +119,13 @@ fn wav_limits_with_and_without_a_count_stop_on_the_last_frame() {
 #[test]
 fn truncated_wav_fails_even_on_cancellation_and_keeps_the_original_bytes() {
     let dir = tempfile::tempdir().expect("WAV directory");
-    let path = dir.path().join("truncated.wav");
     let mut config = capture_config(&["-w", "-t", "2", "-n", "0"]);
-    config.path = path.to_str().expect("fixture path").to_owned();
     let partial_frames = WAV_HEADER_LEN + 1..WAV_HEADER_LEN + size_of_val(&SETTLED_IQ);
     for len in [0, WAV_HEADER_LEN - 1].into_iter().chain(partial_frames) {
-        let output = prepare_output(&config, Box::new(io::sink()), FIXTURE_RATE_HZ).expect("setup");
+        let path = dir.path().join(format!("truncated-{len}.wav"));
+        config.path = path.to_str().expect("fixture path").to_owned();
+        let writer = crate::open_output(&config).expect("open WAV");
+        let output = prepare_output(&config, writer, FIXTURE_RATE_HZ).expect("setup");
         let original = vec![0x5a; len];
         fs::write(&path, &original).expect("truncate");
         let ok = finalize_output(&config, &Mutex::new(output), FIXTURE_RATE_HZ);
@@ -131,6 +138,26 @@ fn truncated_wav_fails_even_on_cancellation_and_keeps_the_original_bytes() {
 struct ShortWriter {
     file: fs::File,
     left: usize,
+}
+
+impl ShortWriter {
+    fn destination(self, buffered: bool) -> Destination {
+        if buffered {
+            Destination::wav(self)
+        } else {
+            Destination::Wav(io::BufWriter::with_capacity(0, Box::new(self)))
+        }
+    }
+}
+
+impl io::Seek for ShortWriter {
+    fn seek(&mut self, pos: io::SeekFrom) -> io::Result<u64> {
+        // Rewriting an existing header needs no extra disk space.
+        if pos == io::SeekFrom::Start(0) {
+            self.left = WAV_HEADER_LEN;
+        }
+        self.file.seek(pos)
+    }
 }
 
 impl Write for ShortWriter {
@@ -159,7 +186,13 @@ fn failed_write_only_finalizes_a_whole_number_of_iq_frames() {
         .as_flattened()
         .repeat(FRAMES);
     let whole = (FRAMES - 1) * size_of_val(&SETTLED_IQ);
-    for payload in [whole, whole + 1] {
+    // Exercise both direct callback writes and a short final buffer flush.
+    for (payload, buffered) in [
+        (whole, false),
+        (whole + 1, false),
+        (whole, true),
+        (whole + 1, true),
+    ] {
         let script = Script::default();
         let mut radio = FakeRadio::new(&script);
         radio.settled_frames = FRAMES;
@@ -171,7 +204,7 @@ fn failed_write_only_finalizes_a_whole_number_of_iq_frames() {
             radio,
             &config,
             FIXTURE_RATE_HZ,
-            |_| Ok(Box::new(writer)),
+            |_| Ok(writer.destination(buffered)),
             || Ok(()),
             &script.interrupted,
         );
