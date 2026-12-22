@@ -14,7 +14,7 @@ use airspy_tools::rx::{
 };
 use airspy_tools::rx_cli::{Args, Config, build_config, print_verbose, usage};
 use airspy_tools::rx_diagnostic;
-use airspy_tools::wav::{WavParams, format_wav_time, wav_header_finalized, wav_header_placeholder};
+use airspy_tools::wav::{WavParams, wav_header_finalized, wav_header_placeholder};
 use clap::Parser;
 use libairspy_rs::commands::SampleType;
 use libairspy_rs::stream::Transfer;
@@ -116,8 +116,7 @@ fn main() {
 
 /// Validate the parsed arguments before allowing any USB or output setup.
 fn run_cli(args: &Args, capture: impl FnOnce(&Config) -> i32) -> i32 {
-    let date_time = format_wav_time(&jiff::ZonedDateTime::now());
-    let config = match build_config(args, &date_time) {
+    let config = match build_config(args, jiff::Timestamp::now()) {
         Ok(config) => config,
         Err(message) => {
             rx_diagnostic!("{message}");
@@ -552,7 +551,7 @@ mod tests {
                 .chain(options.iter().copied()),
         )
         .expect("parse");
-        build_config(&args, "").expect("configuration")
+        build_config(&args, jiff::Timestamp::UNIX_EPOCH).expect("configuration")
     }
 
     #[derive(Default)]
@@ -614,6 +613,12 @@ mod tests {
                 .expect("run diagnostic test");
             let log = String::from_utf8_lossy(&output.stderr);
             assert!(output.status.success(), "{log}");
+            assert!(
+                log.lines()
+                    .any(|line| line.starts_with("Receive wav file: AirSpy_")
+                        && line.ends_with("Z_900000kHz_REAL.wav")),
+                "{log}"
+            );
             for expected in [
                 "sample_type -t 4",
                 "argument error: unsupported sample rate 1 for Uint16Real",
@@ -680,7 +685,7 @@ mod tests {
                     let args =
                         Args::try_parse_from(options.into_iter().chain(output.iter().copied()))
                             .expect("parse");
-                    let config = build_config(&args, "").expect("config");
+                    let config = build_config(&args, jiff::Timestamp::UNIX_EPOCH).expect("config");
                     let mut device = ScriptedRates {
                         reply: Some(Ok(hz)),
                         ..Default::default()

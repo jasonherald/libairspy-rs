@@ -23,6 +23,10 @@ const FMT_CHUNK_SIZE: u32 = 16;
 /// C's `file_pos - 8` in the header rewrite.
 const RIFF_SIZE_EXCLUDED: u32 = 8;
 
+// `wav_nb_channels` in the `-t` switch in airspy_rx.c.
+const IQ_CHANNELS: u16 = 2;
+const MONO_CHANNELS: u16 = 1;
+
 // Byte offsets of the packed t_wav_file_hdr fields (t_WAVRIFF_hdr,
 // then t_FormatChunk, then t_DataChunk — airspy_rx.c):
 /// `t_WAVRIFF_hdr.size`.
@@ -74,27 +78,27 @@ impl WavParams {
         match sample_type {
             SampleType::Float32Iq => Self {
                 format_tag: FORMAT_TAG_IEEE_FLOAT,
-                channels: 2,
+                channels: IQ_CHANNELS,
                 bits_per_sample: 32,
             },
             SampleType::Float32Real => Self {
                 format_tag: FORMAT_TAG_IEEE_FLOAT,
-                channels: 1,
+                channels: MONO_CHANNELS,
                 bits_per_sample: 32,
             },
             SampleType::Int16Iq => Self {
                 format_tag: FORMAT_TAG_PCM,
-                channels: 2,
+                channels: IQ_CHANNELS,
                 bits_per_sample: 16,
             },
             SampleType::Int16Real | SampleType::Uint16Real => Self {
                 format_tag: FORMAT_TAG_PCM,
-                channels: 1,
+                channels: MONO_CHANNELS,
                 bits_per_sample: 16,
             },
             SampleType::Raw => Self {
                 format_tag: FORMAT_TAG_PCM,
-                channels: 1,
+                channels: MONO_CHANNELS,
                 bits_per_sample: 12,
             },
         }
@@ -119,6 +123,20 @@ impl WavParams {
     pub fn max_data_bytes(&self) -> u64 {
         let frame = u64::from(self.block_align());
         WAV_MAX_DATA_BYTES - WAV_MAX_DATA_BYTES % frame
+    }
+
+    /// Keep the C tool's IQ filename layout and integer kHz. Unlike C,
+    /// use UTC for the trailing Z and label mono recordings as real.
+    pub(crate) fn filename(self, timestamp: jiff::Timestamp, freq_hz: u32) -> String {
+        // `freq_hz / 1000ull` in the filename snprintf in airspy_rx.c.
+        const HZ_PER_KHZ: u32 = 1_000;
+        let utc = timestamp.strftime("%Y%m%d_%H%M%SZ");
+        let mode = if self.channels == IQ_CHANNELS {
+            "IQ"
+        } else {
+            "REAL"
+        };
+        format!("AirSpy_{utc}_{}kHz_{mode}.wav", freq_hz / HZ_PER_KHZ)
     }
 }
 
@@ -179,19 +197,6 @@ pub fn wav_header_finalized(
         .copy_from_slice(&params.bits_per_sample.to_le_bytes());
     bytes[DATA_SIZE_OFFSET..WAV_HEADER_LEN].copy_from_slice(&data_len.to_le_bytes());
     Ok(bytes)
-}
-
-/// Match `airspy_rx.c`'s `strftime` on local time, even though the
-/// filename includes a literal `Z` after the timestamp.
-pub fn format_wav_time(local: &jiff::ZonedDateTime) -> String {
-    local.strftime("%Y%m%d_%H%M%S").to_string()
-}
-
-/// The `-w` automatic filename: `AirSpy_%sZ_%ukHz_IQ.wav` with the
-/// `%Y%m%d_%H%M%S` local time and `freq_hz / 1000` (`airspy_rx.c`
-/// `main()`).
-pub fn wav_filename(date_time: &str, freq_hz: u32) -> String {
-    format!("AirSpy_{date_time}Z_{}kHz_IQ.wav", freq_hz / 1000)
 }
 
 #[cfg(test)]
@@ -331,25 +336,15 @@ mod tests {
         assert_eq!(bytes[40..44], 10_000u32.to_le_bytes());
     }
 
-    /// The filename keeps the local calendar date across a UTC day boundary.
     #[test]
-    fn wav_timestamp_uses_local_time() {
-        let zone = jiff::tz::TimeZone::fixed(jiff::tz::Offset::constant(-5));
-        let local = jiff::Timestamp::UNIX_EPOCH.to_zoned_datetime(zone);
-        assert_eq!(format_wav_time(&local), "19691231_190000");
-    }
-
-    #[test]
-    fn wav_filename_matches_c_snprintf_format() {
-        // snprintf(path_file, ..., "AirSpy_%sZ_%ukHz_IQ.wav",
-        // date_time, freq_hz / 1000).
-        assert_eq!(
-            wav_filename("20261225_101112", 100_000_000),
-            "AirSpy_20261225_101112Z_100000kHz_IQ.wav"
-        );
-        assert_eq!(
-            wav_filename("20130101_000000", 900_000_000),
-            "AirSpy_20130101_000000Z_900000kHz_IQ.wav"
-        );
+    fn iq_filename_preserves_the_c_layout_and_truncates_sub_khz() {
+        let instant = "2013-01-01T00:00:00.999Z".parse().expect("UTC instant");
+        let iq = WavParams::for_sample_type(SampleType::Int16Iq);
+        for hz in [900_000_000, 900_000_999] {
+            assert_eq!(
+                iq.filename(instant, hz),
+                "AirSpy_20130101_000000Z_900000kHz_IQ.wav"
+            );
+        }
     }
 }

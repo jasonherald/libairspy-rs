@@ -151,10 +151,24 @@ an existing file or FIFO only if it belongs to you or the directory owner.
 
 ### Automatic WAV recordings
 
-`airspy_rx -w` creates its output exclusively during setup. Two captures
-started in the same second at the same integer kHz can have the same
-name. If the name already exists, the command exits with status 1 and
-leaves the existing file untouched. Retry with a fresh timestamp.
+`airspy_rx -w` names recordings using the UTC time at setup, the requested
+frequency truncated to whole kHz and the sample mode.
+
+| Sample type | Example filename at 100 MHz |
+| --- | --- |
+| IQ (`-t 0` or the default `-t 2`) | `AirSpy_20261225_101112Z_100000kHz_IQ.wav` |
+| Real (`-t 1`, `-t 3` or `-t 4`) | `AirSpy_20261225_101112Z_100000kHz_REAL.wav` |
+
+IQ recordings keep the SDR# filename layout. If your script collects
+both modes, include `*_REAL.wav` alongside `*_IQ.wav`. Through 0.4.1,
+the timestamp used local time despite the `Z`, and all names ended
+in `_IQ.wav`. For older recordings, check the WAV channel count to
+distinguish IQ (two) from real (one).
+
+The tool creates the file exclusively during setup. Two captures with
+the same suffix, second and integer kHz can have the same name. If the
+name already exists, the command exits with status 1 and leaves the
+existing file untouched. Retry with a fresh timestamp.
 
 The tool writes a placeholder before starting RX and keeps the original
 file open through finalization. If you rename the recording, the samples
