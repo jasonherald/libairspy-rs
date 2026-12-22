@@ -8,7 +8,7 @@
 
 use libairspy_rs::Error;
 
-use crate::gpio_cli::{ReplayOutcome, parse_u8};
+use crate::gpio_cli::{ReplayOutcome, execute_plan, parse_u8};
 
 /// Per-tool differences between the two C register tools.
 #[derive(Debug, Clone, Copy)]
@@ -70,106 +70,71 @@ pub fn dump_all_registers(
     Ok(())
 }
 
-/// Replay the C getopt loop: `-n` latches the register, `-r`/`-w`/
-/// `-c` act immediately, and the first failure stops the loop (no
-/// "argument error" line — the register tools' helpers print their
-/// own failures, then `usage()` follows). `out` receives the range
-/// messages when the spec prints them.
-///
-/// Deviations: a `-w` without `-n` errors instead of writing C's
-/// default/sentinel register (0 for si5351c, 255 for r820t), and
-/// out-of-range si5351c values reject instead of C's silent
-/// `(uint8_t)` truncation in `parse_int`.
-pub fn replay_reg_ops(
+enum RegAction {
+    Read(RegReadScope),
+    Write(u8, u8),
+    Config,
+}
+
+// The Si5351C tool shows usage alone for a bad number. Both tools
+// diagnose an attempt to write without a register.
+fn plan_registers(spec: RegToolSpec, ops: &[RegOp]) -> Result<Vec<RegAction>, Option<String>> {
+    let parse = |raw: &str, flag: &str, max| {
+        parse_u8(raw).filter(|v| *v <= max).ok_or_else(|| {
+            spec.print_messages
+                .then(|| format!("Error parameter {flag} shall be between 0 and {max}"))
+        })
+    };
+    let mut register = None;
+    let mut actions = Vec::new();
+    for op in ops {
+        match op {
+            RegOp::Register(raw) => {
+                register = Some(parse(raw, "-n", spec.register_max)?);
+            }
+            RegOp::Read => actions.push(RegAction::Read(
+                register.map_or(RegReadScope::All, RegReadScope::Single),
+            )),
+            RegOp::Write(raw) => {
+                let value = parse(raw, "-w", u8::MAX)?;
+                let target = register.ok_or_else(|| Some("error: -w requires -n".into()))?;
+                actions.push(RegAction::Write(target, value));
+            }
+            RegOp::Config => actions.push(RegAction::Config),
+        }
+    }
+    Ok(actions)
+}
+
+/// Validate the entire command before opening USB. The tool-specific
+/// `-c` operation runs in place and preserves the selected register.
+/// Device callbacks report failures and stop the remaining operations.
+pub fn replay_reg_ops<D>(
     spec: RegToolSpec,
     ops: &[RegOp],
-    read: &mut impl FnMut(RegReadScope) -> Result<(), Error>,
-    write: &mut impl FnMut(u8, u8) -> Result<(), Error>,
-    config: &mut impl FnMut() -> Result<(), Error>,
-    out: &mut impl FnMut(String),
+    open: impl FnOnce() -> Option<D>,
+    mut read: impl FnMut(&D, RegReadScope) -> Result<(), Error>,
+    mut write: impl FnMut(&D, u8, u8) -> Result<(), Error>,
+    mut config: impl FnMut(&D) -> Result<(), Error>,
+    out: impl FnOnce(String),
 ) -> ReplayOutcome {
-    let mut register: Option<u8> = None;
-    let mut outcome = ReplayOutcome::NoOps;
-    for op in ops {
-        let ok = match op {
-            RegOp::Register(raw) => latch_register(spec, raw, &mut register, &mut outcome, out),
-            RegOp::Read => {
-                let scope = register.map_or(RegReadScope::All, RegReadScope::Single);
-                run_operation(&read(scope), &mut outcome)
+    if ops.is_empty() {
+        return ReplayOutcome::NoOps;
+    }
+    let actions = match plan_registers(spec, ops) {
+        Ok(actions) => actions,
+        Err(message) => {
+            if let Some(message) = message {
+                out(message);
             }
-            RegOp::Write(raw) => write_latched(spec, raw, register, &mut outcome, write, out),
-            RegOp::Config => run_operation(&config(), &mut outcome),
-        };
-        if !ok {
-            return ReplayOutcome::Failed;
+            return ReplayOutcome::Invalid;
         }
-    }
-    outcome
-}
-
-/// The shared body of C's `case 'n'`: parse, range-check per the
-/// spec, latch on success — and store the parse result in the
-/// outcome, so a bare `-n` suppresses `usage()` just as C's `result`
-/// variable does. The r820t spec prints C's range message; the
-/// si5351c spec fails silently.
-fn latch_register(
-    spec: RegToolSpec,
-    raw: &str,
-    register: &mut Option<u8>,
-    outcome: &mut ReplayOutcome,
-    out: &mut impl FnMut(String),
-) -> bool {
-    if let Some(value) = parse_u8(raw).filter(|v| *v <= spec.register_max) {
-        *register = Some(value);
-        *outcome = ReplayOutcome::Completed;
-        true
-    } else {
-        if spec.print_messages {
-            out(format!(
-                "Error parameter -n shall be between 0 and {}",
-                spec.register_max
-            ));
-        }
-        false
-    }
-}
-
-/// The shared body of C's `case 'w'`: parse the value (r820t prints
-/// C's 0..255 message on failure, si5351c is silent) and write to
-/// the latched register — requiring one (deviation: C writes its
-/// default/sentinel register on the wire).
-fn write_latched(
-    spec: RegToolSpec,
-    raw: &str,
-    register: Option<u8>,
-    outcome: &mut ReplayOutcome,
-    write: &mut impl FnMut(u8, u8) -> Result<(), Error>,
-    out: &mut impl FnMut(String),
-) -> bool {
-    match (parse_u8(raw), register) {
-        (Some(value), Some(register)) => run_operation(&write(register, value), outcome),
-        (None, _) => {
-            if spec.print_messages {
-                out("Error parameter -w shall be between 0 and 255".into());
-            }
-            false
-        }
-        _ => {
-            out("error: -w requires -n".into());
-            false
-        }
-    }
-}
-
-/// The success/failure tail shared by the operation arms: mark
-/// progress or stop (the helpers have already printed any failure).
-fn run_operation(result: &Result<(), Error>, outcome: &mut ReplayOutcome) -> bool {
-    if result.is_ok() {
-        *outcome = ReplayOutcome::Completed;
-        true
-    } else {
-        false
-    }
+    };
+    execute_plan(actions, open, |device, action| match action {
+        RegAction::Read(scope) => read(device, scope),
+        RegAction::Write(register, value) => write(device, register, value),
+        RegAction::Config => config(device),
+    })
 }
 
 /// `div_lut` in `dump_multisynth_config` (`airspy_si5351c.c`) — the
@@ -315,26 +280,37 @@ mod tests {
 
     /// Recording harness for one tool spec.
     fn run(spec: RegToolSpec, ops: &[RegOp]) -> (ReplayOutcome, Vec<String>, Vec<String>) {
+        let mut opened = false;
         let log = std::cell::RefCell::new(Vec::new());
         let mut out = Vec::new();
         let outcome = replay_reg_ops(
             spec,
             ops,
-            &mut |scope| {
+            || {
+                opened = true;
+                Some(&log)
+            },
+            |log, scope| {
                 log.borrow_mut().push(format!("read {scope:?}"));
                 Ok(())
             },
-            &mut |register, value| {
+            |log, register, value| {
                 log.borrow_mut().push(format!("write {register} {value}"));
                 Ok(())
             },
-            &mut || {
+            |log| {
                 log.borrow_mut().push("config".into());
                 Ok(())
             },
-            &mut |line| out.push(line),
+            |line| out.push(line),
         );
-        (outcome, log.into_inner(), out)
+        let calls = log.into_inner();
+        assert_eq!(
+            opened,
+            !calls.is_empty(),
+            "unexpected device open for {ops:?}"
+        );
+        (outcome, calls, out)
     }
 
     #[test]
@@ -446,7 +422,7 @@ mod tests {
         // airspy_r820t.c case 'n': out-of-range prints the message,
         // sets result = OTHER, and the loop breaks.
         let (o, log, out) = run(R820T_SPEC, &[RegOp::Register("32".into()), RegOp::Read]);
-        assert_eq!(o, ReplayOutcome::Failed);
+        assert_eq!(o, ReplayOutcome::Invalid);
         assert_eq!(log, Vec::<String>::new());
         assert_eq!(out, ["Error parameter -n shall be between 0 and 31"]);
 
@@ -462,7 +438,7 @@ mod tests {
             R820T_SPEC,
             &[RegOp::Register("5".into()), RegOp::Write("256".into())],
         );
-        assert_eq!(o, ReplayOutcome::Failed);
+        assert_eq!(o, ReplayOutcome::Invalid);
         assert_eq!(out, ["Error parameter -w shall be between 0 and 255"]);
     }
 
@@ -472,7 +448,7 @@ mod tests {
         // long to uint8 (-n 300 would poke register 44); deviation:
         // out-of-range rejects, silently like C's parse failures.
         let (o, log, out) = run(SI5351C_SPEC, &[RegOp::Register("300".into()), RegOp::Read]);
-        assert_eq!(o, ReplayOutcome::Failed);
+        assert_eq!(o, ReplayOutcome::Invalid);
         assert_eq!(log, Vec::<String>::new());
         assert_eq!(out, Vec::<String>::new());
 
@@ -480,7 +456,7 @@ mod tests {
             SI5351C_SPEC,
             &[RegOp::Register("10".into()), RegOp::Write("abc".into())],
         );
-        assert_eq!(o, ReplayOutcome::Failed);
+        assert_eq!(o, ReplayOutcome::Invalid);
         assert_eq!(out, Vec::<String>::new());
 
         // Register 255 is a valid si5351c register (no C range check).
@@ -496,7 +472,7 @@ mod tests {
         // default) on the wire.
         for spec in [R820T_SPEC, SI5351C_SPEC] {
             let (o, log, out) = run(spec, &[RegOp::Write("1".into())]);
-            assert_eq!(o, ReplayOutcome::Failed);
+            assert_eq!(o, ReplayOutcome::Invalid);
             assert_eq!(log, Vec::<String>::new());
             assert_eq!(out, ["error: -w requires -n"]);
         }
@@ -515,21 +491,76 @@ mod tests {
     }
 
     #[test]
-    fn failed_operations_stop_without_argument_error_line() {
-        // Unlike the GPIO tools, the register tools print no
-        // "argument error" line — the dump/write helpers already
-        // printed, and the loop just breaks into usage().
+    fn invalid_register_commands_do_not_open_even_with_earlier_config_or_writes() {
+        for spec in [R820T_SPEC, SI5351C_SPEC] {
+            let too_high = (u16::from(spec.register_max) + 1).to_string();
+            for invalid in [
+                RegOp::Register(too_high),
+                RegOp::Write("256".into()),
+                RegOp::Write("abc".into()),
+            ] {
+                let ops = [
+                    RegOp::Config,
+                    RegOp::Register("5".into()),
+                    RegOp::Write("42".into()),
+                    RegOp::Read,
+                    invalid,
+                ];
+                let (outcome, calls, _) = run(spec, &ops);
+                assert_eq!(outcome, ReplayOutcome::Invalid);
+                assert_eq!(calls, Vec::<String>::new());
+            }
+            let ops = [
+                RegOp::Config,
+                RegOp::Write("1".into()),
+                RegOp::Register("5".into()),
+            ];
+            let (outcome, calls, _) = run(spec, &ops);
+            assert_eq!(outcome, ReplayOutcome::Invalid);
+            assert_eq!(calls, Vec::<String>::new());
+        }
+    }
+
+    #[test]
+    fn repeated_config_preserves_the_selected_register() {
+        for spec in [R820T_SPEC, SI5351C_SPEC] {
+            let ops = [
+                RegOp::Register("5".into()),
+                RegOp::Config,
+                RegOp::Write("42".into()),
+                RegOp::Config,
+                RegOp::Read,
+            ];
+            let (outcome, calls, _) = run(spec, &ops);
+            assert_eq!(outcome, ReplayOutcome::Completed);
+            assert_eq!(calls, ["config", "write 5 42", "config", "read Single(5)"]);
+        }
+    }
+
+    #[test]
+    fn device_failure_keeps_earlier_writes_and_stops_later_operations() {
+        let mut writes = Vec::new();
         let mut out = Vec::new();
         let outcome = replay_reg_ops(
             R820T_SPEC,
-            &[RegOp::Read, RegOp::Read],
-            &mut |_| Err(Error::NotFound),
-            &mut |_, _| Ok(()),
-            &mut || Ok(()),
-            &mut |line| out.push(line),
+            &[
+                RegOp::Register("5".into()),
+                RegOp::Write("42".into()),
+                RegOp::Config,
+                RegOp::Write("0".into()),
+            ],
+            || Some(()),
+            |(), _| Ok(()),
+            |(), register, value| {
+                writes.push((register, value));
+                Ok(())
+            },
+            |()| Err(Error::NotFound),
+            |line| out.push(line),
         );
         assert_eq!(outcome, ReplayOutcome::Failed);
-        assert_eq!(out, Vec::<String>::new());
+        assert_eq!(writes, [(5, 42)]);
+        assert!(out.is_empty(), "device errors are not argument errors");
     }
 
     #[test]

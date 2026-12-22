@@ -3,7 +3,7 @@
 //! tool's format. Read failures include the port and pin.
 
 use airspy_tools::gpio_cli::{
-    PIN_NUM_MAX, PIN_NUM_MIN, PORT_NUM_MAX, PORT_NUM_MIN, ReplayOutcome, dump_levels, gpio_command,
+    GpioMode, PIN_NUM_MAX, PIN_NUM_MIN, PORT_NUM_MAX, PORT_NUM_MIN, dump_levels, gpio_command,
     open_from_matches, ops_from_matches, replay_ops,
 };
 use libairspy_rs::commands::{GpioPin, GpioPort};
@@ -51,19 +51,15 @@ fn write_port_pin(device: &Device, port: GpioPort, pin: GpioPin, value: u8) -> R
     }
 }
 
-fn main() {
+fn main() -> std::process::ExitCode {
     airspy_tools::reset_sigpipe();
     let matches = gpio_command("airspy_gpio", "Read and write Airspy GPIO pins").get_matches();
 
-    let Some(device) = open_from_matches(&matches) else {
-        usage();
-        std::process::exit(1);
-    };
-
-    let ops = ops_from_matches(&matches);
-    let outcome = replay_ops(
-        &ops,
-        &mut |scope| {
+    replay_ops(
+        &ops_from_matches(&matches),
+        GpioMode::Levels,
+        || open_from_matches(&matches),
+        |device, scope| {
             dump_levels(
                 scope,
                 |port, pin| device.gpio_read(port, pin),
@@ -71,14 +67,8 @@ fn main() {
                 |line| println!("{line}"),
             )
         },
-        &mut |port, pin, value| write_port_pin(&device, port, pin, value),
-        &mut |line| println!("{line}"),
-    );
-
-    if outcome != ReplayOutcome::Completed {
-        usage();
-    }
-    // Deviation: C exits 0 even when an operation failed; a failed
-    // operation surfaces as status 1 here.
-    std::process::exit(i32::from(outcome == ReplayOutcome::Failed));
+        write_port_pin,
+        |line| println!("{line}"),
+    )
+    .finish(usage)
 }

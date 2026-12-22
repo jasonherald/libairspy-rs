@@ -135,97 +135,139 @@ pub enum ReadScope {
     PortPin(GpioPort, GpioPin),
 }
 
-/// How the replay ended, mirroring C `main()`'s `result` variable:
-/// still `AIRSPY_ERROR_OTHER` when no option ran at all (usage
-/// prints, exit stays 0), success (any option — including a bare
-/// `-p`/`-n` — succeeded last), or a failure that stopped the loop
-/// (usage prints; deviation: the binaries exit nonzero).
+/// Whether writes set a level or change the pin direction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GpioMode {
+    /// Level writes need no confirmation.
+    Levels,
+    /// Direction writes require explicit confirmation.
+    Directions {
+        /// The user supplied `--force`.
+        force: bool,
+    },
+}
+
+/// Result of a GPIO or register command.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReplayOutcome {
-    /// No operation was attempted.
+    /// No options to replay. Print usage but exit successfully.
     NoOps,
-    /// Every operation succeeded.
+    /// All options succeeded, including a bare selector.
     Completed,
-    /// An operation failed and stopped the replay.
+    /// Validation failed before opening a device.
+    Invalid,
+    /// Opening the device or executing an operation failed.
     Failed,
 }
 
-/// Replay the C getopt loop: `-p`/`-n` latch state, `-r`/`-w` act on
-/// it immediately, and the first failure stops the loop. `read` and
-/// `write` do the device work (and their own success/failure prints);
-/// `out` receives the loop's own messages — the C range errors and
-/// the `argument error: %s (%d)` line printed after a failed
-/// operation.
-///
-/// Deviation: C passes its 255 "unset" sentinel straight to
-/// `airspy_gpio_write`, putting a garbage `port_pin` on the wire; a
-/// `-w` without a latched port and pin is an error here.
-pub fn replay_ops(
-    ops: &[GpioOp],
-    read: &mut impl FnMut(ReadScope) -> Result<(), Error>,
-    write: &mut impl FnMut(GpioPort, GpioPin, u8) -> Result<(), Error>,
-    out: &mut impl FnMut(String),
+impl ReplayOutcome {
+    /// Preserve the C tools' usage rules and return status 1 on errors.
+    pub fn finish(self, usage: impl FnOnce()) -> std::process::ExitCode {
+        if self != Self::Completed {
+            usage();
+        }
+        match self {
+            Self::NoOps | Self::Completed => std::process::ExitCode::SUCCESS,
+            Self::Invalid | Self::Failed => std::process::ExitCode::FAILURE,
+        }
+    }
+}
+
+// A valid selector alone suppresses usage, but needs no device. Keep
+// ownership here so every return after open drops the device.
+pub(crate) fn execute_plan<D, A>(
+    actions: Vec<A>,
+    open: impl FnOnce() -> Option<D>,
+    mut execute: impl FnMut(&D, A) -> Result<(), Error>,
 ) -> ReplayOutcome {
-    let mut port: Option<GpioPort> = None;
-    let mut pin: Option<GpioPin> = None;
-    let mut outcome = ReplayOutcome::NoOps;
-    for op in ops {
-        let ok = match op {
-            GpioOp::Port(raw) => latch(raw, &GPIO_PORTS, &mut port, &mut outcome, out, "-p"),
-            GpioOp::Pin(raw) => latch(raw, &GPIO_PINS, &mut pin, &mut outcome, out, "-n"),
-            GpioOp::Read => {
-                let scope = match (port, pin) {
-                    (None, _) => ReadScope::All,
-                    (Some(port), None) => ReadScope::Port(port),
-                    (Some(port), Some(pin)) => ReadScope::PortPin(port, pin),
-                };
-                run_operation(read(scope), &mut outcome, out)
-            }
-            GpioOp::Write(raw) => match (parse_gpio_value(raw), port, pin) {
-                (Ok(value), Some(port), Some(pin)) => {
-                    run_operation(write(port, pin, value), &mut outcome, out)
-                }
-                (Err(message), _, _) => {
-                    out(format!("error: {message}"));
-                    false
-                }
-                _ => {
-                    out("error: -w requires -p and -n".into());
-                    false
-                }
-            },
-        };
-        if !ok {
+    if actions.is_empty() {
+        return ReplayOutcome::Completed;
+    }
+    let Some(device) = open() else {
+        return ReplayOutcome::Failed;
+    };
+    for action in actions {
+        if execute(&device, action).is_err() {
             return ReplayOutcome::Failed;
         }
     }
-    outcome
+    ReplayOutcome::Completed
 }
 
-/// The shared body of C's `-p`/`-n` cases: parse, range-check
-/// against the table, latch on success — and store `parse_u8`'s
-/// SUCCESS in the outcome, so a bare `-p` suppresses `usage()` just
-/// as C's `result` variable does. The range error prints C's exact
-/// message.
-fn latch<T: Copy>(
-    raw: &str,
-    table: &[T],
-    slot: &mut Option<T>,
-    outcome: &mut ReplayOutcome,
-    out: &mut impl FnMut(String),
-    flag: &str,
-) -> bool {
-    if let Some(value) = parse_u8(raw).and_then(|v| table.get(usize::from(v))) {
-        *slot = Some(*value);
-        *outcome = ReplayOutcome::Completed;
-        true
-    } else {
-        let max = table.len() - 1;
-        out(format!(
-            "Error parameter {flag} shall be between 0 and {max}"
-        ));
-        false
+enum GpioAction {
+    Read(ReadScope),
+    Write(GpioPort, GpioPin, u8),
+}
+
+fn selector<T: Copy>(raw: &str, table: &[T], flag: &str) -> Result<T, String> {
+    parse_u8(raw)
+        .and_then(|v| table.get(usize::from(v)))
+        .copied()
+        .ok_or_else(|| {
+            format!(
+                "Error parameter {flag} shall be between 0 and {}",
+                table.len() - 1
+            )
+        })
+}
+
+// Resolve selectors at each operation, even when a later option
+// changes them. Changing the port does not reset the selected pin.
+fn plan_gpio(ops: &[GpioOp], mode: GpioMode) -> Result<Vec<GpioAction>, String> {
+    if matches!(mode, GpioMode::Directions { force: false })
+        && ops.iter().any(|op| matches!(op, GpioOp::Write(_)))
+    {
+        return Err("error: -w reconfigures GPIO direction and can damage the GPIO/MCU; re-run with --force to confirm".into());
     }
+    let mut actions = Vec::new();
+    let mut port = None;
+    let mut pin = None;
+    for op in ops {
+        match op {
+            GpioOp::Port(raw) => port = Some(selector(raw, &GPIO_PORTS, "-p")?),
+            GpioOp::Pin(raw) => pin = Some(selector(raw, &GPIO_PINS, "-n")?),
+            GpioOp::Read => actions.push(GpioAction::Read(match (port, pin) {
+                (None, _) => ReadScope::All,
+                (Some(port), None) => ReadScope::Port(port),
+                (Some(port), Some(pin)) => ReadScope::PortPin(port, pin),
+            })),
+            GpioOp::Write(raw) => {
+                let value = parse_gpio_value(raw).map_err(|message| format!("error: {message}"))?;
+                let (Some(port), Some(pin)) = (port, pin) else {
+                    return Err("error: -w requires -p and -n".into());
+                };
+                actions.push(GpioAction::Write(port, pin, value));
+            }
+        }
+    }
+    Ok(actions)
+}
+
+/// Validate every option before opening USB, then run in command-line
+/// order. Device callbacks report their own errors. A failed operation
+/// stops execution without rolling back earlier writes.
+pub fn replay_ops<D>(
+    ops: &[GpioOp],
+    mode: GpioMode,
+    open: impl FnOnce() -> Option<D>,
+    mut read: impl FnMut(&D, ReadScope) -> Result<(), Error>,
+    mut write: impl FnMut(&D, GpioPort, GpioPin, u8) -> Result<(), Error>,
+    out: impl FnOnce(String),
+) -> ReplayOutcome {
+    if ops.is_empty() {
+        return ReplayOutcome::NoOps;
+    }
+    let actions = match plan_gpio(ops, mode) {
+        Ok(actions) => actions,
+        Err(message) => {
+            out(message);
+            return ReplayOutcome::Invalid;
+        }
+    };
+    execute_plan(actions, open, |device, action| match action {
+        GpioAction::Read(scope) => read(device, scope),
+        GpioAction::Write(port, pin, value) => write(device, port, pin, value),
+    })
 }
 
 /// The shared serial-number print and device open from both C tools'
@@ -254,25 +296,6 @@ pub fn open_from_matches(matches: &clap::ArgMatches) -> Option<libairspy_rs::Dev
         Err(err) => {
             println!("{context} failed: {} ({})", err.name(), err.code());
             None
-        }
-    }
-}
-
-/// The shared tail of C's `-r`/`-w` cases: on failure print
-/// `argument error: %s (%d)` and stop; on success mark progress.
-fn run_operation(
-    result: Result<(), Error>,
-    outcome: &mut ReplayOutcome,
-    out: &mut impl FnMut(String),
-) -> bool {
-    match result {
-        Ok(()) => {
-            *outcome = ReplayOutcome::Completed;
-            true
-        }
-        Err(err) => {
-            out(format!("argument error: {} ({})", err.name(), err.code()));
-            false
         }
     }
 }
@@ -411,22 +434,38 @@ mod tests {
 
     /// Recording harness: log every read scope and write.
     fn run(ops: &[GpioOp]) -> (ReplayOutcome, Vec<String>, Vec<String>) {
+        run_mode(ops, GpioMode::Levels)
+    }
+
+    fn run_mode(ops: &[GpioOp], mode: GpioMode) -> (ReplayOutcome, Vec<String>, Vec<String>) {
+        let mut opened = false;
         let log = std::cell::RefCell::new(Vec::new());
         let mut out = Vec::new();
         let outcome = replay_ops(
             ops,
-            &mut |scope| {
+            mode,
+            || {
+                opened = true;
+                Some(&log)
+            },
+            |log, scope| {
                 log.borrow_mut().push(format!("read {scope:?}"));
                 Ok(())
             },
-            &mut |port, pin, value| {
+            |log, port, pin, value| {
                 log.borrow_mut()
                     .push(format!("write {port:?} {pin:?} {value}"));
                 Ok(())
             },
-            &mut |line| out.push(line),
+            |line| out.push(line),
         );
-        (outcome, log.into_inner(), out)
+        let calls = log.into_inner();
+        assert_eq!(
+            opened,
+            !calls.is_empty(),
+            "unexpected device open for {ops:?}"
+        );
+        (outcome, calls, out)
     }
 
     #[test]
@@ -469,12 +508,12 @@ mod tests {
     #[test]
     fn range_errors_print_c_messages_and_stop() {
         let (o, log, out) = run(&[GpioOp::Port("8".into()), GpioOp::Read]);
-        assert_eq!(o, ReplayOutcome::Failed);
+        assert_eq!(o, ReplayOutcome::Invalid);
         assert_eq!(log, Vec::<String>::new());
         assert_eq!(out, ["Error parameter -p shall be between 0 and 7"]);
 
         let (o, _, out) = run(&[GpioOp::Pin("32".into())]);
-        assert_eq!(o, ReplayOutcome::Failed);
+        assert_eq!(o, ReplayOutcome::Invalid);
         assert_eq!(out, ["Error parameter -n shall be between 0 and 31"]);
     }
 
@@ -483,7 +522,7 @@ mod tests {
         // Deviation: C passes the 255 sentinel straight to
         // airspy_gpio_write, sending a garbage port_pin on the wire.
         let (o, log, out) = run(&[GpioOp::Write("1".into())]);
-        assert_eq!(o, ReplayOutcome::Failed);
+        assert_eq!(o, ReplayOutcome::Invalid);
         assert_eq!(log, Vec::<String>::new());
         assert_eq!(out, ["error: -w requires -p and -n"]);
     }
@@ -527,7 +566,7 @@ mod tests {
                 GpioOp::Write(raw.into()),
                 GpioOp::Read,
             ]);
-            assert_eq!(outcome, ReplayOutcome::Failed);
+            assert_eq!(outcome, ReplayOutcome::Invalid);
             assert_eq!(log, Vec::<String>::new());
             assert_eq!(out, ["error: -w requires 0 or 1"]);
         }
@@ -550,17 +589,113 @@ mod tests {
     }
 
     #[test]
-    fn failed_operation_prints_argument_error_and_stops() {
-        // C main(): dump/write result != SUCCESS → "argument error:
-        // %s (%d)" then the loop breaks.
+    fn late_invalid_gpio_options_prevent_all_device_access() {
+        for mode in [GpioMode::Levels, GpioMode::Directions { force: true }] {
+            for invalid in [
+                GpioOp::Pin("32".into()),
+                GpioOp::Port("8".into()),
+                GpioOp::Write("2".into()),
+                GpioOp::Port("abc".into()),
+            ] {
+                let ops = [
+                    GpioOp::Port("0".into()),
+                    GpioOp::Pin("1".into()),
+                    GpioOp::Write("1".into()),
+                    GpioOp::Read,
+                    invalid,
+                    GpioOp::Port("2".into()),
+                ];
+                let (outcome, calls, _) = run_mode(&ops, mode);
+                assert_eq!(outcome, ReplayOutcome::Invalid);
+                assert_eq!(calls, Vec::<String>::new());
+            }
+            for selector in [GpioOp::Port("0".into()), GpioOp::Pin("1".into())] {
+                let ops = [selector, GpioOp::Read, GpioOp::Write("1".into())];
+                let (outcome, calls, _) = run_mode(&ops, mode);
+                assert_eq!(outcome, ReplayOutcome::Invalid);
+                assert_eq!(calls, Vec::<String>::new());
+            }
+        }
+    }
+
+    #[test]
+    fn direction_confirmation_applies_before_reads_and_pin_survives_port_changes() {
+        let ops = [
+            GpioOp::Pin("3".into()),
+            GpioOp::Read,
+            GpioOp::Port("2".into()),
+            GpioOp::Write("1".into()),
+            GpioOp::Port("7".into()),
+            GpioOp::Read,
+            GpioOp::Write("0".into()),
+        ];
+        let unconfirmed = GpioMode::Directions { force: false };
+        let (outcome, calls, out) = run_mode(&ops, unconfirmed);
+        assert_eq!(outcome, ReplayOutcome::Invalid);
+        assert!(out[0].contains("--force"));
+        assert_eq!(calls, Vec::<String>::new());
+        assert_eq!(run_mode(&ops[..2], unconfirmed).1, ["read All"]);
+        let (outcome, calls, _) = run_mode(&ops, GpioMode::Directions { force: true });
+        assert_eq!(outcome, ReplayOutcome::Completed);
+        assert_eq!(
+            calls,
+            [
+                "read All",
+                "write Port2 Pin3 1",
+                "read PortPin(Port7, Pin3)",
+                "write Port7 Pin3 0"
+            ]
+        );
+    }
+
+    #[test]
+    fn execution_stops_if_open_fails() {
+        let outcome = execute_plan(vec![()], || None::<()>, |(), ()| Ok(()));
+        assert_eq!(outcome, ReplayOutcome::Failed);
+    }
+
+    #[test]
+    fn execution_drops_the_device_on_success_and_failure() {
+        struct Device<'a>(&'a mut bool);
+        impl Drop for Device<'_> {
+            fn drop(&mut self) {
+                *self.0 = true;
+            }
+        }
+        for (result, expected) in [
+            (Ok(()), ReplayOutcome::Completed),
+            (Err(Error::NotFound), ReplayOutcome::Failed),
+        ] {
+            let mut dropped = false;
+            let outcome = execute_plan(vec![result], || Some(Device(&mut dropped)), |_, r| r);
+            assert_eq!(outcome, expected);
+            assert!(dropped);
+        }
+    }
+
+    #[test]
+    fn device_failure_keeps_earlier_writes_and_stops_later_operations() {
+        let mut writes = Vec::new();
         let mut out = Vec::new();
         let outcome = replay_ops(
-            &[GpioOp::Read, GpioOp::Read],
-            &mut |_| Err(Error::NotFound),
-            &mut |_, _, _| Ok(()),
-            &mut |line| out.push(line),
+            &[
+                GpioOp::Port("0".into()),
+                GpioOp::Pin("1".into()),
+                GpioOp::Write("1".into()),
+                GpioOp::Read,
+                GpioOp::Write("0".into()),
+            ],
+            GpioMode::Levels,
+            || Some(()),
+            |(), _| Err(Error::NotFound),
+            |(), port, pin, value| {
+                writes.push((port, pin, value));
+                Ok(())
+            },
+            |line| out.push(line),
         );
         assert_eq!(outcome, ReplayOutcome::Failed);
-        assert_eq!(out, ["argument error: AIRSPY_ERROR_NOT_FOUND (-5)"]);
+        assert_eq!(writes, [(GpioPort::Port0, GpioPin::Pin1, 1)]);
+        assert!(out.is_empty(), "device errors are not argument errors");
     }
 }
