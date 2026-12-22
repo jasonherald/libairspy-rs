@@ -119,6 +119,18 @@ impl WavParams {
         self.channels * self.bytes_per_sample()
     }
 
+    /// Compute `dwAvgBytesPerSec` from the selected output rate in frames
+    /// per second. The frame size includes every channel.
+    ///
+    /// # Errors
+    ///
+    /// Reject rates whose byte count per second exceeds the 32-bit field.
+    pub fn byte_rate(&self, samples_per_sec: u32) -> Result<u32, &'static str> {
+        samples_per_sec
+            .checked_mul(u32::from(self.block_align()))
+            .ok_or("WAV byte rate exceeds 32 bits")
+    }
+
     /// Largest whole-frame payload below the 4 GiB file limit.
     pub fn max_data_bytes(&self) -> u64 {
         let frame = u64::from(self.block_align());
@@ -179,9 +191,7 @@ pub fn wav_header_finalized(
     if !data_len.is_multiple_of(u32::from(block_align)) {
         return Err("WAV data ends partway through a sample frame");
     }
-    let avg_bytes_per_sec = samples_per_sec
-        .checked_mul(u32::from(block_align))
-        .ok_or("WAV byte rate exceeds 32 bits")?;
+    let avg_bytes_per_sec = params.byte_rate(samples_per_sec)?;
 
     let mut bytes = wav_header_placeholder();
     let riff_size = file_pos - RIFF_SIZE_EXCLUDED;
@@ -296,7 +306,10 @@ mod tests {
                 header[AVG_BYTES_PER_SEC_OFFSET..BLOCK_ALIGN_OFFSET],
                 (max_rate * u32::from(width)).to_le_bytes()
             );
-            assert!(wav_header_finalized(header_len, &params, max_rate + 1).is_err());
+            assert_eq!(
+                wav_header_finalized(header_len, &params, max_rate + 1),
+                Err("WAV byte rate exceeds 32 bits")
+            );
         }
     }
 

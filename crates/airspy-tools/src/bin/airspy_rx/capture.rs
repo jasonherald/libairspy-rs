@@ -213,6 +213,41 @@ fn prepare_output(
     })
 }
 
+/// Check the resolved output Hz, which can differ from the requested index.
+fn validate_output_rate(config: &Config, rate: u32) -> Result<(), String> {
+    if config.receive_wav
+        && let Err(reason) = config.wav_params.byte_rate(rate)
+    {
+        return Err(format!(
+            "{reason} ({rate} Hz, {} bytes per frame). Select a lower sample rate.",
+            config.wav_params.block_align()
+        ));
+    }
+    Ok(())
+}
+
+fn setup_capture(
+    config: &Config,
+    rate: u32,
+    open: impl FnOnce(&Config) -> Result<Destination, ()>,
+    install_handler: impl FnOnce() -> Result<(), ()>,
+) -> Result<Arc<Mutex<RxShared>>, ()> {
+    validate_output_rate(config, rate).map_err(|message| rx_diagnostic!("{message}"))?;
+
+    // Opening a FIFO can block waiting for a reader. Leave the default
+    // signal dispositions in place until output setup returns. Our handler
+    // only sets a flag and cannot cancel a blocking open.
+    let output = prepare_output(config, open(config)?, rate)?;
+    let shared = Arc::new(Mutex::new(output));
+    rx_diagnostic!("Stop with Ctrl-C");
+    if install_handler().is_err() {
+        // Replace the WAV placeholder with a valid empty header.
+        finalize_output(config, &shared, rate);
+        return Err(());
+    }
+    Ok(shared)
+}
+
 pub(super) fn record(
     radio: impl Radio,
     config: &Config,
@@ -221,19 +256,9 @@ pub(super) fn record(
     install_handler: impl FnOnce() -> Result<(), ()>,
     interrupted: &AtomicBool,
 ) -> i32 {
-    // Opening a FIFO can block waiting for a reader. Leave the default
-    // signal dispositions in place until output setup returns. Our handler
-    // only sets a flag and cannot cancel a blocking open.
-    let Ok(output) = open(config).and_then(|writer| prepare_output(config, writer, rate)) else {
+    let Ok(shared) = setup_capture(config, rate, open, install_handler) else {
         return 1;
     };
-    let shared = Arc::new(Mutex::new(output));
-    rx_diagnostic!("Stop with Ctrl-C");
-    if install_handler().is_err() {
-        // Replace the WAV placeholder with a valid empty header.
-        finalize_output(config, &shared, rate);
-        return 1;
-    }
     let mut session = Session {
         radio,
         accepting: Arc::default(),

@@ -165,6 +165,11 @@ the timestamp used local time despite the `Z`, and all names ended
 in `_IQ.wav`. For older recordings, check the WAV channel count to
 distinguish IQ (two) from real (one).
 
+After resolving the sample rate, `-w` checks that the output rate times
+the bytes per frame fits the WAV header's 32-bit byte rate. If it
+overflows, the tool exits with status 1 before opening the file, starting
+RX or enabling bias power. This limit only applies to WAV output.
+
 The tool creates the file exclusively during setup. Two captures with
 the same suffix, second and integer kHz can have the same name. If the
 name already exists, the command exits with status 1 and leaves the

@@ -52,6 +52,21 @@ fn assert_clear_halt(c: &crate::transport::mock::ControlCall) {
 }
 
 #[test]
+fn an_index_can_select_rates_above_the_literal_khz_range() {
+    // This unusual firmware entry is valid for the driver. The caller
+    // must still check whether its output format can encode the rate (#175).
+    const IQ_HZ: u32 = 536_870_912;
+    let (transport, mut device) = device_with_rates(&[IQ_HZ]);
+    transport.take_recorded();
+    device.set_sample_type(SampleType::Float32Iq).expect("IQ");
+    assert_selected(&transport, &device, 0, 0, IQ_HZ);
+    device
+        .set_sample_type(SampleType::Float32Real)
+        .expect("real");
+    assert_selected(&transport, &device, 0, 0, 1_073_741_824);
+}
+
+#[test]
 fn advertised_rates_and_indices_select_the_same_firmware_entry() {
     // The first IQ rate is also the second real/RAW rate. Check
     // literal Hz before and after changing formats on the same handle.

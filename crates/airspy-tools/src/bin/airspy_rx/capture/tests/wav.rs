@@ -11,7 +11,7 @@ use super::super::prepare_output;
 use super::{
     FIXTURE_RATE_HZ, FakeRadio, SETTLED_IQ, Script, WAV_HEADER_LEN, capture_config, record,
 };
-use crate::tests::configured_format;
+use crate::tests::scripted_selection;
 use crate::{
     Destination, apply_byte_budget, capture_status, finalize_output, wav_header_placeholder,
 };
@@ -27,7 +27,7 @@ fn record_adc(options: &[&str]) -> Vec<u8> {
     let path = dir.path().join("capture");
     let mut config = capture_config(options);
     config.path = path.to_str().expect("fixture path").to_owned();
-    let format = configured_format(&config, FIXTURE_RATE_HZ);
+    let (format, rate) = scripted_selection(&config, FIXTURE_RATE_HZ);
     let pcm = ADC_CODES.map(|word| {
         i16::try_from((i32::from(word) - ADC_MIDPOINT) << SAMPLE_SHIFT).expect("12-bit ADC")
     });
@@ -42,7 +42,7 @@ fn record_adc(options: &[&str]) -> Vec<u8> {
         dropped_samples: 0,
     };
     let writer = crate::open_output(&config).expect("open output");
-    let mut output = prepare_output(&config, writer, FIXTURE_RATE_HZ).expect("setup");
+    let mut output = prepare_output(&config, writer, rate).expect("setup");
     output.settling_frames = 0;
     let shared = Mutex::new(output);
     assert!(!crate::on_transfer(
@@ -52,7 +52,7 @@ fn record_adc(options: &[&str]) -> Vec<u8> {
         config.packing,
         &transfer
     ));
-    assert!(finalize_output(&config, &shared, FIXTURE_RATE_HZ));
+    assert!(finalize_output(&config, &shared, rate));
     fs::read(path).expect("recording")
 }
 

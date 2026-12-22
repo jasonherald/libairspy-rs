@@ -28,6 +28,10 @@ by crates.io publishes of `libairspy-rs`.
   IQ recordings keep the `_IQ.wav` suffix. Scripts collecting real samples
   (`-t 1`, `-t 3` or `-t 4`) should now match `_REAL.wav`
   ([#139](https://github.com/jasonherald/libairspy-rs/issues/139)).
+- `airspy_rx -w` now rejects a byte rate too large for the WAV header
+  before opening the recording, starting RX or enabling bias power.
+  This also covers rates selected by firmware table index
+  ([#175](https://github.com/jasonherald/libairspy-rs/issues/175)).
 
 ## [0.4.1] - 2026-12-22
 
