@@ -54,6 +54,11 @@ by crates.io publishes of `libairspy-rs`.
   release open radios before terminating by SIGPIPE on Unix. A failed
   output stops queued operations and prevents a partial backup
   ([#186](https://github.com/jasonherald/libairspy-rs/issues/186)).
+- `airspy_info` now exits with status 1 when it cannot open a matching
+  radio, discovery fails, or a board identity read fails. It still
+  reports other opened boards. Reaching the end of a successful scan
+  remains a normal exit
+  ([#134](https://github.com/jasonherald/libairspy-rs/issues/134)).
 
 ## [0.4.1] - 2026-12-22
 

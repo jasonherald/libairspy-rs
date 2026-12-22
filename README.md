@@ -94,8 +94,7 @@ The driver checks the full rate table when opening a radio. Use
 `device.try_samplerates()?` to check the result. A failed probe
 disables rate selection and RX on that handle. Diagnostics and verified
 maintenance remain available. Check the connection and reopen to retry.
-`airspy_info` lists the other radios and exits with a failure status if
-any rate probe failed.
+`airspy_info` still prints the identity of a board whose rate probe fails.
 
 The driver only infers rates when a stalled count request
 and a complete firmware version identify [rc3's two fixed rates](https://github.com/airspy/airspyone_firmware/blob/v1.0.0-rc3/common/airspy_commands.h#L40-L42).
@@ -285,6 +284,20 @@ example, `-n 16` writes 24 bytes. The tool rejects partial
 groups before opening the radio or output. Omit `-n` to stream the
 original bytes unchanged. For other sample counts, use unpacked RAW
 (`-t 5 -p 0`) or a converted sample type.
+
+## Checking radios with `airspy_info`
+
+`airspy_info` exits with status 0 when it opens at least one matching
+radio and reads every opened board's identity and sample rates. It exits
+with status 1 if no radio opens, the requested serial is missing, a scan
+fails, or any board ID, firmware, part ID, serial or rate read fails.
+It continues reporting the other opened boards. Scripts can use stdout
+for the available results and stderr for diagnostics.
+
+Discovery stops normally when the driver reports no further matches
+after a successful open, or when the 32-board limit is reached.
+The driver skips devices it cannot claim, so success only covers the
+boards it opened. As in the C library, `-s 0` leaves the serial unfiltered.
 
 ## Closed output pipes
 
