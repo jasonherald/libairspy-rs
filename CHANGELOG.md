@@ -67,6 +67,14 @@ by crates.io publishes of `libairspy-rs`.
   Stdout, FIFOs and devices still stream directly
   ([#162](https://github.com/jasonherald/libairspy-rs/issues/162)).
 
+### Capture size validation
+
+- `airspy_rx -n` now checks the byte count for the selected format before
+  opening a device or output. Large requests could previously wrap to
+  zero bytes and report success. WAV mode validates the full request
+  before applying the file size cap
+  ([#110](https://github.com/jasonherald/libairspy-rs/issues/110)).
+
 ## [0.4.0] - 2026-12-19
 
 ### Breaking changes and migration from 0.3.x
