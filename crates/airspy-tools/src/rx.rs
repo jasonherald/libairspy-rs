@@ -1,5 +1,5 @@
 //! Shared logic for the `airspy_rx` binary, ported from
-//! `airspy-tools/src/airspy_rx.c`: WAV header handling, C-semantics
+//! `airspy-tools/src/airspy_rx.c`: WAV header handling,
 //! argument parsing helpers, transfer byte accounting, and the
 //! streaming-rate tracker. Everything here is hardware-free and
 //! unit-tested; the binary wires it to a live device.
@@ -7,9 +7,8 @@
 use libairspy_rs::Samples;
 use libairspy_rs::commands::SampleType;
 
+pub use crate::parse_u32;
 use crate::wav::WavParams;
-
-use crate::{ParseU64Error, parse_u64};
 
 /// `FREQ_ONE_MHZ` in `airspy_rx.c`.
 pub const FREQ_ONE_MHZ: u32 = 1_000_000;
@@ -48,15 +47,6 @@ const RATE_WINDOW_BUFFERS: u32 = 50;
 /// The EWMA weight in `rx_callback`'s
 /// `average_rate += 0.2f * (rate - average_rate)`.
 const RATE_EWMA_WEIGHT: f32 = 0.2;
-
-/// `parse_u32` in `airspy_rx.c`: the same prefix detection as
-/// [`parse_u64`], then `strtoul` — which is 64-bit on the LP64
-/// platforms upstream targets, so out-of-range values saturate to
-/// `ULONG_MAX` and then truncate into the `uint32_t` result.
-#[allow(clippy::cast_possible_truncation)]
-pub fn parse_u32(s: &str) -> Result<u32, ParseU64Error> {
-    parse_u64(s).map(|v| v as u32)
-}
 
 /// Accumulate a hex significand (digits around an optional point).
 /// Returns `(mantissa, scale, consumed)` where `scale` is a binary
@@ -236,8 +226,8 @@ pub fn bytes_to_xfer(
     } else {
         u64::from(params.bits_per_sample)
     };
-    // C's unsigned arithmetic wraps; the only values that can wrap
-    // are >= SAMPLES_TO_XFER_MAX, which the caller rejects anyway.
+    // C's intermediate bit count can wrap even for a valid sample
+    // count. Checked byte-budget arithmetic is tracked in #110.
     samples_to_xfer
         .wrapping_mul(bits)
         .wrapping_mul(u64::from(params.channels))
@@ -402,22 +392,6 @@ mod tests {
         assert_eq!(BIAST_MAX, 1);
         assert_eq!(SAMPLES_TO_XFER_MAX, 0x8000_0000_0000_0000);
         assert_eq!(FD_BUFFER_SIZE, 16 * 1024);
-    }
-
-    #[test]
-    fn parse_u32_follows_c_strtoul_truncation() {
-        // parse_u32 in airspy_rx.c stores strtoul's unsigned long
-        // (64-bit on the LP64 platforms upstream targets) into a
-        // uint32_t — values beyond 32 bits truncate, overflow
-        // saturates to ULONG_MAX first.
-        assert_eq!(parse_u32("42"), Ok(42));
-        assert_eq!(parse_u32("0x10"), Ok(16));
-        assert_eq!(parse_u32("0b101"), Ok(5));
-        assert_eq!(parse_u32("0x1FFFFFFFF"), Ok(0xFFFF_FFFF));
-        assert_eq!(parse_u32("-1"), Ok(0xFFFF_FFFF));
-        assert_eq!(parse_u32("99999999999999999999999"), Ok(0xFFFF_FFFF));
-        assert!(parse_u32("12abc").is_err());
-        assert!(parse_u32("").is_err());
     }
 
     #[test]

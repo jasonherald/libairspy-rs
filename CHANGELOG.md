@@ -28,6 +28,14 @@ by crates.io publishes of `libairspy-rs`.
   cancel and let the owner complete shutdown
   ([#105](https://github.com/jasonherald/libairspy-rs/issues/105)).
 
+### Unsigned CLI arguments
+
+- Reject signs, whitespace, malformed prefixes and overflow in board
+  serials, flash addresses and lengths, and `airspy_rx` integer options.
+  An oversized value such as `-b 4294967297` could previously enable
+  bias power. Decimal, hexadecimal and binary input remain supported
+  ([#107](https://github.com/jasonherald/libairspy-rs/issues/107)).
+
 ## [0.4.0] - 2026-12-19
 
 ### Breaking changes and migration from 0.3.x
