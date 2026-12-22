@@ -210,7 +210,7 @@ fn prepare_output(
         settling_frames: rate.div_ceil(SETTLING_INTERVALS_PER_SECOND),
         remaining,
         buf: Vec::new(),
-        write_failed: false,
+        write_error: None,
     })
 }
 

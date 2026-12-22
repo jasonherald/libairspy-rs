@@ -55,9 +55,17 @@ by crates.io publishes of `libairspy-rs`.
   writing data or counting toward `-n`. With `-b 1` it first skips 33
   blocks to drain samples queued before power was enabled. The new
   `stream::MAX_RX_BACKLOG_BLOCKS` constant bounds the host backlog.
-  A failed tune leaves an empty
-  capture with a finalized header in WAV mode
+  In WAV mode a failed tune leaves an empty capture with a finalized header
   ([#109](https://github.com/jasonherald/libairspy-rs/issues/109)).
+
+### Named capture files
+
+- `airspy_rx -r` preserves existing recordings and leaves new paths
+  absent if tuning or RX startup fails. The first nonempty write after
+  settling truncates an existing regular file in place. A new file
+  appears after the first block is written and cannot replace a file
+  created during startup. Stdout, FIFOs and devices still stream directly
+  ([#162](https://github.com/jasonherald/libairspy-rs/issues/162)).
 
 ## [0.4.0] - 2026-12-19
 

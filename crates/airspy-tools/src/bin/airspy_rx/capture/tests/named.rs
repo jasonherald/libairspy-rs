@@ -1,0 +1,208 @@
+//! Use the real output setup and finalization with scripted RX events.
+
+use std::fs;
+use std::path::Path;
+
+use super::Step::{Handler, Off, On, Ready, Start, Stop, Stream, Tune, Worker};
+use super::{FIXTURE_RATE_HZ, FakeRadio, SETTLED_IQ, Script, capture_config, record};
+
+const ORIGINAL: &[u8] = b"existing capture";
+
+fn capture(script: &Script, path: &Path, count: &str, after_open: impl FnOnce()) -> i32 {
+    let mut config = capture_config(&["-n", count, "-b", "1"]);
+    config.path = path.to_str().expect("fixture path").to_owned();
+    record(
+        FakeRadio::new(script),
+        &config,
+        FIXTURE_RATE_HZ,
+        crate::open_output,
+        || {
+            after_open();
+            script.step(Handler).then_some(()).ok_or(())
+        },
+        &script.interrupted,
+    )
+}
+
+#[test]
+fn failures_before_recording_leave_the_requested_path_untouched() {
+    for failures in [
+        &[Tune],
+        &[Start],
+        &[Worker],
+        &[Ready],
+        &[On],
+        &[Stream],
+        &[Handler],
+    ] {
+        for existing in [true, false] {
+            let dir = tempfile::tempdir().expect("capture directory");
+            let path = dir.path().join("samples");
+            if existing {
+                fs::write(&path, ORIGINAL).expect("original");
+            }
+            let script = Script {
+                failures,
+                ..Script::default()
+            };
+            assert_eq!(capture(&script, &path, "1", || {}), 1);
+            let steps = script.steps();
+            assert!(steps.contains(&failures[0]));
+            if failures == &[Tune] {
+                // A failed tune must never even install the callback.
+                assert_eq!(steps, [Handler, Tune, Stop]);
+            } else if steps.contains(&On) {
+                assert!(steps.ends_with(&[Off, Stop]));
+            } else if steps.contains(&Start) {
+                assert!(steps.ends_with(&[Stop]));
+            }
+            if existing {
+                assert_eq!(fs::read(&path).expect("original"), ORIGINAL, "{steps:?}");
+            }
+            assert_eq!(
+                dir.path().read_dir().expect("files").count(),
+                usize::from(existing),
+                "{steps:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn cancelling_before_samples_does_not_publish_an_empty_file() {
+    let dir = tempfile::tempdir().expect("capture directory");
+    let script = Script {
+        interrupt_at: Some(Stream),
+        ..Script::default()
+    };
+    assert_eq!(capture(&script, &dir.path().join("samples"), "1", || {}), 0);
+    assert!(script.steps().ends_with(&[On, Stream, Off, Stop]));
+    assert_eq!(dir.path().read_dir().expect("files").count(), 0);
+}
+
+#[test]
+fn settled_data_replaces_old_bytes_and_survives_incomplete_rx_and_stop_errors() {
+    for (failures, count, status) in [(&[][..], "1", 0), (&[], "2", 1), (&[Stop], "1", 1)] {
+        let dir = tempfile::tempdir().expect("capture directory");
+        let path = dir.path().join("samples");
+        fs::write(&path, ORIGINAL).expect("original");
+        let script = Script {
+            failures,
+            ..Script::default()
+        };
+        assert_eq!(capture(&script, &path, count, || {}), status);
+        assert!(script.steps().ends_with(&[Off, Stop]));
+        assert_eq!(
+            fs::read(&path).expect("IQ"),
+            SETTLED_IQ.map(i16::to_le_bytes).as_flattened()
+        );
+    }
+}
+
+#[test]
+fn new_recording_contains_only_settled_samples() {
+    let dir = tempfile::tempdir().expect("capture directory");
+    let path = dir.path().join("samples");
+    assert_eq!(
+        capture(&Script::default(), &path, "1", || assert!(!path.exists())),
+        0
+    );
+    assert_eq!(
+        fs::read(&path).expect("IQ"),
+        SETTLED_IQ.map(i16::to_le_bytes).as_flattened()
+    );
+}
+
+#[test]
+fn concurrent_creation_fails_capture_and_cleans_up_power() {
+    let dir = tempfile::tempdir().expect("capture directory");
+    let path = dir.path().join("samples");
+    let script = Script::default();
+    assert_eq!(
+        capture(&script, &path, "1", || fs::write(&path, ORIGINAL)
+            .expect("other writer")),
+        1
+    );
+    assert!(script.steps().ends_with(&[On, Stream, Off, Stop]));
+    assert_eq!(fs::read(&path).expect("other writer"), ORIGINAL);
+    assert_eq!(dir.path().read_dir().expect("files").count(), 1);
+}
+
+#[test]
+fn invalid_destination_fails_before_tuning_or_power() {
+    let dir = tempfile::tempdir().expect("capture directory");
+    let file = dir.path().join("file");
+    fs::write(&file, ORIGINAL).expect("original");
+    for path in [
+        dir.path().to_owned(),
+        dir.path().join("missing/samples"),
+        dir.path().join("missing/"),
+        dir.path().join("missing/."),
+        file.join("samples"),
+    ] {
+        let script = Script::default();
+        assert_eq!(capture(&script, &path, "1", || {}), 1);
+        assert_eq!(script.steps(), []);
+    }
+    assert_eq!(fs::read(&file).expect("original"), ORIGINAL);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn device_streams_skip_truncation_and_report_flush_errors() {
+    let dir = tempfile::tempdir().expect("capture directory");
+    for (device, expected) in [("/dev/null", 0), ("/dev/full", 1)] {
+        let path = dir.path().join(format!("device-{expected}"));
+        std::os::unix::fs::symlink(device, &path).expect("device link");
+        let script = Script::default();
+        assert_eq!(capture(&script, &path, "1", || {}), expected);
+        assert!(script.steps().ends_with(&[On, Stream, Off, Stop]));
+        assert!(path.is_symlink());
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn missing_link_target_is_published_only_after_setup_and_without_clobbering() {
+    use std::os::unix::fs::symlink;
+
+    let dir = tempfile::tempdir().expect("capture directory");
+    let link = dir.path().join("capture");
+    let data = dir.path().join("data");
+    fs::create_dir(&data).expect("data directory");
+    let target = data.join("samples");
+    symlink("data/next", &link).expect("relative link");
+    symlink(&target, data.join("next")).expect("absolute link");
+
+    let failed = Script {
+        failures: &[Worker],
+        ..Script::default()
+    };
+    assert_eq!(capture(&failed, &link, "1", || {}), 1);
+    assert!(failed.steps().ends_with(&[Worker, Stop]));
+    assert!(!target.exists());
+
+    let race = Script::default();
+    assert_eq!(
+        capture(&race, &link, "1", || fs::write(&target, ORIGINAL)
+            .expect("other writer")),
+        1
+    );
+    assert!(race.steps().ends_with(&[Off, Stop]));
+    assert_eq!(fs::read(&target).expect("other recording"), ORIGINAL);
+    fs::remove_file(&target).expect("clear target");
+
+    assert_eq!(capture(&Script::default(), &link, "1", || {}), 0);
+    assert_eq!(
+        fs::read(&target).expect("samples"),
+        SETTLED_IQ.map(i16::to_le_bytes).as_flattened()
+    );
+    assert_eq!(
+        link.read_link().expect("relative link"),
+        Path::new("data/next")
+    );
+    assert_eq!(
+        data.join("next").read_link().expect("absolute link"),
+        target
+    );
+}

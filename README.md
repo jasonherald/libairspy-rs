@@ -112,9 +112,29 @@ on the device, iterator or async stream to distinguish a requested stop
 from a disconnect or exhausted retries. A successful `stop_rx()` alone
 cannot tell you why the stream ended.
 
-Use a new capture filename with `airspy_rx -r`. The tool can still
-truncate an existing file before RX startup or tuning fails
-([#162](https://github.com/jasonherald/libairspy-rs/issues/162)).
+### Recording to a file
+
+With the 0.4.0 tools, use a fresh filename for `airspy_rx -r`. A failed
+tune or RX startup can truncate an existing recording.
+
+On the development branch, `airspy_rx -r <file>` leaves the destination
+untouched until the first nonempty write after settling. Use a fresh
+filename to keep a previous recording even if capture starts successfully.
+
+- An existing regular file is truncated **in place** when that write
+  begins. Links and permissions are preserved. A write error can leave
+  an empty or partial recording. A later disconnect or shutdown failure
+  keeps the samples already written and returns status 1.
+- For a new file, the tool writes the first block to a temporary file
+  in the same directory, then publishes it without overwriting a file
+  created during setup. A symlink to a missing file stays in place
+  while the tool stages its target. On Unix, new files are private by default.
+- Use `-r -` for stdout. FIFOs and devices still stream directly.
+  The shell opens its own redirects before the tool runs, so
+  `-r - > file` cannot protect a previous recording.
+
+This applies to `-r` only. Automatic WAV output (`-w`) writes a header
+during setup and can leave an empty WAV on failure.
 
 ### Tuning and the first recorded samples
 

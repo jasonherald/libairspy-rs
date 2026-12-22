@@ -8,7 +8,10 @@ use libairspy_rs::{Error, Samples, commands::SampleType};
 
 use super::{Radio, Session, Transfer, record};
 use crate::tests::capture_config;
-use Step::{Data, Flush, Handler, Header, Off, On, Open, Ready, Start, Stop, Stream, Tune};
+use Step::{Data, Flush, Handler, Header, Off, On, Open, Ready, Start, Stop, Stream, Tune, Worker};
+
+#[path = "tests/named.rs"]
+mod named;
 
 // Simulated output rate shared by the fake radio and WAV assertions.
 const FIXTURE_RATE_HZ: u32 = 6_000_000;
@@ -20,6 +23,7 @@ enum Step {
     Flush,
     Handler,
     Start,
+    Worker,
     Tune,
     Ready,
     On,
@@ -130,9 +134,15 @@ impl Radio for FakeRadio<'_> {
         if !self.script.step(Start) {
             return Err(Error::Other);
         }
-        // An early callback, a full backlog from before bias ON, and two
-        // blocks spanning the settling interval. Only the last IQ is valid.
-        assert!(callback(block(&vec![11; QUEUED_FRAMES * 2])));
+        // Deliver enough early callbacks to exceed the settling interval
+        // before start returns, even if a worker then fails to start.
+        let early = vec![11; QUEUED_FRAMES * 2];
+        for _ in 0..3 {
+            assert!(callback(block(&early)));
+        }
+        if !self.script.step(Worker) {
+            return Err(Error::StreamingThread);
+        }
         let before_power = vec![17; QUEUED_FRAMES * 2];
         let queued = [vec![22; QUEUED_FRAMES * 2], vec![33; QUEUED_FRAMES * 2]];
         self.deliver = Some(Box::new(move |powered| {
@@ -341,7 +351,7 @@ fn rx_stopping_after_tune_before_bias_still_stops_and_flushes() {
     assert_eq!(script.capture("1", false), 1);
     assert_eq!(
         script.steps(),
-        [Open, Handler, Tune, Start, Ready, Stop, Flush]
+        [Open, Handler, Tune, Start, Worker, Ready, Stop, Flush]
     );
 }
 
@@ -352,14 +362,16 @@ fn successful_capture_only_powers_the_recording() {
     assert_eq!(
         script.steps(),
         [
-            Open, Handler, Tune, Start, Ready, On, Stream, Data, Off, Stop, Flush
+            Open, Handler, Tune, Start, Worker, Ready, On, Stream, Data, Off, Stop, Flush
         ]
     );
     let script = Script::default();
     assert_eq!(script.capture("0", false), 0);
     assert_eq!(
         script.steps(),
-        [Open, Handler, Tune, Start, Ready, Stream, Data, Stop, Flush]
+        [
+            Open, Handler, Tune, Start, Worker, Ready, Stream, Data, Stop, Flush
+        ]
     );
 }
 
