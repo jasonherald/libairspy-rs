@@ -40,6 +40,11 @@ by crates.io publishes of `libairspy-rs`.
   report the port and pin, and exit with status 1. A later successful
   read can no longer hide the failure or allow a queued write to run
   ([#130](https://github.com/jasonherald/libairspy-rs/issues/130)).
+- `Device::gpio_write` and `Device::gpiodir_write` now return
+  `Error::InvalidParam` for values outside 0 or 1 before any USB
+  transfer. Both GPIO tools check all write values before opening the
+  radio and exit with status 2 for an invalid value
+  ([#131](https://github.com/jasonherald/libairspy-rs/issues/131)).
 
 ## [0.4.1] - 2026-12-22
 

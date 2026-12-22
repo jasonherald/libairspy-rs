@@ -23,6 +23,29 @@ mod tests {
     }
 
     #[test]
+    fn nonbinary_writes_fail_before_opening_either_gpio_tool() {
+        for binary in [GPIO, GPIODIR] {
+            for (flag, value) in [("-w", "2"), ("--write", "255")] {
+                // Keep the target unspecified even if validation regresses.
+                // Opening by serial would print the selection on stdout.
+                let mut command = Command::new(binary);
+                if binary == GPIODIR {
+                    command.arg("--force");
+                }
+                let output = command
+                    .args(["-s", "1", flag, value])
+                    .output()
+                    .expect("run GPIO tool");
+                assert_eq!(output.status.code(), Some(2), "{output:?}");
+                assert_eq!(output.stdout, b"");
+                let error = String::from_utf8(output.stderr).expect("write error");
+                assert!(error.contains("--write"), "{error}");
+                assert!(error.contains("0 or 1"), "{error}");
+            }
+        }
+    }
+
+    #[test]
     fn direction_write_requires_force_before_opening_the_device() {
         // No port or pin is selected, so a regressed guard cannot write a
         // valid target. Opening by serial would print the selection first.

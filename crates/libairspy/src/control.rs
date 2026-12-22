@@ -172,13 +172,6 @@ impl Device {
         )
     }
 
-    /// Write a GPIO level (`airspy_gpio_write`): `wValue` carries the
-    /// level (0 or 1), `wIndex` packs `port << 5 | pin`.
-    pub fn gpio_write(&self, port: GpioPort, pin: GpioPin, value: u8) -> Result<()> {
-        let port_pin = u16::from((port as u8) << 5 | pin as u8);
-        self.out_setter(Command::GpioWrite, u16::from(value), port_pin, &[])
-    }
-
     /// Toggle the bias tee (`airspy_set_rf_bias` — a GPIO write to
     /// port 1 pin 13).
     pub fn set_rf_bias(&self, enabled: bool) -> Result<()> {

@@ -99,9 +99,17 @@ pub fn parse_u8(s: &str) -> Option<u8> {
     u8::try_from(value).ok()
 }
 
-/// One replayed occurrence of the C getopt loop's options, in
-/// command-line order. Values stay raw strings — C parses each at
-/// its own loop iteration.
+// Both C tools document 0 and 1 in usage(). Keep the full byte
+// parser for register writes and port/pin selection.
+fn parse_gpio_value(raw: &str) -> Result<u8, &'static str> {
+    match parse_u8(raw) {
+        Some(value @ (0 | 1)) => Ok(value),
+        _ => Err("-w requires 0 or 1"),
+    }
+}
+
+/// One option in command-line order. Retain the original decimal
+/// strings for replay, including writes already checked by clap.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GpioOp {
     /// `-p <port>` — latch the port for later operations.
@@ -173,11 +181,14 @@ pub fn replay_ops(
                 };
                 run_operation(read(scope), &mut outcome, out)
             }
-            GpioOp::Write(raw) => match (parse_u8(raw), port, pin) {
-                (Some(value), Some(port), Some(pin)) => {
+            GpioOp::Write(raw) => match (parse_gpio_value(raw), port, pin) {
+                (Ok(value), Some(port), Some(pin)) => {
                     run_operation(write(port, pin, value), &mut outcome, out)
                 }
-                (None, _, _) => false,
+                (Err(message), _, _) => {
+                    out(format!("error: {message}"));
+                    false
+                }
                 _ => {
                     out("error: -w requires -p and -n".into());
                     false
@@ -313,6 +324,9 @@ pub fn gpio_command(name: &'static str, about: &'static str) -> clap::Command {
                 .long("write")
                 .value_name("v")
                 .action(clap::ArgAction::Append)
+                // Check every write before opening USB. replay_ops also
+                // accepts operations constructed directly by callers.
+                .value_parser(|raw: &str| parse_gpio_value(raw).map(|_| raw.to_owned()))
                 .help("write the selection set by the last -p/-n with value<v>[0,1]"),
         )
         .arg(crate::serial_arg())
@@ -475,31 +489,48 @@ mod tests {
     }
 
     #[test]
-    fn write_value_passes_through_like_c() {
-        // C's usage says [0,1] but parse_u8 accepts any byte and the
-        // library forwards it; faithful.
-        let (o, log, _) = run(&[
-            GpioOp::Port("1".into()),
-            GpioOp::Pin("7".into()),
-            GpioOp::Write("255".into()),
-        ]);
-        assert_eq!(o, ReplayOutcome::Completed);
-        assert_eq!(log, ["write Port1 Pin7 255"]);
+    fn gpio_writes_accept_both_values_and_preserve_decimal_parsing() {
+        let matches = gpio_command("t", "t")
+            .try_get_matches_from([
+                "t", "-p", "7", "-n", "31", "-w", "0", "--write", "1", "-w", "+01",
+            ])
+            .expect("valid GPIO values");
+        let (outcome, log, out) = run(&ops_from_matches(&matches));
+        assert_eq!(outcome, ReplayOutcome::Completed);
+        assert_eq!(
+            log,
+            [
+                "write Port7 Pin31 0",
+                "write Port7 Pin31 1",
+                "write Port7 Pin31 1"
+            ]
+        );
+        assert_eq!(out, Vec::<String>::new());
     }
 
     #[test]
-    fn unparseable_write_value_fails_silently_like_c() {
-        // C's case 'w': parse_u8 returns INVALID_PARAM, no message
-        // prints in that arm — the loop just breaks and usage()
-        // follows. No write reaches the device.
-        let (o, log, out) = run(&[
-            GpioOp::Port("0".into()),
-            GpioOp::Pin("1".into()),
-            GpioOp::Write("abc".into()),
-        ]);
-        assert_eq!(o, ReplayOutcome::Failed);
-        assert_eq!(log, Vec::<String>::new());
-        assert_eq!(out, Vec::<String>::new());
+    fn gpio_parser_rejects_an_invalid_later_write_before_replay() {
+        for raw in ["2", "255", "256", "abc", "+2", "0x1", ""] {
+            let err = gpio_command("t", "t")
+                .try_get_matches_from(["t", "-p", "0", "-n", "1", "-w", "1", "--write", raw])
+                .expect_err("invalid GPIO value");
+            assert!(err.to_string().contains("0 or 1"), "{raw:?}: {err}");
+        }
+    }
+
+    #[test]
+    fn gpio_replay_rejects_invalid_values_even_without_clap() {
+        for raw in ["2", "255", "256", "abc", "-1"] {
+            let (outcome, log, out) = run(&[
+                GpioOp::Port("0".into()),
+                GpioOp::Pin("1".into()),
+                GpioOp::Write(raw.into()),
+                GpioOp::Read,
+            ]);
+            assert_eq!(outcome, ReplayOutcome::Failed);
+            assert_eq!(log, Vec::<String>::new());
+            assert_eq!(out, ["error: -w requires 0 or 1"]);
+        }
     }
 
     #[test]

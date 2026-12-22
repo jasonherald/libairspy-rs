@@ -11,10 +11,12 @@ use crate::device::Device;
 use crate::error::{Error, Result};
 use crate::transfer::NO_WVALUE;
 
-/// Bits the port number occupies above the pin in the `port_pin`
-/// packing — the `((uint8_t)port) << 5` shift shared by every GPIO
-/// function in airspy.c.
+/// Number of pin bits below the port in airspy.c's `port_pin`.
 const GPIO_PORT_SHIFT: u8 = 5;
+
+/// Both GPIO write handlers in the firmware's `airspy_m0/airspy_usb_req.c`
+/// require `value < 2`.
+const GPIO_VALUE_MAX: u8 = 1;
 
 /// Pack `port << 5 | pin` (the `port_pin` computation shared by every
 /// GPIO function in airspy.c).
@@ -70,20 +72,37 @@ impl Device {
         self.in_byte(Command::R820tRead, u16::from(register))
     }
 
+    fn write_gpio_pin(
+        &self,
+        command: Command,
+        port: GpioPort,
+        pin: GpioPin,
+        value: u8,
+    ) -> Result<()> {
+        if value > GPIO_VALUE_MAX {
+            return Err(Error::InvalidParam);
+        }
+        self.out_setter(command, u16::from(value), port_pin(port, pin), &[])
+    }
+
+    /// Write a GPIO level (`airspy_gpio_write`). Use 0 for low or 1 for high.
+    ///
+    /// Other values return [`Error::InvalidParam`] without a USB transfer.
+    pub fn gpio_write(&self, port: GpioPort, pin: GpioPin, value: u8) -> Result<()> {
+        self.write_gpio_pin(Command::GpioWrite, port, pin, value)
+    }
+
     /// Read a GPIO level (`airspy_gpio_read`; 0 or 1).
     pub fn gpio_read(&self, port: GpioPort, pin: GpioPin) -> Result<u8> {
         self.in_byte(Command::GpioRead, port_pin(port, pin))
     }
 
-    /// Set a GPIO direction (`airspy_gpiodir_write`; 0 = input,
-    /// 1 = output).
+    /// Set a GPIO direction (`airspy_gpiodir_write`). Use 0 for input
+    /// or 1 for output.
+    ///
+    /// Other values return [`Error::InvalidParam`] without a USB transfer.
     pub fn gpiodir_write(&self, port: GpioPort, pin: GpioPin, value: u8) -> Result<()> {
-        self.out_setter(
-            Command::GpiodirWrite,
-            u16::from(value),
-            port_pin(port, pin),
-            &[],
-        )
+        self.write_gpio_pin(Command::GpiodirWrite, port, pin, value)
     }
 
     /// Read a GPIO direction (`airspy_gpiodir_read`).
@@ -134,6 +153,87 @@ mod tests {
             assert_eq!((c.value, c.index), (0, reg));
             assert_eq!(c.data.len(), 1);
             assert_eq!(c.timeout, wire::CTRL_TIMEOUT);
+        }
+    }
+
+    #[test]
+    fn gpio_writes_reject_nonbinary_bytes_without_usb() {
+        let (transport, device) = mock_device();
+        for value in 2..=u8::MAX {
+            let port = GpioPort::Port7;
+            let pin = GpioPin::Pin31;
+            assert!(
+                matches!(
+                    device.gpio_write(port, pin, value),
+                    Err(crate::Error::InvalidParam)
+                ),
+                "level {value}"
+            );
+            assert!(
+                matches!(
+                    device.gpiodir_write(port, pin, value),
+                    Err(crate::Error::InvalidParam)
+                ),
+                "direction {value}"
+            );
+            assert_eq!(transport.take_recorded(), [], "value {value}");
+        }
+    }
+
+    #[test]
+    fn rejected_gpio_writes_leave_the_next_usb_error_for_a_valid_write() {
+        use crate::Error;
+        use nusb::transfer::TransferError;
+
+        let (transport, device) = mock_device();
+        let port = GpioPort::Port0;
+        let pin = GpioPin::Pin0;
+        transport.script_writes(vec![
+            Err(TransferError::Stall),
+            Err(TransferError::Disconnected),
+        ]);
+        assert!(matches!(
+            device.gpio_write(port, pin, 2),
+            Err(Error::InvalidParam)
+        ));
+        assert!(matches!(
+            device.gpio_write(port, pin, 0),
+            Err(Error::Transfer(TransferError::Stall))
+        ));
+        assert!(matches!(
+            device.gpiodir_write(port, pin, u8::MAX),
+            Err(Error::InvalidParam)
+        ));
+        assert!(matches!(
+            device.gpiodir_write(port, pin, 1),
+            Err(Error::Transfer(TransferError::Disconnected))
+        ));
+        assert_eq!(transport.take_recorded().len(), 2);
+    }
+
+    #[test]
+    fn gpio_writes_preserve_binary_values_and_address_boundaries() {
+        let (transport, device) = mock_device();
+        // Independent wIndex expectations from airspy.c's port_pin layout.
+        for (port, pin, index) in [
+            (GpioPort::Port0, GpioPin::Pin0, 0x00),
+            (GpioPort::Port0, GpioPin::Pin31, 0x1F),
+            (GpioPort::Port1, GpioPin::Pin0, 0x20),
+            (GpioPort::Port7, GpioPin::Pin31, 0xFF),
+        ] {
+            for value in [0, 1] {
+                device.gpio_write(port, pin, value).expect("level");
+                device.gpiodir_write(port, pin, value).expect("direction");
+                let calls = transport.take_recorded();
+                assert_eq!(calls.len(), 2);
+                for (call, request) in calls.iter().zip([wire::GPIO_WRITE, wire::GPIODIR_WRITE]) {
+                    assert_eq!(call.request_type, wire::VENDOR_OUT);
+                    assert_eq!(call.request, request);
+                    assert_eq!((call.value, call.index), (u16::from(value), index));
+                    assert_eq!(call.data, []);
+                    assert_eq!(call.timeout, wire::CTRL_TIMEOUT);
+                }
+            }
         }
     }
 
