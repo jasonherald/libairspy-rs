@@ -1,10 +1,10 @@
 //! Port of `airspy_gpio.c`: read and write GPIO pin levels (reads
-//! also show the pin direction). Output goes to stdout with the C
-//! tool's exact formats so the two are diffable.
+//! also show the pin direction). Successful rows keep the C
+//! tool's format. Read failures include the port and pin.
 
 use airspy_tools::gpio_cli::{
-    PIN_NUM_MAX, PIN_NUM_MIN, PORT_NUM_MAX, PORT_NUM_MIN, ReadScope, ReplayOutcome, dump_scope,
-    gpio_command, open_from_matches, ops_from_matches, replay_ops,
+    PIN_NUM_MAX, PIN_NUM_MIN, PORT_NUM_MAX, PORT_NUM_MIN, ReplayOutcome, dump_levels, gpio_command,
+    open_from_matches, ops_from_matches, replay_ops,
 };
 use libairspy_rs::commands::{GpioPin, GpioPort};
 use libairspy_rs::{Device, Error};
@@ -31,39 +31,6 @@ fn usage() {
     println!("LED1(out): -p 0 -n 12 (0=OFF, 1=ON)");
     println!("Enable R820T(out): -p 1 -n 7 (0=OFF, 1=ON)");
     println!("Enable BiasT(out): -p 1 -n 13 (0=OFF, 1=ON)");
-}
-
-/// `dump_port_pin` in `airspy_gpio.c`: the level, then the direction
-/// appended on the same line (`printf` without newline before the
-/// direction read).
-fn dump_port_pin(device: &Device, port: GpioPort, pin: GpioPin) -> Result<(), Error> {
-    match device.gpio_read(port, pin) {
-        Ok(value) => {
-            print!("gpio[{}][{:2}] -> 0x{:02X}", port as u8, pin as u8, value);
-            match device.gpiodir_read(port, pin) {
-                Ok(1) => {
-                    println!(" out(1)");
-                    Ok(())
-                }
-                Ok(_) => {
-                    println!(" in(0)");
-                    Ok(())
-                }
-                Err(err) => {
-                    println!(
-                        "airspy_gpiodir_read() failed: {} ({})",
-                        err.name(),
-                        err.code()
-                    );
-                    Err(err)
-                }
-            }
-        }
-        Err(err) => {
-            println!("airspy_gpio_read() failed: {} ({})", err.name(), err.code());
-            Err(err)
-        }
-    }
 }
 
 /// `write_port_pin` in `airspy_gpio.c`.
@@ -96,8 +63,13 @@ fn main() {
     let ops = ops_from_matches(&matches);
     let outcome = replay_ops(
         &ops,
-        &mut |scope: ReadScope| {
-            dump_scope(scope, &mut |port, pin| dump_port_pin(&device, port, pin))
+        &mut |scope| {
+            dump_levels(
+                scope,
+                |port, pin| device.gpio_read(port, pin),
+                |port, pin| device.gpiodir_read(port, pin),
+                |line| println!("{line}"),
+            )
         },
         &mut |port, pin, value| write_port_pin(&device, port, pin, value),
         &mut |line| println!("{line}"),

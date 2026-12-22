@@ -2,11 +2,14 @@
 //! ported from `airspy-tools/src/airspy_gpio.c` and
 //! `airspy_gpiodir.c` (near-identical twins): C-semantics `parse_u8`,
 //! the port/pin tables, and the order-sensitive option replay of the
-//! C getopt loops. The device-facing print formats stay in the
-//! binaries; everything here is hardware-free and unit-tested.
+//! C getopt loops. Both tools share the read order and diagnostics.
+//! The binaries supply the device operations and output sink.
 
 use libairspy_rs::Error;
 use libairspy_rs::commands::{GpioPin, GpioPort};
+
+mod dump;
+pub use dump::{dump_directions, dump_levels, dump_scope};
 
 /// `PORT_NUM_MIN` in `airspy_gpio.c` / `airspy_gpiodir.c`.
 pub const PORT_NUM_MIN: u8 = 0;
@@ -137,32 +140,6 @@ pub enum ReplayOutcome {
     Completed,
     /// An operation failed and stopped the replay.
     Failed,
-}
-
-/// Run C's `dump_ports` / `dump_port` / `dump_port_pin` loop
-/// semantics over `per_pin`: a full-port dump visits all 32 pins and
-/// returns the LAST pin's result; the all-ports dump stops after a
-/// port whose final result failed.
-pub fn dump_scope(
-    scope: ReadScope,
-    per_pin: &mut impl FnMut(GpioPort, GpioPin) -> Result<(), Error>,
-) -> Result<(), Error> {
-    match scope {
-        ReadScope::PortPin(port, pin) => per_pin(port, pin),
-        ReadScope::Port(port) => {
-            let mut result = Ok(());
-            for pin in GPIO_PINS {
-                result = per_pin(port, pin);
-            }
-            result
-        }
-        ReadScope::All => {
-            for port in GPIO_PORTS {
-                dump_scope(ReadScope::Port(port), per_pin)?;
-            }
-            Ok(())
-        }
-    }
 }
 
 /// Replay the C getopt loop: `-p`/`-n` latch state, `-r`/`-w` act on
@@ -369,7 +346,6 @@ pub fn ops_from_matches(matches: &clap::ArgMatches) -> Vec<GpioOp> {
 mod tests {
     use super::*;
     use libairspy_rs::Error;
-    use libairspy_rs::commands::{GpioPin, GpioPort};
 
     #[test]
     fn ops_recover_command_line_order() {
@@ -401,10 +377,6 @@ mod tests {
         assert_eq!(PORT_NUM_MAX, 7);
         assert_eq!(PIN_NUM_MIN, 0);
         assert_eq!(PIN_NUM_MAX, 31);
-        assert_eq!(GPIO_PORTS.len(), 8);
-        assert_eq!(GPIO_PINS.len(), 32);
-        assert_eq!(GPIO_PORTS[7], GpioPort::Port7);
-        assert_eq!(GPIO_PINS[31], GpioPin::Pin31);
     }
 
     #[test]
@@ -559,47 +531,5 @@ mod tests {
         );
         assert_eq!(outcome, ReplayOutcome::Failed);
         assert_eq!(out, ["argument error: AIRSPY_ERROR_NOT_FOUND (-5)"]);
-    }
-
-    #[test]
-    fn dump_scope_mirrors_c_loop_semantics() {
-        // dump_port visits all 32 pins even when one fails and
-        // returns the LAST pin's result; dump_ports stops after a
-        // port whose final result failed.
-        let mut calls = Vec::new();
-        let result = dump_scope(ReadScope::Port(GpioPort::Port1), &mut |port, pin| {
-            calls.push((port, pin));
-            if pin == GpioPin::Pin5 {
-                Err(Error::NotFound)
-            } else {
-                Ok(())
-            }
-        });
-        assert_eq!(calls.len(), 32);
-        assert!(result.is_ok()); // pin 31 succeeded last
-
-        let mut count = 0;
-        let result = dump_scope(ReadScope::All, &mut |_, pin| {
-            count += 1;
-            if pin == GpioPin::Pin31 {
-                Err(Error::NotFound)
-            } else {
-                Ok(())
-            }
-        });
-        // Port0's last pin fails → dump_ports breaks after 32 calls.
-        assert_eq!(count, 32);
-        assert!(result.is_err());
-
-        let mut single = Vec::new();
-        let result = dump_scope(
-            ReadScope::PortPin(GpioPort::Port3, GpioPin::Pin9),
-            &mut |port, pin| {
-                single.push((port, pin));
-                Ok(())
-            },
-        );
-        assert!(result.is_ok());
-        assert_eq!(single, [(GpioPort::Port3, GpioPin::Pin9)]);
     }
 }

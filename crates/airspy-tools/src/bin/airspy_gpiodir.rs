@@ -1,10 +1,10 @@
 //! Port of `airspy_gpiodir.c`: read and write GPIO pin directions
-//! (0 = input, 1 = output). Output goes to stdout with the C tool's
-//! exact formats so the two are diffable.
+//! (0 = input, 1 = output). Successful rows keep the C
+//! tool's format. Read failures include the port and pin.
 
 use airspy_tools::gpio_cli::{
-    GpioOp, PIN_NUM_MAX, PIN_NUM_MIN, PORT_NUM_MAX, PORT_NUM_MIN, ReadScope, ReplayOutcome,
-    dump_scope, gpio_command, open_from_matches, ops_from_matches, replay_ops,
+    GpioOp, PIN_NUM_MAX, PIN_NUM_MIN, PORT_NUM_MAX, PORT_NUM_MIN, ReplayOutcome, dump_directions,
+    gpio_command, open_from_matches, ops_from_matches, replay_ops,
 };
 use libairspy_rs::commands::{GpioPin, GpioPort};
 use libairspy_rs::{Device, Error};
@@ -34,28 +34,6 @@ fn usage() {
     println!(
         "\t<command> -p 0 -n 10 -w 1 # writes gpio direction port 0 pin number 10 with 1(output) decimal"
     );
-}
-
-/// `dump_port_pin` in `airspy_gpiodir.c`.
-fn dump_port_pin(device: &Device, port: GpioPort, pin: GpioPin) -> Result<(), Error> {
-    match device.gpiodir_read(port, pin) {
-        Ok(1) => {
-            println!("gpiodir[{}][{:2}] -> out(1)", port as u8, pin as u8);
-            Ok(())
-        }
-        Ok(_) => {
-            println!("gpiodir[{}][{:2}] -> in(0)", port as u8, pin as u8);
-            Ok(())
-        }
-        Err(err) => {
-            println!(
-                "airspy_gpiodir_read() failed: {} ({})",
-                err.name(),
-                err.code()
-            );
-            Err(err)
-        }
-    }
 }
 
 /// `write_port_pin` in `airspy_gpiodir.c`.
@@ -112,8 +90,12 @@ fn main() {
     };
     let outcome = replay_ops(
         &ops,
-        &mut |scope: ReadScope| {
-            dump_scope(scope, &mut |port, pin| dump_port_pin(&device, port, pin))
+        &mut |scope| {
+            dump_directions(
+                scope,
+                |port, pin| device.gpiodir_read(port, pin),
+                |line| println!("{line}"),
+            )
         },
         &mut |port, pin, value| write_port_pin(&device, port, pin, value),
         &mut |line| println!("{line}"),

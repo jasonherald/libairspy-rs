@@ -59,8 +59,7 @@ pub enum RegReadScope {
 }
 
 /// `dump_registers` in both C tools: walk `0..=register_max` and
-/// stop at the first failed read (unlike the GPIO dump, which
-/// continues through failures).
+/// stop at the first failed read.
 pub fn dump_all_registers(
     register_max: u8,
     per_register: &mut impl FnMut(u8) -> Result<(), Error>,
@@ -521,8 +520,7 @@ mod tests {
 
     #[test]
     fn dump_all_breaks_on_first_error() {
-        // dump_registers in both C tools stops at the first failed
-        // read (unlike the GPIO dump, which continues).
+        // dump_registers in both C tools stops at the first failed read.
         let mut calls = Vec::new();
         let result = dump_all_registers(31, &mut |register| {
             calls.push(register);
