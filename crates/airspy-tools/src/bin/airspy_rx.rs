@@ -585,13 +585,15 @@ mod tests {
         }
     }
 
-    pub(super) fn configured_format(config: &Config, rate: u32) -> SampleType {
+    pub(super) fn scripted_selection(config: &Config, rate: u32) -> (SampleType, u32) {
         let mut device = ScriptedRates {
             reply: Some(Ok(rate)),
             ..Default::default()
         };
-        assert_eq!(configure_samplerate(&mut device, config), Ok(rate));
-        device.format.expect("configured stream format")
+        let selected = configure_samplerate(&mut device, config).expect("select rate");
+        assert_eq!(device.request, Some(config.sample_rate_val));
+        assert_eq!(selected, rate);
+        (device.format.expect("configured stream format"), selected)
     }
 
     // Like the signal test, use Linux's reference to the running executable
@@ -644,10 +646,19 @@ mod tests {
     fn check_wav_rate(config: &Config, selected: u32, expected_hz: u32, frame_bytes: u32) {
         let mut file = std::io::Cursor::new(wav_header_placeholder());
         rewrite_wav_header(&mut file, config.wav_params, selected).expect("finalize");
-        let header = file.into_inner();
-        // t_FormatChunk.dwSamplesPerSec and dwAvgBytesPerSec.
-        assert_eq!(header[24..28], expected_hz.to_le_bytes());
-        assert_eq!(header[28..32], (expected_hz * frame_bytes).to_le_bytes());
+        assert_wav_rates(file.get_ref(), expected_hz, frame_bytes);
+    }
+
+    pub(super) fn assert_wav_rates(header: &[u8], expected_hz: u32, frame_bytes: u32) {
+        // Offsets in airspy_rx.c's t_wav_file_hdr.fmt_chunk, independent
+        // of the Rust writer's offsets for these two little-endian fields.
+        const SAMPLES_PER_SEC: std::ops::Range<usize> = 24..28;
+        const AVG_BYTES_PER_SEC: std::ops::Range<usize> = 28..32;
+        assert_eq!(header[SAMPLES_PER_SEC], expected_hz.to_le_bytes());
+        assert_eq!(
+            header[AVG_BYTES_PER_SEC],
+            (expected_hz * frame_bytes).to_le_bytes()
+        );
     }
 
     #[test]

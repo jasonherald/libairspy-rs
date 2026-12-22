@@ -221,6 +221,18 @@ pub(super) fn record(
     install_handler: impl FnOnce() -> Result<(), ()>,
     interrupted: &AtomicBool,
 ) -> i32 {
+    // The driver has resolved any firmware index to output Hz. Check
+    // the header field before claiming a filename or starting RX.
+    if config.receive_wav
+        && let Err(reason) = config.wav_params.byte_rate(rate)
+    {
+        rx_diagnostic!(
+            "{reason} ({rate} Hz, {} bytes per frame). Select a lower sample rate.",
+            config.wav_params.block_align()
+        );
+        return 1;
+    }
+
     // Opening a FIFO can block waiting for a reader. Leave the default
     // signal dispositions in place until output setup returns. Our handler
     // only sets a flag and cannot cancel a blocking open.
