@@ -8,10 +8,100 @@ use nusb::transfer::TransferError;
 use super::idle_device;
 use crate::commands::SampleType;
 use crate::control::tests::mock_device;
-use crate::transport::mock::{BulkRead, wire};
+use crate::transport::mock::{BulkRead, MockTransport, wire};
 use crate::{Device, Error, Result};
 
 const WAIT: Duration = Duration::from_secs(5);
+
+// airspy_open_exit releases interface 0 after the receiver shutdown
+// attempt. These tests have no workers or other owners of the handle.
+fn assert_released_after(transport: &Arc<MockTransport>, expected: &[(u8, u16)]) {
+    let commands: Vec<_> = transport
+        .take_recorded()
+        .into_iter()
+        .map(|call| (call.request, call.value))
+        .collect();
+    assert_eq!(commands, expected);
+    let releases = transport.releases.lock().expect("release log");
+    assert_eq!(releases.as_slice(), [(0, expected.len())]);
+    assert_eq!(Arc::strong_count(transport), 1);
+}
+
+#[test]
+fn flash_reads_release_after_off_even_on_disconnect() {
+    for reply in [Ok(vec![42]), Err(TransferError::Disconnected)] {
+        let (transport, device) = mock_device();
+        let success = reply.is_ok();
+        transport.script_reads(vec![reply]);
+        let mut byte = [0];
+        let result = device.spiflash_read(0, &mut byte);
+        drop(device);
+        assert_eq!(result.is_ok(), success);
+        assert_released_after(
+            &transport,
+            &[
+                (wire::SPIFLASH_READ, 0),
+                (wire::RECEIVER_MODE, wire::RECEIVER_MODE_OFF),
+            ],
+        );
+    }
+}
+
+#[test]
+fn programming_outcome_and_final_off_failure_do_not_prevent_release() {
+    let off = (wire::RECEIVER_MODE, wire::RECEIVER_MODE_OFF);
+    for fail_write in [false, true] {
+        for fail_close in [false, true] {
+            let (transport, mut device) = mock_device();
+            device.stop_rx().expect("confirm OFF before programming");
+            if fail_write {
+                transport.script_writes(vec![Err(TransferError::Fault)]);
+            }
+            let result = device.spiflash_write(0, &[1]);
+            if fail_close {
+                transport.script_writes(vec![Err(TransferError::Disconnected)]);
+            }
+            drop(device);
+            if fail_write {
+                assert!(matches!(result, Err(Error::Transfer(TransferError::Fault))));
+            } else {
+                result.expect("program page");
+            }
+            assert_released_after(&transport, &[off, (wire::SPIFLASH_WRITE, 0), off]);
+        }
+    }
+}
+
+#[test]
+fn failed_preflight_off_keeps_flash_locked_until_release() {
+    let (transport, mut device) = mock_device();
+    transport.script_writes(vec![Err(TransferError::Fault)]);
+    assert!(device.stop_rx().is_err());
+    assert_mutations_busy(&device);
+    drop(device);
+    let off = (wire::RECEIVER_MODE, wire::RECEIVER_MODE_OFF);
+    assert_released_after(&transport, &[off, off]);
+}
+
+#[test]
+fn failed_rate_discovery_skips_only_the_automatic_off_after_programming() {
+    let transport = Arc::new(MockTransport::default());
+    transport.script_reads(vec![Err(TransferError::Fault)]);
+    let mut device = Device::from_transport(transport.clone());
+    assert!(device.try_samplerates().is_err());
+    transport.take_recorded();
+    assert_mutations_busy(&device);
+    device.stop_rx().expect("explicit OFF for recovery");
+    device.spiflash_erase().expect("firmware recovery");
+    drop(device);
+    assert_released_after(
+        &transport,
+        &[
+            (wire::RECEIVER_MODE, wire::RECEIVER_MODE_OFF),
+            (wire::SPIFLASH_ERASE, 0),
+        ],
+    );
+}
 
 fn assert_mutations_busy(device: &Device) {
     assert!(matches!(device.spiflash_erase(), Err(Error::Busy)));

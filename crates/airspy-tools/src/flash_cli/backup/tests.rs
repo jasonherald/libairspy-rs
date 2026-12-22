@@ -2,7 +2,7 @@ use std::fs;
 
 use super::*;
 use crate::flash_args::flash_command;
-use crate::flash_cli::fake::{FakeFlash, Fault, IMAGE_LEN, IMAGE_TRANSFERS, PAGE};
+use crate::flash_cli::fake::{FakeFlash, FakeHandle, Fault, IMAGE_LEN, IMAGE_TRANSFERS, PAGE};
 
 const ORIGINAL: &[u8] = b"previous verified backup";
 const NEW_DATA: &[u8] = b"complete replacement";
@@ -61,7 +61,7 @@ fn invalid_ranges_and_existing_files_stop_before_open() {
         (args(Path::new("."), 0, 1, true), "filename"),
         (args(dir.path(), 0, 1, true), "regular file"),
     ] {
-        let error = read_from_args::<&mut FakeFlash>(
+        let error = read_from_args::<FakeHandle<'_>>(
             &input,
             || {
                 opened = true;
@@ -83,19 +83,22 @@ fn selection_and_progress_errors_leave_the_existing_backup_alone() {
     fs::write(&path, ORIGINAL).expect("previous backup");
     let input = args(&path, 0, IMAGE_LEN, true);
     let error =
-        read_from_args::<&mut FakeFlash>(&input, || Err(SelectionError::NoMatch), &mut io::sink())
+        read_from_args::<FakeHandle<'_>>(&input, || Err(SelectionError::NoMatch), &mut io::sink())
             .expect_err("device unavailable");
     assert!(error.contains("cannot open Airspy"), "{error}");
     let mut flash = FakeFlash::new();
     let mut full = io::Cursor::new([0_u8; 0]);
     let error =
-        read_from_args(&input, || Ok(&mut flash), &mut full).expect_err("progress unavailable");
+        read_from_args(&input, || Ok(flash.open()), &mut full).expect_err("progress unavailable");
     assert!(error.contains("progress"), "{error}");
+    assert_eq!(flash.releases, 1);
     assert_eq!(flash.reads, []);
     let mut buffered = io::BufWriter::new(full);
-    let error = read_from_args(&input, || Ok(&mut flash), &mut buffered)
+    let error = read_from_args(&input, || Ok(flash.open()), &mut buffered)
         .expect_err("flush fails after the final read");
     assert!(error.contains("flush read progress"), "{error}");
+    assert_eq!(flash.releases, 2);
+    assert_eq!(flash.off_attempts, 0);
     assert_eq!(flash.reads, IMAGE_TRANSFERS);
     check_only_file(&path, ORIGINAL);
 }
@@ -115,10 +118,11 @@ fn first_and_last_read_failures_leave_old_and_new_paths_untouched() {
             let mut flash = FakeFlash::new();
             flash.fault = Some(fault);
             let input = args(dest, 0, IMAGE_LEN, true);
-            let error = read_from_args(&input, || Ok(&mut flash), &mut Vec::new())
+            let error = read_from_args(&input, || Ok(flash.open()), &mut Vec::new())
                 .expect_err("failed USB read");
             assert!(error.contains(&format!("0x{failed_at:06X}")), "{error}");
             assert_eq!(flash.reads, IMAGE_TRANSFERS[..calls]);
+            assert_eq!(flash.releases, 1);
             assert_eq!(flash.erases, 0);
             assert_eq!(flash.writes, []);
             check_only_file(&path, ORIGINAL);
@@ -145,10 +149,12 @@ fn full_backup_reads_every_page_before_creating_a_file() {
     });
     read_from_args(
         &args(&path, 0, SIZE, false),
-        || Ok(&mut flash),
+        || Ok(flash.open()),
         &mut io::sink(),
     )
     .expect("full backup");
+    assert_eq!(flash.releases, 1);
+    assert_eq!(flash.off_attempts, 0);
     assert_eq!(flash.reads.len(), SIZE / PAGE as usize);
     assert_eq!(
         flash.reads.last(),
@@ -169,7 +175,7 @@ fn nonzero_range_saves_exact_bytes_through_the_partial_final_page() {
     flash.memory[start..start + IMAGE_LEN].copy_from_slice(&expected);
     read_from_args(
         &args(&path, address, IMAGE_LEN, false),
-        || Ok(&mut flash),
+        || Ok(flash.open()),
         &mut io::sink(),
     )
     .expect("save range");
@@ -191,7 +197,7 @@ fn explicit_replacement_saves_only_the_requested_range_including_the_last_byte()
     let mut progress = Vec::new();
     read_from_args(
         &args(&path, LAST_BYTE, 1, true),
-        || Ok(&mut flash),
+        || Ok(flash.open()),
         &mut progress,
     )
     .expect("explicit replacement");
@@ -209,7 +215,7 @@ fn concurrent_creator_wins_even_if_overwrite_was_requested_for_an_unused_name() 
     flash.on_step = Box::new(move |_| fs::write(&other, ORIGINAL).expect("concurrent save"));
     let result = read_from_args(
         &args(&path, 0, IMAGE_LEN, true),
-        || Ok(&mut flash),
+        || Ok(flash.open()),
         &mut Vec::new(),
     );
     assert!(result.is_err());
@@ -224,10 +230,11 @@ fn failed_staging_directory_does_not_publish_a_backup() {
     let mut flash = FakeFlash::new();
     let result = read_from_args(
         &args(&path, 0, 1, false),
-        || Ok(&mut flash),
+        || Ok(flash.open()),
         &mut Vec::new(),
     );
     let error = result.expect_err("cannot create staged file");
+    assert_eq!(flash.releases, 1);
     assert!(error.contains("cannot save"), "{error}");
     assert_eq!(fs::read_dir(dir.path()).expect("list").count(), 0);
 }

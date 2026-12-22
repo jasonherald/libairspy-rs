@@ -75,6 +75,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn read_failure_returns_failure_without_a_write_diagnostic() {
+        let read = calib_command()
+            .try_get_matches_from(["t", "-r"])
+            .expect("read");
+        let mut errors = Vec::new();
+        let status = run(&read, || Err(()), || Ok(()), &mut errors);
+        assert_eq!(status, ExitCode::FAILURE);
+        assert_eq!(errors, []);
+    }
+
+    #[test]
     fn read_and_confirmed_write_return_the_selected_result() {
         let read = calib_command()
             .try_get_matches_from(["t", "-r"])

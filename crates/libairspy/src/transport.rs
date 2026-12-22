@@ -609,6 +609,9 @@ pub(crate) mod mock {
     #[derive(Debug, Default)]
     pub(crate) struct MockTransport {
         pub(crate) calls: Mutex<Vec<ControlCall>>,
+        /// Interface and number of undrained control calls at each release.
+        /// Keep releases separate from the vendor request log.
+        pub(crate) releases: Mutex<Vec<(u8, usize)>>,
         pause: Mutex<Option<Pause>>,
         pub(crate) bulk_calls: Mutex<Vec<BulkCall>>,
         write_responses: Mutex<VecDeque<Scripted>>,
@@ -933,8 +936,13 @@ pub(crate) mod mock {
             run_bulk_pool(&mut ep, shared, buffer_size, startup)
         }
 
-        fn release_interface(&self, _iface: u8) -> Result<()> {
+        fn release_interface(&self, iface: u8) -> Result<()> {
             if !std::thread::panicking() {
+                let count = self.calls.lock().map_err(|_| Error::Other)?.len();
+                self.releases
+                    .lock()
+                    .map_err(|_| Error::Other)?
+                    .push((iface, count));
                 assert!(
                     !self.unexpected_read.load(Ordering::SeqCst),
                     "unexpected bulk read after script exhaustion"

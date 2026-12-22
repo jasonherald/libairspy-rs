@@ -16,14 +16,13 @@ fn run_writer(
     output: &mut impl Write,
     protect: impl FnOnce() -> Result<(), String>,
 ) -> Result<(), String> {
-    let open = move |_| Ok((device, 42));
-    if target == Target::Firmware {
+    let result = if target == Target::Firmware {
         firmware::update(
             0,
             IMAGE_LEN as u64,
             image(IMAGE_LEN).as_slice(),
             None,
-            open,
+            |_| Ok((device.open(), 42)),
             output,
             protect,
         )
@@ -31,8 +30,10 @@ fn run_writer(
         let args = crate::calib_args::calib_command()
             .try_get_matches_from(["t", "-w", "-1500", "--force"])
             .expect("calibration");
-        calibration::write_from_args(&args, open, output, protect)
-    }
+        calibration::write_from_args(&args, |_| Ok((device.open(), 42)), output, protect)
+    };
+    assert_eq!(device.releases, 1);
+    result
 }
 
 fn assert_complete(flash: &FakeFlash, target: Target) {

@@ -77,6 +77,11 @@ pub(super) fn protect_write() -> Result<(), String> {
 /// Confirm receiver OFF on the verified handle before either erase.
 /// Both supported regions start on a page boundary. Finish all writes
 /// before comparing any page, so a later write cannot invalidate a check.
+///
+/// This function owns the handle through verification and drops it on
+/// every return. The `Flash` implementation handles cleanup on drop.
+/// For `Device`, that cleanup is best effort. It must preserve the
+/// programming result and never retry an erase.
 pub(super) fn replace(
     mut device: impl Flash,
     target: Target,

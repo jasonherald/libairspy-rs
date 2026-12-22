@@ -51,7 +51,8 @@ pub(super) enum Step {
 }
 
 pub(super) struct FakeFlash {
-    pub rx_off: bool,
+    pub releases: usize,
+    pub off_attempts: usize,
     pub on_step: Box<dyn FnMut(Step)>,
     pub erases: usize,
     pub writes: Vec<(u32, usize)>,
@@ -61,10 +62,31 @@ pub(super) struct FakeFlash {
     region: std::ops::Range<usize>,
 }
 
+// Keep the simulated flash available for assertions after the CLI has
+// released its handle. Borrowing the state alone would hide a leaked handle.
+pub(super) struct FakeHandle<'a> {
+    flash: &'a mut FakeFlash,
+    rx_off: bool,
+}
+
+impl Drop for FakeHandle<'_> {
+    fn drop(&mut self) {
+        self.flash.releases += 1;
+    }
+}
+
 impl FakeFlash {
+    pub fn open(&mut self) -> FakeHandle<'_> {
+        FakeHandle {
+            flash: self,
+            rx_off: false,
+        }
+    }
+
     pub fn new() -> Self {
         Self {
-            rx_off: false,
+            releases: 0,
+            off_attempts: 0,
             on_step: Box::new(|_| {}),
             erases: 0,
             writes: Vec::new(),
@@ -76,9 +98,10 @@ impl FakeFlash {
     }
 }
 
-impl Flash for &mut FakeFlash {
+impl Flash for FakeHandle<'_> {
     fn confirm_rx_off(&mut self) -> libairspy_rs::Result<()> {
-        if self.fault == Some(Fault::ReceiverOff) {
+        self.flash.off_attempts += 1;
+        if self.flash.fault == Some(Fault::ReceiverOff) {
             return Err(Error::Other);
         }
         self.rx_off = true;
@@ -87,45 +110,45 @@ impl Flash for &mut FakeFlash {
 
     fn erase(&mut self, target: Target) -> libairspy_rs::Result<()> {
         assert!(self.rx_off, "erase without confirmed receiver OFF");
-        self.erases += 1;
-        assert_eq!(self.erases, 1, "unexpected erase retry");
-        if self.fault == Some(Fault::Erase) {
+        self.flash.erases += 1;
+        assert_eq!(self.flash.erases, 1, "unexpected erase retry");
+        if self.flash.fault == Some(Fault::Erase) {
             return Err(Error::Other);
         }
-        self.region = match target {
+        self.flash.region = match target {
             Target::Firmware => 0..SECTOR,
             Target::Calibration => CALIBRATION_SECTOR * SECTOR..(CALIBRATION_SECTOR + 1) * SECTOR,
         };
-        self.memory[self.region.clone()].fill(0xff);
-        (self.on_step)(Step::Erased(target));
+        self.flash.memory[self.flash.region.clone()].fill(0xff);
+        (self.flash.on_step)(Step::Erased(target));
         Ok(())
     }
 
     fn program(&mut self, address: u32, page: &[u8]) -> libairspy_rs::Result<()> {
         assert!(
-            self.reads.is_empty(),
+            self.flash.reads.is_empty(),
             "programmed after verification started"
         );
         assert_eq!(address % PAGE, 0);
         assert!((1..=PAGE as usize).contains(&page.len()));
         let start = address as usize;
-        assert!(self.region.contains(&start) && start + page.len() <= self.region.end);
-        self.writes.push((address, page.len()));
-        if self.fault == Some(Fault::Write(address)) {
+        assert!(self.flash.region.contains(&start) && start + page.len() <= self.flash.region.end);
+        self.flash.writes.push((address, page.len()));
+        if self.flash.fault == Some(Fault::Write(address)) {
             return Err(Error::Other);
         }
-        self.memory[start..start + page.len()].copy_from_slice(page);
-        (self.on_step)(Step::Programmed(address));
+        self.flash.memory[start..start + page.len()].copy_from_slice(page);
+        (self.flash.on_step)(Step::Programmed(address));
         Ok(())
     }
 
     fn read(&mut self, address: u32, page: &mut [u8]) -> libairspy_rs::Result<()> {
         let start = address as usize;
-        self.reads.push((address, page.len()));
-        if self.reads.len() == 1 {
-            (self.on_step)(Step::Verifying);
+        self.flash.reads.push((address, page.len()));
+        if self.flash.reads.len() == 1 {
+            (self.flash.on_step)(Step::Verifying);
         }
-        match self.fault {
+        match self.flash.fault {
             Some(Fault::ShortRead(at)) if at == address => {
                 return Err(Error::TransferLengthMismatch {
                     expected: page.len(),
@@ -134,11 +157,11 @@ impl Flash for &mut FakeFlash {
             }
             Some(Fault::Disconnect(at)) if at == address => return Err(Error::NotFound),
             Some(Fault::Corrupt(at)) if (start..start + page.len()).contains(&at) => {
-                self.memory[at] ^= 1;
+                self.flash.memory[at] ^= 1;
             }
             _ => {}
         }
-        page.copy_from_slice(&self.memory[start..start + page.len()]);
+        page.copy_from_slice(&self.flash.memory[start..start + page.len()]);
         Ok(())
     }
 }
