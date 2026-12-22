@@ -67,13 +67,18 @@ fn main() -> std::process::ExitCode {
     )
 }
 
-fn run<D>(
+fn run<D, Level, Direction, Write>(
     matches: &clap::ArgMatches,
     open: impl FnOnce() -> Option<D>,
-    mut level: impl FnMut(&D, GpioPort, GpioPin) -> Result<u8, Error>,
-    mut direction: impl FnMut(&D, GpioPort, GpioPin) -> Result<u8, Error>,
-    write: impl FnMut(&D, GpioPort, GpioPin, u8) -> Result<(), Error>,
-) -> std::process::ExitCode {
+    mut level: Level,
+    mut direction: Direction,
+    write: Write,
+) -> std::process::ExitCode
+where
+    Level: FnMut(&D, GpioPort, GpioPin) -> Result<u8, Error>,
+    Direction: FnMut(&D, GpioPort, GpioPin) -> Result<u8, Error>,
+    Write: FnMut(&D, GpioPort, GpioPin, u8) -> Result<(), Error>,
+{
     replay_ops(
         &ops_from_matches(matches),
         GpioMode::Levels,

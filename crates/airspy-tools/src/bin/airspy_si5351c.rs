@@ -14,6 +14,9 @@ use libairspy_rs::{Device, Error};
 const MS_FRACTIONAL_REG_BASE: u8 = 42;
 /// The MS6/MS7 register base (`reg_base = 90`).
 const MS_INTEGER_REG_BASE: u8 = 90;
+/// MS6 and MS7 each use the `i < 3` loop in `dump_multisynth_config`
+/// in `airspy_si5351c.c`.
+const MS_INTEGER_REG_COUNT: u8 = 3;
 
 /// The C tool's `usage()` (note its leading blank line).
 fn usage() {
@@ -92,7 +95,7 @@ fn dump_multisynth_config(
         }
     } else {
         // MS6 and 7 are integer only.
-        let mut parameters = [0u8; 3];
+        let mut parameters = [0u8; MS_INTEGER_REG_COUNT as usize];
         for (i, slot) in parameters.iter_mut().enumerate() {
             #[allow(clippy::cast_possible_truncation)]
             let register = MS_INTEGER_REG_BASE + i as u8;
@@ -170,69 +173,77 @@ mod tests {
     use super::*;
     use std::process::ExitCode;
 
-    // MS6 and MS7 read the same three integer registers.
-    fn configuration_registers() -> Vec<u8> {
-        let integer = MS_INTEGER_REG_BASE..MS_INTEGER_REG_BASE + 3;
-        (MS_FRACTIONAL_REG_BASE..MS_INTEGER_REG_BASE)
-            .chain(integer.clone())
-            .chain(integer)
-            .collect()
+    #[derive(Default)]
+    struct Trace {
+        configuration: Vec<u8>,
+        reads: Vec<u8>,
+        writes: Vec<(u8, u8)>,
+        errors: Vec<String>,
+    }
+
+    fn run_configuration(failure: Option<u8>) -> (ExitCode, Trace) {
+        let matches = command()
+            .try_get_matches_from(["t", "-n", "5", "-c", "-r", "-w", "42"])
+            .expect("parse");
+        let mut trace = Trace::default();
+        let mut read = |register| {
+            trace.configuration.push(register);
+            if Some(register) == failure {
+                Err(Error::NotFound)
+            } else {
+                Ok(1)
+            }
+        };
+        let code = run_reg_command(
+            SI5351C_SPEC,
+            &matches,
+            || Some(()),
+            |(), register| {
+                trace.reads.push(register);
+                Ok(())
+            },
+            |(), register, value| {
+                trace.writes.push((register, value));
+                Ok(())
+            },
+            |()| dump_configuration(&mut read, |line| trace.errors.push(line)),
+            usage,
+        );
+        (code, trace)
     }
 
     #[test]
     fn configuration_failure_reports_the_read_and_skips_later_operations() {
-        let matches = command()
-            .try_get_matches_from(["t", "-n", "5", "-c", "-r", "-w", "42"])
-            .expect("parse");
-        // Fail in a fractional block and an integer block, then run to completion.
-        let failures = [MS_FRACTIONAL_REG_BASE, MS_INTEGER_REG_BASE];
-        for failure in failures.map(Some).into_iter().chain([None]) {
-            let mut reads = Vec::new();
-            let mut selected = Vec::new();
-            let mut writes = Vec::new();
-            let mut errors = Vec::new();
-            let mut read = |register| {
-                reads.push(register);
-                if Some(register) == failure {
-                    Err(Error::NotFound)
-                } else {
-                    Ok(1)
-                }
-            };
-            let code = run_reg_command(
-                SI5351C_SPEC,
-                &matches,
-                || Some(()),
-                |(), register| {
-                    selected.push(register);
-                    Ok(())
-                },
-                |(), register, value| {
-                    writes.push((register, value));
-                    Ok(())
-                },
-                |()| dump_configuration(&mut read, |line| errors.push(line)),
-                usage,
+        for register in [MS_FRACTIONAL_REG_BASE, MS_INTEGER_REG_BASE] {
+            let (code, trace) = run_configuration(Some(register));
+            assert_eq!(code, ExitCode::FAILURE);
+            assert_eq!(
+                trace.configuration,
+                (MS_FRACTIONAL_REG_BASE..=register).collect::<Vec<_>>()
             );
-            if let Some(register) = failure {
-                assert_eq!(code, ExitCode::FAILURE);
-                assert_eq!(
-                    reads,
-                    (MS_FRACTIONAL_REG_BASE..=register).collect::<Vec<_>>()
-                );
-                assert_eq!(
-                    errors,
-                    [" airspy_si5351c_read() failed: AIRSPY_ERROR_NOT_FOUND (-5)"]
-                );
-                assert_eq!(selected, []);
-                assert_eq!(writes, []);
-            } else {
-                assert_eq!(code, ExitCode::SUCCESS);
-                assert_eq!(reads, configuration_registers());
-                assert_eq!(selected, [5]);
-                assert_eq!(errors, Vec::<String>::new());
-                assert_eq!(writes, [(5, 42)]);
-            }
+            assert_eq!(
+                trace.errors,
+                [" airspy_si5351c_read() failed: AIRSPY_ERROR_NOT_FOUND (-5)"]
+            );
+            assert_eq!(trace.reads, []);
+            assert_eq!(trace.writes, []);
         }
+    }
+
+    #[test]
+    fn complete_configuration_preserves_the_register_for_later_reads_and_writes() {
+        // Independent trace from dump_multisynth_config in airspy_si5351c.c.
+        // MS0–5 each read eight registers. MS6 and MS7 repeat the same three.
+        const FRACTIONAL_REGISTERS: std::ops::Range<u8> = 42..90;
+        const INTEGER_REGISTERS: [u8; 3] = [90, 91, 92];
+        let (code, trace) = run_configuration(None);
+        let expected = FRACTIONAL_REGISTERS
+            .chain(INTEGER_REGISTERS)
+            .chain(INTEGER_REGISTERS);
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert_eq!(trace.configuration, expected.collect::<Vec<_>>());
+        assert_eq!(trace.reads, [5]);
+        assert_eq!(trace.writes, [(5, 42)]);
+        assert_eq!(trace.errors, Vec::<String>::new());
     }
 }
