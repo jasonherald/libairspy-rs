@@ -565,12 +565,15 @@ mod tests {
         device.format.expect("configured stream format")
     }
 
+    // Like the signal test, use Linux's reference to the running executable
+    // so a replacement at the original pathname cannot be run by the test.
+    #[cfg(target_os = "linux")]
     #[test]
     fn wav_diagnostics_keep_the_requested_unsigned_type() {
         // Capture the real stderr stream in a child with a scripted receiver.
         const CHILD: &str = "AIRSPY_RX_WAV_DIAGNOSTICS_CHILD";
         if std::env::var_os(CHILD).is_none() {
-            let output = std::process::Command::new(std::env::current_exe().expect("test binary"))
+            let output = std::process::Command::new("/proc/self/exe")
                 .args([
                     "--exact",
                     "tests::wav_diagnostics_keep_the_requested_unsigned_type",
@@ -662,6 +665,7 @@ mod tests {
                         ..Default::default()
                     };
                     let selected = configure_samplerate(&mut device, &config).expect("set");
+                    assert_eq!((config.sample_type as u8).to_string(), format);
                     assert_eq!(device.format, Some(stream));
                     assert_eq!(device.request, Some(request));
                     assert_eq!(selected, hz);
