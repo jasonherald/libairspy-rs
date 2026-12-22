@@ -565,6 +565,44 @@ mod tests {
         device.format.expect("configured stream format")
     }
 
+    #[test]
+    fn wav_diagnostics_keep_the_requested_unsigned_type() {
+        // Capture the real stderr stream in a child with a scripted receiver.
+        const CHILD: &str = "AIRSPY_RX_WAV_DIAGNOSTICS_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().expect("test binary"))
+                .args([
+                    "--exact",
+                    "tests::wav_diagnostics_keep_the_requested_unsigned_type",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .output()
+                .expect("run diagnostic test");
+            let log = String::from_utf8_lossy(&output.stderr);
+            assert!(output.status.success(), "{log}");
+            for expected in [
+                "sample_type -t 4",
+                "argument error: unsupported sample rate 1 for Uint16Real",
+            ] {
+                assert!(log.lines().any(|line| line == expected), "{log}");
+            }
+            return;
+        }
+
+        let args = Args::try_parse_from(["airspy_rx", "-d", "-w", "-t", "4", "-a", "1"])
+            .expect("unsigned WAV request");
+        let mut device = ScriptedRates {
+            reply: Some(Err(Error::InvalidParam)),
+            ..Default::default()
+        };
+        let status = run_cli(&args, |config| {
+            i32::from(configure_samplerate(&mut device, config).is_err())
+        });
+        assert_eq!(status, 1);
+        assert_eq!(device.format, Some(SampleType::Int16Real));
+    }
+
     fn check_wav_rate(
         config: &mut Config,
         path: &std::path::Path,
