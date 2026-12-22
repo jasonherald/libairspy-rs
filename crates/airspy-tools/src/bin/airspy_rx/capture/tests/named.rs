@@ -118,6 +118,68 @@ fn new_recording_contains_only_settled_samples() {
     );
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn fresh_capture_never_needs_to_remove_a_file() {
+    use landlock::{AccessFs, Ruleset, RulesetAttr, RulesetStatus};
+    use rustix::fs::inotify::{self, CreateFlags, ReadFlags, WatchFlags};
+
+    // Space for an inotify_event and even a maximum-length filename.
+    const EVENT_BUFFER_BYTES: usize = 512;
+
+    let dir = tempfile::tempdir().expect("capture directory");
+    let path = dir.path().join("samples");
+    // Also catch short-lived probes on kernels without Landlock.
+    let watch = inotify::init(CreateFlags::CLOEXEC | CreateFlags::NONBLOCK).expect("inotify");
+    inotify::add_watch(&watch, dir.path(), WatchFlags::CREATE | WatchFlags::DELETE)
+        .expect("watch capture directory");
+
+    // Restriction is permanent for the calling thread. Leave the test
+    // harness and directory cleanup on the unrestricted parent.
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let status = Ruleset::default()
+                .handle_access(AccessFs::RemoveFile)
+                .expect("handle file removal")
+                .create()
+                .expect("create ruleset")
+                .restrict_self()
+                .expect("restrict capture thread");
+            for failures in [&[Tune], &[Start], &[On]] {
+                let script = Script {
+                    failures,
+                    ..Script::default()
+                };
+                assert_eq!(capture(&script, &path, "1", || {}), 1);
+                assert!(script.steps().contains(&failures[0]));
+                assert!(!path.try_exists().expect("no output on failure"));
+            }
+
+            let script = Script::default();
+            assert_eq!(capture(&script, &path, "1", || assert!(!path.exists())), 0);
+            assert!(script.steps().ends_with(&[On, Stream, Off, Stop]));
+            assert_eq!(
+                fs::read(&path).expect("IQ"),
+                SETTLED_IQ.map(i16::to_le_bytes).as_flattened()
+            );
+            if status.ruleset == RulesetStatus::FullyEnforced {
+                let err = fs::remove_file(&path).expect_err("removal must be denied");
+                assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+            }
+        });
+    });
+
+    let mut buffer = [std::mem::MaybeUninit::uninit(); EVENT_BUFFER_BYTES];
+    let mut events = inotify::Reader::new(watch, &mut buffer);
+    let created = events.next().expect("one recording");
+    assert_eq!(created.events(), ReadFlags::CREATE);
+    assert_eq!(created.file_name(), Some(c"samples"));
+    assert_eq!(
+        events.next().expect_err("no other entries"),
+        rustix::io::Errno::AGAIN
+    );
+}
+
 #[test]
 fn concurrent_creation_fails_capture_and_cleans_up_power() {
     let dir = tempfile::tempdir().expect("capture directory");
@@ -150,6 +212,29 @@ fn invalid_destination_fails_before_tuning_or_power() {
         assert_eq!(script.steps(), []);
     }
     assert_eq!(fs::read(&file).expect("original"), ORIGINAL);
+}
+
+#[cfg(unix)]
+#[test]
+fn unwritable_directory_fails_before_tuning_or_power() {
+    use std::os::unix::fs::PermissionsExt;
+    const READ_SEARCH: u32 = 0o500;
+    const OWNER_FULL_ACCESS: u32 = 0o700;
+
+    // Root can bypass mode bits.
+    if !rustix::process::geteuid().is_root() {
+        let dir = tempfile::tempdir().expect("capture directory");
+        let path = dir.path().join("samples");
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(READ_SEARCH))
+            .expect("remove write permission");
+        let script = Script::default();
+        let status = capture(&script, &path, "1", || {});
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(OWNER_FULL_ACCESS))
+            .expect("restore write permission");
+        assert_eq!(status, 1);
+        assert_eq!(script.steps(), []);
+        assert_eq!(dir.path().read_dir().expect("entries").count(), 0);
+    }
 }
 
 #[cfg(target_os = "linux")]

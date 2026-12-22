@@ -32,6 +32,10 @@ by crates.io publishes of `libairspy-rs`.
   before opening the recording, starting RX or enabling bias power.
   This also covers rates selected by firmware table index
   ([#175](https://github.com/jasonherald/libairspy-rs/issues/175)).
+- `airspy_rx -r` can now create recordings in directories that forbid
+  deletion. Setup checks directory access without creating a temporary
+  file. The first settled write still creates the recording exclusively
+  ([#171](https://github.com/jasonherald/libairspy-rs/issues/171)).
 
 ## [0.4.1] - 2026-12-22
 
