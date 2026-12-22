@@ -49,7 +49,7 @@ fn parse_sample_rate(input: &str) -> Result<u32, &'static str> {
     disable_help_flag = true
 )]
 pub struct Args {
-    /// Receive data into file
+    /// Record to a file (truncate on first settled write) or stdout (-)
     #[arg(short = 'r', value_name = "filename")]
     pub receive_file: Option<String>,
 
@@ -121,7 +121,9 @@ pub struct Args {
 pub fn usage() {
     rx_diagnostic!("airspy_rx v{AIRSPY_RX_VERSION}");
     rx_diagnostic!("Usage:");
-    rx_diagnostic!("-r <filename>: Receive data into file");
+    rx_diagnostic!(
+        "-r <filename>: Record to a file (truncate on first settled write) or stdout (-)"
+    );
     rx_diagnostic!("-w Receive data into file with WAV header and automatic name");
     rx_diagnostic!(" This is for SDR# compatibility and may not work with other software");
     rx_diagnostic!("[-s serial_number_64bits]: Open device with specified 64bits serial number");

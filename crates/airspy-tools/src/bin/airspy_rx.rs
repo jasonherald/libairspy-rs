@@ -22,6 +22,8 @@ use libairspy_rs::{Device, Error};
 
 #[path = "airspy_rx/capture.rs"]
 mod capture;
+#[path = "airspy_rx/output.rs"]
+mod output;
 
 /// The `0.000001f` Hz→MSPS factor in the C tool's verbose
 /// `sample_rate -a` print (`airspy_rx.c` `main()`).
@@ -54,9 +56,8 @@ struct RxShared {
     remaining: Option<u64>,
     /// Reused per-block byte buffer.
     buf: Vec<u8>,
-    /// Set when an output write failed — the capture is truncated and
-    /// the exit status must be nonzero.
-    write_failed: bool,
+    /// Report output errors only after bias and RX shutdown.
+    write_error: Option<std::io::Error>,
 }
 
 /// Lock the shared state, recovering from a poisoned mutex (a panic
@@ -97,10 +98,10 @@ fn on_transfer(
     let Some(writer) = state.writer.as_mut() else {
         return false;
     };
-    if writer.write_all(&state.buf[..bytes_to_write]).is_err() {
+    if let Err(err) = writer.write_all(&state.buf[..bytes_to_write]) {
         // Recorded so the exit status reflects the truncated capture
         // (C's write-error stop keeps returning EXIT_SUCCESS).
-        state.write_failed = true;
+        state.write_error = Some(err);
         return false;
     }
     // C: stop once the byte budget is exhausted.
@@ -251,23 +252,30 @@ fn open_configured_device(config: &Config) -> Result<(Device, u32), ()> {
     Ok((device, wav_sample_per_sec))
 }
 
-/// Create the capture output (C's fopen + `setvbuf`; `-` is stdout).
+/// Prepare the capture destination. WAV gets a header during setup.
 fn open_output(config: &Config) -> Result<Box<dyn Write + Send>, ()> {
+    open_output_with_stdout(config, std::io::stdout())
+}
+
+fn open_output_with_stdout(
+    config: &Config,
+    stdout: impl Write + Send + 'static,
+) -> Result<Box<dyn Write + Send>, ()> {
+    let report = |err| rx_diagnostic!("Failed to open file: {}: {err}", config.path);
     if config.path == "-" {
         return Ok(Box::new(std::io::BufWriter::with_capacity(
             FD_BUFFER_SIZE,
-            std::io::stdout(),
+            stdout,
         )));
     }
-    if let Ok(file) = std::fs::File::create(&config.path) {
-        Ok(Box::new(std::io::BufWriter::with_capacity(
+    if config.receive_wav {
+        let file = std::fs::File::create(&config.path).map_err(report)?;
+        return Ok(Box::new(std::io::BufWriter::with_capacity(
             FD_BUFFER_SIZE,
             file,
-        )))
-    } else {
-        rx_diagnostic!("Failed to open file: {}", config.path);
-        Err(())
+        )));
     }
+    Ok(Box::new(output::open(&config.path).map_err(report)?))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -406,18 +414,18 @@ fn capture_status(output_ok: bool, remaining: Option<u64>, exit_requested: bool)
 /// for WAV captures rewrite the header with the real sizes (C's
 /// `ftell` + rewind + `fwrite`).
 fn finalize_output(config: &Config, shared: &Mutex<RxShared>, wav_sample_per_sec: u32) -> bool {
-    let (writer, write_failed) = {
+    let (writer, write_error) = {
         let mut state = lock_shared(shared);
-        (state.writer.take(), state.write_failed)
+        (state.writer.take(), state.write_error.take())
     };
-    let mut ok = !write_failed;
-    if write_failed {
-        rx_diagnostic!("Failed to write file: {}", config.path);
+    let mut ok = write_error.is_none();
+    if let Some(err) = write_error {
+        rx_diagnostic!("Failed to write file: {}: {err}", config.path);
     }
     if let Some(mut writer) = writer
-        && writer.flush().is_err()
+        && let Err(err) = writer.flush()
     {
-        rx_diagnostic!("Failed to write file: {}", config.path);
+        rx_diagnostic!("Failed to write file: {}: {err}", config.path);
         ok = false;
     }
 

@@ -8,7 +8,10 @@ use libairspy_rs::{Error, Samples, commands::SampleType};
 
 use super::{Radio, Session, Transfer, record};
 use crate::tests::capture_config;
-use Step::{Data, Flush, Handler, Header, Off, On, Open, Ready, Start, Stop, Stream, Tune};
+use Step::{Data, Flush, Handler, Header, Off, On, Open, Ready, Start, Stop, Stream, Tune, Worker};
+
+#[path = "tests/named.rs"]
+mod named;
 
 // Simulated output rate shared by the fake radio and WAV assertions.
 const FIXTURE_RATE_HZ: u32 = 6_000_000;
@@ -20,6 +23,7 @@ enum Step {
     Flush,
     Handler,
     Start,
+    Worker,
     Tune,
     Ready,
     On,
@@ -130,9 +134,15 @@ impl Radio for FakeRadio<'_> {
         if !self.script.step(Start) {
             return Err(Error::Other);
         }
-        // An early callback, a full backlog from before bias ON, and two
-        // blocks spanning the settling interval. Only the last IQ is valid.
-        assert!(callback(block(&vec![11; QUEUED_FRAMES * 2])));
+        // Deliver enough early callbacks to exceed the settling interval
+        // before start returns, even if a worker then fails to start.
+        let early = vec![11; QUEUED_FRAMES * 2];
+        for _ in 0..3 {
+            assert!(callback(block(&early)));
+        }
+        if !self.script.step(Worker) {
+            return Err(Error::StreamingThread);
+        }
         let before_power = vec![17; QUEUED_FRAMES * 2];
         let queued = [vec![22; QUEUED_FRAMES * 2], vec![33; QUEUED_FRAMES * 2]];
         self.deliver = Some(Box::new(move |powered| {
@@ -202,7 +212,7 @@ fn output_and_signal_handling_must_be_ready_before_rx() {
 }
 
 #[test]
-fn failed_handler_or_tune_leaves_a_valid_empty_wav_without_starting_rx() {
+fn setup_failures_replace_the_flushed_wav_placeholder_with_an_empty_header() {
     let directory = tempfile::tempdir().expect("WAV directory");
     let path = directory.path().join("capture.wav");
     let mut config = capture_config(&["-b", "1"]);
@@ -216,6 +226,8 @@ fn failed_handler_or_tune_leaves_a_valid_empty_wav_without_starting_rx() {
     for (failures, steps) in [
         (&[Handler][..], &[Handler][..]),
         (&[Tune], &[Handler, Tune, Stop]),
+        (&[Worker], &[Handler, Tune, Start, Worker, Stop]),
+        (&[On], &[Handler, Tune, Start, Worker, Ready, On, Off, Stop]),
     ] {
         let script = Script {
             failures,
@@ -226,7 +238,13 @@ fn failed_handler_or_tune_leaves_a_valid_empty_wav_without_starting_rx() {
             &config,
             FIXTURE_RATE_HZ,
             crate::open_output,
-            || script.step(Handler).then_some(()).ok_or(()),
+            || {
+                assert_eq!(
+                    std::fs::read(&path).expect("flushed placeholder"),
+                    crate::wav_header_placeholder()
+                );
+                script.step(Handler).then_some(()).ok_or(())
+            },
             &script.interrupted,
         );
         assert_eq!(status, 1);
@@ -248,7 +266,13 @@ fn one_frame_wav_contains_only_settled_iq_after_queued_blocks() {
         &config,
         FIXTURE_RATE_HZ,
         crate::open_output,
-        || Ok(()),
+        || {
+            assert_eq!(
+                std::fs::read(&path).expect("flushed placeholder"),
+                crate::wav_header_placeholder()
+            );
+            Ok(())
+        },
         &script.interrupted,
     );
     assert_eq!(status, 0);
@@ -341,7 +365,7 @@ fn rx_stopping_after_tune_before_bias_still_stops_and_flushes() {
     assert_eq!(script.capture("1", false), 1);
     assert_eq!(
         script.steps(),
-        [Open, Handler, Tune, Start, Ready, Stop, Flush]
+        [Open, Handler, Tune, Start, Worker, Ready, Stop, Flush]
     );
 }
 
@@ -352,14 +376,16 @@ fn successful_capture_only_powers_the_recording() {
     assert_eq!(
         script.steps(),
         [
-            Open, Handler, Tune, Start, Ready, On, Stream, Data, Off, Stop, Flush
+            Open, Handler, Tune, Start, Worker, Ready, On, Stream, Data, Off, Stop, Flush
         ]
     );
     let script = Script::default();
     assert_eq!(script.capture("0", false), 0);
     assert_eq!(
         script.steps(),
-        [Open, Handler, Tune, Start, Ready, Stream, Data, Stop, Flush]
+        [
+            Open, Handler, Tune, Start, Worker, Ready, Stream, Data, Stop, Flush
+        ]
     );
 }
 
@@ -453,7 +479,30 @@ fn signal_during_cleanup_does_not_hide_a_disconnect() {
 }
 
 #[test]
-fn closed_pipe_reaches_power_cleanup() {
+fn stdout_streams_only_settled_iq_and_finishes_power_cleanup() {
+    use std::io::Read;
+
+    let (mut reader, writer) = io::pipe().expect("pipe");
+    let script = Script::default();
+    let config = capture_config(&["-b", "1", "-n", "1"]);
+    assert_eq!(config.path, "-");
+    let status = record(
+        FakeRadio::new(&script),
+        &config,
+        FIXTURE_RATE_HZ,
+        |config| crate::open_output_with_stdout(config, writer),
+        || Ok(()),
+        &script.interrupted,
+    );
+    assert_eq!(status, 0);
+    assert!(script.steps().ends_with(&[On, Stream, Off, Stop]));
+    let mut bytes = Vec::new();
+    reader.read_to_end(&mut bytes).expect("stdout");
+    assert_eq!(bytes, SETTLED_IQ.map(i16::to_le_bytes).as_flattened());
+}
+
+#[test]
+fn closed_stdout_pipe_reaches_power_cleanup() {
     let (reader, writer) = io::pipe().expect("pipe");
     drop(reader);
     let script = Script::default();
@@ -462,7 +511,7 @@ fn closed_pipe_reaches_power_cleanup() {
         FakeRadio::new(&script),
         &config,
         FIXTURE_RATE_HZ,
-        |_| Ok(Box::new(io::BufWriter::new(writer))),
+        |config| crate::open_output_with_stdout(config, writer),
         || Ok(()),
         &script.interrupted,
     );

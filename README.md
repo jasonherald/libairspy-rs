@@ -112,9 +112,38 @@ on the device, iterator or async stream to distinguish a requested stop
 from a disconnect or exhausted retries. A successful `stop_rx()` alone
 cannot tell you why the stream ended.
 
-Use a new capture filename with `airspy_rx -r`. The tool can still
-truncate an existing file before RX startup or tuning fails
-([#162](https://github.com/jasonherald/libairspy-rs/issues/162)).
+### Recording to a file
+
+With the 0.4.0 tools, use a fresh filename for `airspy_rx -r`. A failed
+tune or RX startup can truncate an existing recording.
+
+On the development branch, `airspy_rx -r <file>` leaves the destination
+untouched until the first nonempty write after settling. Use a fresh
+filename to keep a previous recording even if capture starts successfully.
+Choose a directory you control. Keep its path and symlinks stable
+until the first settled write. On Unix the tool holds the original
+directory open when possible, so rotating it during startup leaves
+the recording in that directory. On platforms without a usable
+directory handle, creation uses the saved path at the first write.
+In a group- or world-writable sticky directory on Linux, the tool opens
+an existing file or FIFO only if it belongs to you or the directory owner.
+
+- An existing regular file is truncated **in place** when that write
+  begins. Links and permissions are preserved. A write error can leave
+  an empty or partial recording. A later disconnect or shutdown failure
+  keeps the samples already written and returns status 1.
+- For a new file, the tool checks directory access before starting RX
+  and creates the recording exclusively on the first settled write.
+  A file created during setup wins the name and the capture fails.
+  A symlink to a missing file stays in place. Unix file permissions
+  follow the usual umask and directory defaults. A write error can
+  leave an empty or partial file.
+- Use `-r -` for stdout. FIFOs and devices still stream directly.
+  The shell opens its own redirects before the tool runs, so
+  `-r - > file` cannot protect a previous recording.
+
+This applies to `-r` only. Automatic WAV output (`-w`) writes a header
+during setup and can leave an empty WAV on failure.
 
 ### Tuning and the first recorded samples
 
