@@ -16,30 +16,31 @@ pub use calibration::write_calibration;
 pub use firmware::write_firmware;
 pub use libairspy_rs::spiflash::CAPACITY as MAX_LENGTH;
 use libairspy_rs::{Device, SelectionError, spiflash};
+use std::io::{self, Write};
 
 /// Open a radio for calibration or flash reads. Only unfiltered reads
 /// may use the first available radio. A requested serial must be verified
 /// before displaying a record or creating a backup file.
-pub fn open_flash_reader(matches: &clap::ArgMatches) -> Option<Device> {
-    match open_reader_with(matches, Device::open, Device::open_verified) {
-        Ok(device) => Some(device),
-        Err(error) => {
-            eprintln!("Cannot open Airspy for reading: {error}");
-            None
-        }
-    }
+pub fn open_flash_reader(matches: &clap::ArgMatches) -> io::Result<Device> {
+    open_reader_with(
+        matches,
+        Device::open,
+        Device::open_verified,
+        &mut io::stdout(),
+    )
 }
 
 fn open_reader_with<T>(
     matches: &clap::ArgMatches,
     first: impl FnOnce() -> libairspy_rs::Result<T>,
     verified: impl FnOnce(Option<u64>) -> Result<(T, u64), SelectionError>,
-) -> Result<T, SelectionError> {
+    out: &mut impl Write,
+) -> io::Result<T> {
     let Some(&requested) = matches.get_one::<u64>("serial") else {
-        return Ok(first()?);
+        return first().map_err(|err| io::Error::other(SelectionError::from(err)));
     };
-    let (device, serial) = verified(Some(requested))?;
-    println!("Target Airspy serial 0x{serial:016X}");
+    let (device, serial) = verified(Some(requested)).map_err(io::Error::other)?;
+    writeln!(out, "Target Airspy serial 0x{serial:016X}")?;
     Ok(device)
 }
 
@@ -153,7 +154,12 @@ mod tests {
         let args = crate::calib_args::calib_command()
             .try_get_matches_from(["t", "-r"])
             .expect("parse");
-        let result = open_reader_with(&args, || Ok("first"), |_| Err(SelectionError::Ambiguous));
+        let result = open_reader_with(
+            &args,
+            || Ok("first"),
+            |_| Err(SelectionError::Ambiguous),
+            &mut io::sink(),
+        );
         assert_eq!(result.expect("unfiltered read"), "first");
     }
 
@@ -184,13 +190,39 @@ mod tests {
                         assert_eq!(requested, Some(42));
                         Err(error)
                     },
+                    &mut io::sink(),
                 );
                 assert!(result.is_err());
             }
             assert!(!fallback);
-            let selected = open_reader_with(&args, || Ok("first"), |_| Ok(("selected", 42)));
+            let mut output = Vec::new();
+            let selected =
+                open_reader_with(&args, || Ok("first"), |_| Ok(("selected", 42)), &mut output);
+            assert_eq!(output, b"Target Airspy serial 0x000000000000002A\n");
             assert_eq!(selected.expect("verified read"), "selected");
         }
+    }
+
+    #[test]
+    fn a_closed_serial_output_releases_the_verified_reader() {
+        let args = crate::calib_args::calib_command()
+            .try_get_matches_from(["t", "-r", "-s", "42"])
+            .expect("parse");
+        let mut flash = fake::FakeFlash::new();
+        let (reader, mut writer) = io::pipe().expect("serial pipe");
+        drop(reader);
+        let result = open_reader_with(
+            &args,
+            || Err(libairspy_rs::Error::NotFound),
+            |_| Ok((flash.open(), 42)),
+            &mut writer,
+        );
+        assert_eq!(
+            result.err().expect("closed pipe").kind(),
+            io::ErrorKind::BrokenPipe
+        );
+        assert_eq!(flash.releases, 1);
+        assert_eq!(flash.reads, []);
     }
 
     #[test]

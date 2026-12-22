@@ -1,6 +1,6 @@
 //! Read SPI flash or replace the firmware in sector zero.
 
-use std::io::Write;
+use std::io::{self, Write};
 use std::process::ExitCode;
 
 use airspy_tools::flash_args::flash_command;
@@ -10,10 +10,7 @@ fn main() -> ExitCode {
     let matches = flash_command().get_matches();
     run(
         &matches,
-        |args| {
-            airspy_tools::reset_sigpipe();
-            read_backup(args)
-        },
+        read_backup,
         write_firmware,
         &mut std::io::stderr(),
     )
@@ -21,19 +18,23 @@ fn main() -> ExitCode {
 
 fn run(
     matches: &clap::ArgMatches,
-    read: impl FnOnce(&clap::ArgMatches) -> Result<(), String>,
+    read: impl FnOnce(&clap::ArgMatches) -> io::Result<()>,
     write: impl FnOnce(&clap::ArgMatches) -> Result<(), String>,
     errors: &mut impl Write,
 ) -> ExitCode {
-    let (action, result) = if matches.contains_id("read") {
-        ("Flash backup", read(matches))
-    } else {
-        ("Firmware update", write(matches))
-    };
-    match result {
+    if matches.contains_id("read") {
+        return airspy_tools::output::finish(match read(matches) {
+            Ok(()) => Ok(ExitCode::SUCCESS),
+            Err(error) if error.kind() == io::ErrorKind::BrokenPipe => Err(error),
+            Err(error) => {
+                writeln!(errors, "Flash backup failed: {error}").map(|()| ExitCode::FAILURE)
+            }
+        });
+    }
+    match write(matches) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            let _ = writeln!(errors, "{action} failed: {error}");
+            let _ = writeln!(errors, "Firmware update failed: {error}");
             ExitCode::FAILURE
         }
     }
@@ -53,7 +54,7 @@ mod tests {
             &matches,
             |args| {
                 assert!(args.get_flag("overwrite"));
-                Err("disk full".into())
+                Err(io::Error::other("disk full"))
             },
             |_| Ok(()),
             &mut errors,
@@ -79,7 +80,7 @@ mod tests {
         assert_eq!(
             run(
                 &matches,
-                |_| Err("unexpected read".into()),
+                |_| Err(io::Error::other("unexpected read")),
                 |_| Ok(()),
                 &mut Vec::new()
             ),

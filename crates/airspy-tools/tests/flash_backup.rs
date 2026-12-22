@@ -30,7 +30,7 @@ fn invalid_backup_range_fails_in_the_read_path() {
 
 #[cfg(unix)]
 #[test]
-fn read_path_restores_sigpipe_before_reporting_range_errors() {
+fn read_path_exits_by_sigpipe_when_range_diagnostic_hits_a_closed_pipe() {
     use std::os::unix::process::ExitStatusExt;
 
     let dir = tempfile::tempdir().expect("backup directory");

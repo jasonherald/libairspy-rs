@@ -4,8 +4,10 @@
 //! are diffable.
 
 use airspy_tools::gpio_cli::open_from_matches;
+use airspy_tools::output::{self, OperationError};
 use airspy_tools::reg_cli::{R820T_SPEC, reg_command, run_reg_command};
-use libairspy_rs::{Device, Error};
+use libairspy_rs::Device;
+use std::io::{self, Write};
 
 /// `CONF_R820T_START_REG` in `airspy_r820t.c`.
 const CONF_R820T_START_REG: u8 = 5;
@@ -23,63 +25,65 @@ const CONF_R820T: [u8; 27] = [
 ];
 
 /// The C tool's `usage()`.
-fn usage() {
-    println!("Usage:");
-    println!(
+fn usage() -> io::Result<()> {
+    let mut out = io::stdout().lock();
+    writeln!(out, "Usage:")?;
+    writeln!(
+        out,
         "\t-n, --register <n>: set register <n>[0,{}] for subsequent read/write operations",
         R820T_SPEC.register_max
-    );
-    println!("\t-r, --read: read register specified by last -n argument, or all registers");
-    println!(
+    )?;
+    writeln!(
+        out,
+        "\t-r, --read: read register specified by last -n argument, or all registers"
+    )?;
+    writeln!(
+        out,
         "\t-w, --write <v>: write register specified by last -n argument with value <v>[0,255]"
-    );
-    println!("\t-c, --config: configure registers to r820t default mode for test");
-    println!("\t[-s serial_number_64bits]: Open board with specified 64bits serial number.");
-    println!("\nExamples:");
-    println!("\t<command> -n 12 -r    # reads from register 12");
-    println!("\t<command> -r          # reads all registers");
-    println!("\t<command> -n 10 -w 22 # writes register 10 with 22 decimal");
+    )?;
+    writeln!(
+        out,
+        "\t-c, --config: configure registers to r820t default mode for test"
+    )?;
+    writeln!(
+        out,
+        "\t[-s serial_number_64bits]: Open board with specified 64bits serial number."
+    )?;
+    writeln!(out, "\nExamples:")?;
+    writeln!(out, "\t<command> -n 12 -r    # reads from register 12")?;
+    writeln!(out, "\t<command> -r          # reads all registers")?;
+    writeln!(
+        out,
+        "\t<command> -n 10 -w 22 # writes register 10 with 22 decimal"
+    )?;
+    Ok(())
 }
 
 /// `dump_register` in `airspy_r820t.c` (uppercase hex).
-fn dump_register(device: &Device, register: u8) -> Result<(), Error> {
-    match device.r820t_read(register) {
-        Ok(value) => {
-            println!("[{register:3}] -> 0x{value:02X}");
-            Ok(())
-        }
-        Err(err) => {
-            println!(
-                "airspy_r820t_read() failed: {} ({})",
-                err.name(),
-                err.code()
-            );
-            Err(err)
-        }
-    }
+fn dump_register(device: &Device, register: u8) -> Result<(), OperationError> {
+    let value = output::device_result(
+        io::stdout(),
+        "airspy_r820t_read()",
+        device.r820t_read(register),
+    )?;
+    writeln!(io::stdout(), "[{register:3}] -> 0x{value:02X}")?;
+    Ok(())
 }
 
 /// `write_register` in `airspy_r820t.c` (zero-padded uppercase hex).
-fn write_register(device: &Device, register: u8, value: u8) -> Result<(), Error> {
-    match device.r820t_write(register, value) {
-        Ok(()) => {
-            println!("0x{value:02X} -> [{register:3}]");
-            Ok(())
-        }
-        Err(err) => {
-            println!(
-                "airspy_r820t_write() failed: {} ({})",
-                err.name(),
-                err.code()
-            );
-            Err(err)
-        }
-    }
+fn write_register(device: &Device, register: u8, value: u8) -> Result<(), OperationError> {
+    output::device_result(
+        io::stdout(),
+        "airspy_r820t_write()",
+        device.r820t_write(register, value),
+    )?;
+    writeln!(io::stdout(), "0x{value:02X} -> [{register:3}]")?;
+    Ok(())
 }
 
 /// `configure_registers` in `airspy_r820t.c`: write the default
 /// table to registers 5..=31, printing each, stopping on failure.
-fn configure_registers(device: &Device) -> Result<(), Error> {
+fn configure_registers(device: &Device) -> Result<(), OperationError> {
     for (i, value) in CONF_R820T.iter().enumerate() {
         #[allow(clippy::cast_possible_truncation)]
         let register = CONF_R820T_START_REG + i as u8;
@@ -97,9 +101,8 @@ fn command() -> clap::Command {
 }
 
 fn main() -> std::process::ExitCode {
-    airspy_tools::reset_sigpipe();
     let matches = command().get_matches();
-    run_reg_command(
+    output::finish(run_reg_command(
         R820T_SPEC,
         &matches,
         || open_from_matches(&matches),
@@ -107,7 +110,7 @@ fn main() -> std::process::ExitCode {
         write_register,
         configure_registers,
         usage,
-    )
+    ))
 }
 
 #[cfg(test)]
@@ -127,11 +130,11 @@ mod tests {
             let code = run_reg_command(
                 R820T_SPEC,
                 &matches,
-                || Some(()),
+                || Ok(Some(())),
                 |(), register| {
                     reads.push(register);
                     if Some(register) == failure {
-                        Err(Error::NotFound)
+                        Err(libairspy_rs::Error::NotFound.into())
                     } else {
                         Ok(())
                     }
@@ -145,7 +148,8 @@ mod tests {
                     Ok(())
                 },
                 usage,
-            );
+            )
+            .expect("output");
             if let Some(register) = failure {
                 assert_eq!(code, ExitCode::FAILURE);
                 assert_eq!(reads, (0..=register).collect::<Vec<_>>());

@@ -10,6 +10,7 @@ pub mod calib_cli;
 pub mod flash_args;
 pub mod flash_cli;
 pub mod gpio_cli;
+pub mod output;
 pub mod reg_cli;
 pub mod rx;
 pub mod rx_cli;
@@ -50,25 +51,6 @@ pub fn parse_u64(s: &str) -> Result<u64, ParseU64Error> {
 /// bias power, or 2^32 into flash address zero.
 pub fn parse_u32(s: &str) -> Result<u32, ParseU64Error> {
     u32::try_from(parse_u64(s)?).map_err(|_| ParseU64Error)
-}
-
-/// On Unix, restore SIGPIPE's default disposition so a closed pipe
-/// kills the process silently (exit 141), exactly as the C tools
-/// die — Rust ignores SIGPIPE by default, which turned
-/// `airspy_si5351c -r | head` into a "failed printing to stdout:
-/// Broken pipe" panic. On non-Unix targets (no SIGPIPE semantics)
-/// this is a no-op. Call before starting any threads. Flash writes and
-/// RX captures retain Rust's ignored SIGPIPE so a broken pipe cannot
-/// interrupt a flash write or bypass bias power cleanup.
-pub fn reset_sigpipe() {
-    // SAFETY: signal(SIGPIPE, SIG_DFL) only restores the process
-    // default disposition; it takes no user handler and runs before
-    // any other thread exists.
-    #[cfg(unix)]
-    #[allow(unsafe_code)]
-    unsafe {
-        libc::signal(libc::SIGPIPE, libc::SIG_DFL);
-    }
 }
 
 /// The shared `-s serial_number_64bits` argument. Callers can add a
