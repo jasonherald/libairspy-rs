@@ -7,6 +7,7 @@ use airspy_tools::wav::WAV_HEADER_LEN;
 use libairspy_rs::{Error, Samples, commands::SampleType};
 
 use super::{Radio, Session, Transfer, record};
+use crate::Destination;
 use crate::tests::capture_config;
 use Step::{Data, Flush, Handler, Header, Off, On, Open, Ready, Start, Stop, Stream, Tune, Worker};
 
@@ -16,6 +17,8 @@ mod named;
 mod packed;
 #[path = "tests/wav.rs"]
 mod wav;
+#[path = "tests/wav_files.rs"]
+mod wav_files;
 
 // Simulated output rate shared by the fake radio and WAV assertions.
 const FIXTURE_RATE_HZ: u32 = 6_000_000;
@@ -75,11 +78,21 @@ impl Script {
                 if !self.step(Open) {
                     return Err(());
                 }
-                Ok(Box::new(self.clone()))
+                Ok(if wav {
+                    Destination::wav(self.clone())
+                } else {
+                    Destination::stream(self.clone())
+                })
             },
             || self.step(Handler).then_some(()).ok_or(()),
             &self.interrupted,
         )
+    }
+}
+
+impl io::Seek for Script {
+    fn seek(&mut self, _: io::SeekFrom) -> io::Result<u64> {
+        Err(io::ErrorKind::Unsupported.into())
     }
 }
 
@@ -210,8 +223,12 @@ fn wav_cap_applies_to_the_validated_byte_count() {
     for (count, bytes) in [("0", 0), ("1", 4), (FIRST_IQ_BIT_OVERFLOW, 1_u64 << 61)] {
         let config = capture_config(&["-w", "-n", count]);
         assert_eq!(config.bytes_to_xfer, bytes);
-        let output = super::prepare_output(&config, Box::new(io::sink()), FIXTURE_RATE_HZ)
-            .expect("prepare WAV");
+        let output = super::prepare_output(
+            &config,
+            Destination::wav(io::Cursor::new(Vec::new())),
+            FIXTURE_RATE_HZ,
+        )
+        .expect("prepare WAV");
         assert_eq!(
             output.remaining,
             Some(bytes.min(config.wav_params.max_data_bytes()))
@@ -224,8 +241,12 @@ fn non_wav_output_keeps_the_full_budget_and_skips_the_header() {
     let prepare = |options: &[&str]| {
         let config = capture_config(options);
         let script = Script::default();
-        let output = super::prepare_output(&config, Box::new(script.clone()), FIXTURE_RATE_HZ)
-            .expect("prepare non-WAV output");
+        let output = super::prepare_output(
+            &config,
+            Destination::stream(script.clone()),
+            FIXTURE_RATE_HZ,
+        )
+        .expect("prepare non-WAV output");
         assert_eq!(script.steps(), []);
         assert_eq!(
             output.remaining,
@@ -260,12 +281,18 @@ fn output_and_signal_handling_must_be_ready_before_rx() {
 }
 
 #[test]
+fn a_writer_without_seek_can_stream_but_cannot_finalize_wav() {
+    let stream = Script::default();
+    assert_eq!(stream.capture("0", false), 0);
+    let wav = Script::default();
+    assert_eq!(wav.capture("0", true), 1);
+    assert!(wav.steps().ends_with(&[Stop, Data, Flush]));
+}
+
+#[test]
 fn setup_failures_replace_the_flushed_wav_placeholder_with_an_empty_header() {
     let directory = tempfile::tempdir().expect("WAV directory");
-    let path = directory.path().join("capture.wav");
-    let mut config = capture_config(&["-b", "1"]);
-    config.receive_wav = true;
-    config.path = path.to_str().expect("fixture path").to_owned();
+    let mut config = capture_config(&["-w", "-b", "1"]);
     let expected =
         crate::wav_header_finalized(WAV_HEADER_LEN as u64, &config.wav_params, FIXTURE_RATE_HZ)
             .expect("empty WAV");
@@ -275,6 +302,8 @@ fn setup_failures_replace_the_flushed_wav_placeholder_with_an_empty_header() {
         (&[Worker], &[Handler, Tune, Start, Worker, Stop]),
         (&[On], &[Handler, Tune, Start, Worker, Ready, On, Off, Stop]),
     ] {
+        let path = directory.path().join(format!("{:?}.wav", failures[0]));
+        config.path = path.to_str().expect("fixture path").to_owned();
         let script = Script {
             failures,
             ..Script::default()
@@ -369,8 +398,8 @@ fn check_packed_raw_settling(started: Instant) {
     let script = Script::default();
     // The selected output rate, not the requested index, determines the
     // interval. Round up the fractional frame and discard its entire block.
-    let output =
-        super::prepare_output(&config, Box::new(script.clone()), 1_000_001).expect("open output");
+    let output = super::prepare_output(&config, Destination::stream(script.clone()), 1_000_001)
+        .expect("open output");
     let shared = Mutex::new(output);
     let deliver = |bytes: &[u8]| deliver_raw(&shared, started, &config, bytes);
     // 15,000 packed bytes contain 10,000 ADC samples. The next eight
@@ -627,7 +656,7 @@ fn sigterm_during_capture_reports_failed_power_cleanup() {
         FakeRadio::new(&script),
         &capture_config(&["-b", "1"]),
         FIXTURE_RATE_HZ,
-        |_| Ok(Box::new(Interrupt)),
+        |_| Ok(Destination::stream(Interrupt)),
         crate::install_signal_handler,
         &crate::DO_EXIT,
     );

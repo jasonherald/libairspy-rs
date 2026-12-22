@@ -20,6 +20,10 @@ by crates.io publishes of `libairspy-rs`.
   16-bit PCM. The midpoint decodes to zero. To preserve unsigned
   readings, use `-t 4 -r <filename>` without `-w`
   ([#113](https://github.com/jasonherald/libairspy-rs/issues/113)).
+- `airspy_rx -w` refuses to overwrite an existing automatic filename.
+  The header is finalized on the original open file even if it moves
+  or another file takes its name during capture
+  ([#138](https://github.com/jasonherald/libairspy-rs/issues/138)).
 
 ## [0.4.1] - 2026-12-22
 

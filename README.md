@@ -149,11 +149,20 @@ an existing file or FIFO only if it belongs to you or the directory owner.
   The shell opens its own redirects before the tool runs, so
   `-r - > file` cannot protect a previous recording.
 
-This applies to `-r` only. Automatic WAV output (`-w`) writes a header
-during setup and can leave an empty WAV on failure. After a write error,
-`airspy_rx` returns status 1 and finalizes the header only if the file
-contains the full header and a whole number of sample frames. It leaves
-an incomplete header or partial frame untouched.
+### Automatic WAV recordings
+
+`airspy_rx -w` creates its output exclusively during setup. Two captures
+started in the same second at the same integer kHz can have the same
+name. If the name already exists, the command exits with status 1 and
+leaves the existing file untouched. Retry with a fresh timestamp.
+
+The tool writes a placeholder before starting RX and keeps the original
+file open through finalization. If you rename the recording, the samples
+and header stay together. A replacement at the old path is left alone.
+Setup failure can leave an empty WAV or an incomplete placeholder.
+After a write or flush error, the command returns status 1. It can still
+finalize complete frames on disk, provided the file has a full header
+and no partial frame.
 
 With `airspy_rx -w -t 4`, the driver converts the 12-bit ADC readings to
 signed 16-bit mono PCM, just as it does for `-w -t 3`. It subtracts 2048

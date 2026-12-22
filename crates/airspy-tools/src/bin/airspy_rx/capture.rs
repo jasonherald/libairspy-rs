@@ -11,7 +11,7 @@ use libairspy_rs::stream::MAX_RX_BACKLOG_BLOCKS;
 use libairspy_rs::{Device, Error};
 
 use super::{
-    Config, LOOP_SLEEP, RATE_TO_MSPS, RateTracker, RxShared, Transfer, capture_status,
+    Config, Destination, LOOP_SLEEP, RATE_TO_MSPS, RateTracker, RxShared, Transfer, capture_status,
     finalize_output, lock_shared, on_transfer, print_error, print_summary, wav_header_placeholder,
 };
 
@@ -185,27 +185,26 @@ impl<R: Radio> Drop for Session<R> {
 #[allow(clippy::cast_precision_loss)]
 fn prepare_output(
     config: &Config,
-    mut writer: Box<dyn Write + Send>,
+    mut destination: Destination,
     rate: u32,
 ) -> Result<RxShared, ()> {
-    // Flush the placeholder through the buffer before applying power.
-    if config.receive_wav {
-        writer
-            .write_all(&wav_header_placeholder())
-            .and_then(|()| writer.flush())
+    let limit = config.limit_num_samples.then_some(config.bytes_to_xfer);
+    let remaining = if let Destination::Wav(buffer) = &mut destination {
+        // No samples are buffered yet. Write directly so an unsuccessful
+        // placeholder is never retried by BufWriter on drop.
+        let file = buffer.get_mut();
+        file.write_all(&wav_header_placeholder())
+            .and_then(|()| file.flush())
             .map_err(|err| {
                 rx_diagnostic!("Failed to write WAV header to {}: {err}", config.path);
             })?;
-    }
-    let limit = config.limit_num_samples.then_some(config.bytes_to_xfer);
-    let remaining = if config.receive_wav {
         let cap = config.wav_params.max_data_bytes();
         Some(limit.unwrap_or(cap).min(cap))
     } else {
         limit
     };
     Ok(RxShared {
-        writer: Some(writer),
+        destination: Some(destination),
         tracker: RateTracker::new(rate as f32),
         settling_frames: rate.div_ceil(SETTLING_INTERVALS_PER_SECOND),
         remaining,
@@ -218,7 +217,7 @@ pub(super) fn record(
     radio: impl Radio,
     config: &Config,
     rate: u32,
-    open: impl FnOnce(&Config) -> Result<Box<dyn Write + Send>, ()>,
+    open: impl FnOnce(&Config) -> Result<Destination, ()>,
     install_handler: impl FnOnce() -> Result<(), ()>,
     interrupted: &AtomicBool,
 ) -> i32 {

@@ -4,7 +4,7 @@
 //! output and the runtime sequence track the C tool so the two can be
 //! diffed; deviations from upstream bugs are documented inline.
 
-use std::io::{Seek, SeekFrom, Write};
+use std::io::{self, BufWriter, Seek, SeekFrom, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard};
 use std::time::Instant;
@@ -14,7 +14,7 @@ use airspy_tools::rx::{
 };
 use airspy_tools::rx_cli::{Args, Config, build_config, print_verbose, usage};
 use airspy_tools::rx_diagnostic;
-use airspy_tools::wav::{format_wav_time, wav_header_finalized, wav_header_placeholder};
+use airspy_tools::wav::{WavParams, format_wav_time, wav_header_finalized, wav_header_placeholder};
 use clap::Parser;
 use libairspy_rs::commands::SampleType;
 use libairspy_rs::stream::Transfer;
@@ -47,7 +47,7 @@ fn print_error(context: &str, err: &Error) {
 /// The callback-side state shared with the main loop — C's globals
 /// (`fd`, the rate bookkeeping, `bytes_to_xfer`).
 struct RxShared {
-    writer: Option<Box<dyn Write + Send>>,
+    destination: Option<Destination>,
     tracker: RateTracker,
     /// Minimum number of output frames still to discard at startup.
     settling_frames: u32,
@@ -95,10 +95,10 @@ fn on_transfer(
     extend_sample_bytes(&mut state.buf, &transfer.samples);
     let bytes_to_write = apply_byte_budget(&mut state.remaining, state.buf.len());
 
-    let Some(writer) = state.writer.as_mut() else {
+    let Some(destination) = state.destination.as_mut() else {
         return false;
     };
-    if let Err(err) = writer.write_all(&state.buf[..bytes_to_write]) {
+    if let Err(err) = destination.writer().write_all(&state.buf[..bytes_to_write]) {
         // Recorded so the exit status reflects the truncated capture
         // (C's write-error stop keeps returning EXIT_SUCCESS).
         state.write_error = Some(err);
@@ -252,30 +252,60 @@ fn open_configured_device(config: &Config) -> Result<(Device, u32), ()> {
     Ok((device, wav_sample_per_sec))
 }
 
+// Only WAV needs a seekable file. Stdout, FIFOs and devices remain streams.
+trait WavFile: Write + Seek + Send {}
+impl<T: Write + Seek + Send> WavFile for T {}
+
+enum Destination {
+    Stream(Box<dyn Write + Send>),
+    Wav(BufWriter<Box<dyn WavFile>>),
+}
+
+impl Destination {
+    fn stream(writer: impl Write + Send + 'static) -> Self {
+        Self::Stream(Box::new(writer))
+    }
+
+    fn wav(file: impl WavFile + 'static) -> Self {
+        Self::Wav(BufWriter::with_capacity(FD_BUFFER_SIZE, Box::new(file)))
+    }
+
+    fn writer(&mut self) -> &mut dyn Write {
+        match self {
+            Self::Stream(writer) => writer.as_mut(),
+            Self::Wav(writer) => writer,
+        }
+    }
+}
+
 /// Prepare the capture destination. WAV gets a header during setup.
-fn open_output(config: &Config) -> Result<Box<dyn Write + Send>, ()> {
+fn open_output(config: &Config) -> Result<Destination, ()> {
     open_output_with_stdout(config, std::io::stdout())
 }
 
 fn open_output_with_stdout(
     config: &Config,
     stdout: impl Write + Send + 'static,
-) -> Result<Box<dyn Write + Send>, ()> {
+) -> Result<Destination, ()> {
     let report = |err| rx_diagnostic!("Failed to open file: {}: {err}", config.path);
+    if config.receive_wav {
+        // Unlike fopen("wb") in airspy_rx.c, claim the generated name
+        // atomically. A second capture in the same second can collide.
+        return std::fs::File::create_new(&config.path)
+            .map(Destination::wav)
+            .map_err(|err| {
+                rx_diagnostic!("Failed to create WAV file: {}: {err}", config.path);
+            });
+    }
     if config.path == "-" {
-        return Ok(Box::new(std::io::BufWriter::with_capacity(
+        return Ok(Destination::stream(BufWriter::with_capacity(
             FD_BUFFER_SIZE,
             stdout,
         )));
     }
-    if config.receive_wav {
-        let file = std::fs::File::create(&config.path).map_err(report)?;
-        return Ok(Box::new(std::io::BufWriter::with_capacity(
-            FD_BUFFER_SIZE,
-            file,
-        )));
-    }
-    Ok(Box::new(output::open(&config.path).map_err(report)?))
+    output::open(&config.path)
+        .map(Destination::stream)
+        .map_err(report)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -410,49 +440,49 @@ fn capture_status(output_ok: bool, remaining: Option<u64>, exit_requested: bool)
     0
 }
 
-/// The end-of-main file handling: flush and close the stream, then
-/// for WAV captures rewrite the header with the real sizes (C's
-/// `ftell` + rewind + `fwrite`).
+/// Flush after RX shutdown and finish WAV on the original open file.
 fn finalize_output(config: &Config, shared: &Mutex<RxShared>, wav_sample_per_sec: u32) -> bool {
-    let (writer, write_error) = {
+    let (destination, write_error) = {
         let mut state = lock_shared(shared);
-        (state.writer.take(), state.write_error.take())
+        (state.destination.take(), state.write_error.take())
     };
     let mut ok = write_error.is_none();
     if let Some(err) = write_error {
         rx_diagnostic!("Failed to write file: {}: {err}", config.path);
     }
-    if let Some(mut writer) = writer
-        && let Err(err) = writer.flush()
-    {
+    let Some(mut destination) = destination else {
+        return false;
+    };
+    if let Err(err) = destination.writer().flush() {
         rx_diagnostic!("Failed to write file: {}: {err}", config.path);
         ok = false;
     }
 
-    if config.receive_wav
-        && let Err(message) = rewrite_wav_header(config, wav_sample_per_sec)
-    {
-        rx_diagnostic!("{message}");
-        ok = false;
+    if let Destination::Wav(buffer) = destination {
+        // After a failed flush, never retry pending sample bytes over
+        // the header on drop. Only describe complete frames on disk.
+        let (mut file, _) = buffer.into_parts();
+        if let Err(err) = rewrite_wav_header(&mut *file, config.wav_params, wav_sample_per_sec) {
+            rx_diagnostic!("Cannot finalize {}: {err}", config.path);
+            ok = false;
+        }
     }
     ok
 }
 
-/// Reopen the finished capture and overwrite the 44-byte header.
 /// A failed write can leave fewer bytes on disk than the callback
 /// deducted from its budget. Validate the actual length before writing.
-fn rewrite_wav_header(config: &Config, wav_sample_per_sec: u32) -> Result<(), String> {
-    let fail = || format!("Failed to write file: {}", config.path);
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .open(&config.path)
-        .map_err(|_| fail())?;
-    let len = file.metadata().map_err(|_| fail())?.len();
-    let header = wav_header_finalized(len, &config.wav_params, wav_sample_per_sec)
-        .map_err(|reason| format!("Cannot finalize {}: {reason}", config.path))?;
-    file.seek(SeekFrom::Start(0)).map_err(|_| fail())?;
-    file.write_all(&header).map_err(|_| fail())?;
-    Ok(())
+fn rewrite_wav_header(
+    file: &mut dyn WavFile,
+    params: WavParams,
+    wav_sample_per_sec: u32,
+) -> io::Result<()> {
+    let len = file.seek(SeekFrom::End(0))?;
+    let header = wav_header_finalized(len, &params, wav_sample_per_sec)
+        .map_err(|reason| io::Error::new(io::ErrorKind::InvalidData, reason))?;
+    file.rewind()?;
+    file.write_all(&header)?;
+    file.flush()
 }
 
 #[cfg(test)]
@@ -606,17 +636,10 @@ mod tests {
         assert_eq!(device.format, Some(SampleType::Int16Real));
     }
 
-    fn check_wav_rate(
-        config: &mut Config,
-        path: &std::path::Path,
-        selected: u32,
-        expected_hz: u32,
-        frame_bytes: u32,
-    ) {
-        config.path = path.to_str().expect("fixture path").to_owned();
-        std::fs::write(path, wav_header_placeholder()).expect("placeholder");
-        rewrite_wav_header(config, selected).expect("finalize");
-        let header = std::fs::read(path).expect("header");
+    fn check_wav_rate(config: &Config, selected: u32, expected_hz: u32, frame_bytes: u32) {
+        let mut file = std::io::Cursor::new(wav_header_placeholder());
+        rewrite_wav_header(&mut file, config.wav_params, selected).expect("finalize");
+        let header = file.into_inner();
         // t_FormatChunk.dwSamplesPerSec and dwAvgBytesPerSec.
         assert_eq!(header[24..28], expected_hz.to_le_bytes());
         assert_eq!(header[28..32], (expected_hz * frame_bytes).to_le_bytes());
@@ -633,8 +656,6 @@ mod tests {
 
     #[test]
     fn overlapping_rates_agree_in_setup_display_and_final_wav() {
-        let directory = tempfile::tempdir().expect("output directory");
-        let path = directory.path().join("capture.wav");
         // The same firmware entries yield different frame rates in IQ
         // and real modes. RAW uses the real rates and disallows WAV.
         let iq = [6_000_000_u32, 3_000_000];
@@ -659,7 +680,7 @@ mod tests {
                     let args =
                         Args::try_parse_from(options.into_iter().chain(output.iter().copied()))
                             .expect("parse");
-                    let mut config = build_config(&args, "").expect("config");
+                    let config = build_config(&args, "").expect("config");
                     let mut device = ScriptedRates {
                         reply: Some(Ok(hz)),
                         ..Default::default()
@@ -678,7 +699,7 @@ mod tests {
                     );
                     assert_eq!(config.receive_wav, frame_bytes.is_some());
                     if let Some(bytes) = frame_bytes {
-                        check_wav_rate(&mut config, &path, selected, hz, bytes);
+                        check_wav_rate(&config, selected, hz, bytes);
                     }
                 }
             }
