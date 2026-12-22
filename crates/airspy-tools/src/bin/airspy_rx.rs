@@ -254,11 +254,18 @@ fn open_configured_device(config: &Config) -> Result<(Device, u32), ()> {
 
 /// Prepare the capture destination. WAV gets a header during setup.
 fn open_output(config: &Config) -> Result<Box<dyn Write + Send>, ()> {
+    open_output_with_stdout(config, std::io::stdout())
+}
+
+fn open_output_with_stdout(
+    config: &Config,
+    stdout: impl Write + Send + 'static,
+) -> Result<Box<dyn Write + Send>, ()> {
     let report = |err| rx_diagnostic!("Failed to open file: {}: {err}", config.path);
     if config.path == "-" {
         return Ok(Box::new(std::io::BufWriter::with_capacity(
             FD_BUFFER_SIZE,
-            std::io::stdout(),
+            stdout,
         )));
     }
     if config.receive_wav {

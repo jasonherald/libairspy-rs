@@ -62,9 +62,9 @@ by crates.io publishes of `libairspy-rs`.
 
 - `airspy_rx -r` preserves existing recordings and leaves new paths
   absent if tuning or RX startup fails. The first nonempty write after
-  settling truncates an existing regular file in place. A new file
-  appears after the first block is written and cannot replace a file
-  created during startup. Stdout, FIFOs and devices still stream directly
+  settling truncates an existing regular file in place or creates a new
+  file exclusively. Files created by others during startup are preserved.
+  Stdout, FIFOs and devices still stream directly
   ([#162](https://github.com/jasonherald/libairspy-rs/issues/162)).
 
 ## [0.4.0] - 2026-12-19

@@ -149,6 +149,39 @@ fn invalid_destination_fails_before_tuning_or_power() {
 
 #[cfg(target_os = "linux")]
 #[test]
+fn named_fifo_streams_settled_samples_without_replacing_the_pipe() {
+    use std::io::Read;
+    use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
+    use std::process::Command;
+
+    let dir = tempfile::tempdir().expect("capture directory");
+    let path = dir.path().join("stream");
+    let status = Command::new("mkfifo").arg(&path).status().expect("mkfifo");
+    assert!(status.success());
+    // Keep a reader present for the blocking writer open. A missing
+    // sample must fail the test immediately instead of hanging CI.
+    let mut reader = fs::File::options()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(&path)
+        .expect("FIFO reader");
+    let script = Script::default();
+    let status = capture(&script, &path, "1", || {
+        // With no writer, read would report EOF. WouldBlock proves
+        // setup has opened the FIFO before handler installation and RX.
+        let error = reader.read(&mut [0]).expect_err("writer open without data");
+        assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock);
+    });
+    assert_eq!(status, 0);
+    assert!(script.steps().ends_with(&[On, Stream, Off, Stop]));
+    let mut bytes = Vec::new();
+    reader.read_to_end(&mut bytes).expect("FIFO capture");
+    assert_eq!(bytes, SETTLED_IQ.map(i16::to_le_bytes).as_flattened());
+    assert!(path.symlink_metadata().expect("FIFO").file_type().is_fifo());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn device_streams_skip_truncation_and_report_flush_errors() {
     let dir = tempfile::tempdir().expect("capture directory");
     for (device, expected) in [("/dev/null", 0), ("/dev/full", 1)] {
@@ -163,7 +196,7 @@ fn device_streams_skip_truncation_and_report_flush_errors() {
 
 #[cfg(unix)]
 #[test]
-fn missing_link_target_is_published_only_after_setup_and_without_clobbering() {
+fn missing_link_target_is_created_only_after_setup_and_without_clobbering() {
     use std::os::unix::fs::symlink;
 
     let dir = tempfile::tempdir().expect("capture directory");

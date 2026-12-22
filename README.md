@@ -120,15 +120,21 @@ tune or RX startup can truncate an existing recording.
 On the development branch, `airspy_rx -r <file>` leaves the destination
 untouched until the first nonempty write after settling. Use a fresh
 filename to keep a previous recording even if capture starts successfully.
+Choose a directory you control and keep its path and any symlinks
+stable through setup. The tool selects the destination when it opens
+the output, so retargeting a link can send samples to the original target.
+In a group- or world-writable sticky directory on Linux, the tool opens
+an existing file or FIFO only if you or the directory owner own it.
 
 - An existing regular file is truncated **in place** when that write
   begins. Links and permissions are preserved. A write error can leave
   an empty or partial recording. A later disconnect or shutdown failure
   keeps the samples already written and returns status 1.
-- For a new file, the tool writes the first block to a temporary file
-  in the same directory, then publishes it without overwriting a file
-  created during setup. A symlink to a missing file stays in place
-  while the tool stages its target. On Unix, new files are private by default.
+- For a new file, the tool checks directory access before starting RX
+  and creates the recording exclusively on the first settled write.
+  A file created during setup wins the name and the capture fails.
+  A symlink to a missing file stays in place. On Unix, new files are
+  private by default. A write error can leave an empty or partial file.
 - Use `-r -` for stdout. FIFOs and devices still stream directly.
   The shell opens its own redirects before the tool runs, so
   `-r - > file` cannot protect a previous recording.
