@@ -565,8 +565,14 @@ mod tests {
         assert_eq!(config.bytes_to_xfer, 1_u64 << 61);
     }
 
+    fn config_for_count(format: &str, packing: &str, count: u64) -> Result<Config, String> {
+        let count = count.to_string();
+        let args = parse(&["-r", "-", "-t", format, "-p", packing, "-n", &count]);
+        build_config(&args, "")
+    }
+
     #[test]
-    fn every_format_checks_the_byte_limit_after_the_bit_count_can_overflow() {
+    fn sample_count_boundaries_for_every_output_format() {
         // Output bits per frame for each -t. Packing only changes RAW.
         for (format, unpacked_bits) in [
             ("0", 64_u64),
@@ -587,33 +593,22 @@ mod tests {
                 } else {
                     u64::MAX / (bits / 8)
                 };
-                let config = |count: u64| {
-                    let args = parse(&[
-                        "-r",
-                        "-",
-                        "-t",
-                        format,
-                        "-p",
-                        packing,
-                        "-n",
-                        &count.to_string(),
-                    ]);
-                    build_config(&args, "")
-                };
                 for count in [0, 1000, first_bit_overflow - 1, first_bit_overflow, max] {
                     let expected = if packed_raw {
                         count + count / 2
                     } else {
                         count * (bits / 8)
                     };
-                    let capture = config(count).expect("representable byte count");
+                    let capture =
+                        config_for_count(format, packing, count).expect("representable byte count");
                     assert!(capture.limit_num_samples);
                     assert_eq!(
                         capture.bytes_to_xfer, expected,
                         "-t {format} -p {packing} -n {count}"
                     );
                 }
-                let error = config(max + 1).expect_err("unrepresentable byte count");
+                let error = config_for_count(format, packing, max + 1)
+                    .expect_err("unrepresentable byte count");
                 assert!(
                     error.contains(&format!("num_samples must be at most {max}")),
                     "{error}"
