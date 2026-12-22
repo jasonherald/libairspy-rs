@@ -61,6 +61,22 @@ fn buffer_size_for(packing_enabled: bool) -> usize {
 /// pipe never starves between completions.
 pub(crate) const TRANSFER_COUNT: usize = 16;
 
+/// Conservative upper bound on blocks already in the host pipeline that
+/// can still reach a [`Device::start_rx`] callback, including in-flight USB
+/// requests. This excludes receiver-side storage and application queues.
+///
+/// The reader can hold one initial batch of snapshots while the next
+/// batch is in flight. It delivers all snapshots before reading any more
+/// completions, so blocks in the ring or consumer during that phase are
+/// part of the snapshot batch. Afterwards only the ring and one consumer
+/// block can be outstanding in addition to the USB pool.
+pub const MAX_RX_BACKLOG_BLOCKS: usize = TRANSFER_COUNT
+    + if TRANSFER_COUNT > RAW_BUFFER_COUNT {
+        TRANSFER_COUNT
+    } else {
+        RAW_BUFFER_COUNT + 1
+    };
+
 /// `LIBUSB_ENDPOINT_IN | 1` — the bulk sample endpoint
 /// (`create_io_threads` / `airspy_start_rx` in airspy.c).
 pub(crate) const BULK_ENDPOINT: u8 = 0x81;
@@ -729,6 +745,14 @@ mod tests {
         assert_eq!(EVENT_TIMEOUT, core::time::Duration::from_millis(500));
         // device->buffer_size while packing is enabled (airspy_set_packing).
         assert_eq!(PACKED_BUFFER_SIZE, 6144 * 24);
+    }
+
+    #[test]
+    fn backlog_covers_startup_and_steady_state() {
+        assert_eq!(
+            MAX_RX_BACKLOG_BLOCKS,
+            TRANSFER_COUNT + TRANSFER_COUNT.max(RAW_BUFFER_COUNT + 1)
+        );
     }
 
     fn make_queue() -> SampleQueue {

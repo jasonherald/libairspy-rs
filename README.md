@@ -116,13 +116,37 @@ Use a new capture filename with `airspy_rx -r`. The tool can still
 truncate an existing file before RX startup or tuning fails
 ([#162](https://github.com/jasonherald/libairspy-rs/issues/162)).
 
+### Tuning and the first recorded samples
+
+On the development branch, `airspy_rx` tunes in standby before starting
+RX. This keeps transfers from the previous frequency out of the new
+stream. The firmware [saves the frequency](https://github.com/airspy/airspyone_firmware/blob/v1.0.0-rc10-6/common/r820t.c#L579-L595)
+and [restores it after calibration](https://github.com/airspy/airspyone_firmware/blob/v1.0.0-rc10-6/common/r820t.c#L685-L710).
+If tuning fails, the tool never starts RX or enables bias.
+
+The tool ignores callbacks during setup. With `-b 1`, RX is already
+running when bias turns on. The tool first drains up to a full pipeline
+of old samples by skipping 33 blocks after the ON command succeeds.
+That covers 32 host transfers and one more for the
+[receiver buffer](https://github.com/airspy/airspyone_firmware/blob/v1.0.0-rc10-6/airspy_m4/adchs.h#L41-L48).
+This adds about 0.16 to 0.87 seconds at the two standard R2 rates,
+depending on packing. The default `-b 0` skips this extra drain.
+
+With either bias setting, the tool then discards whole blocks covering
+at least 10 ms at the selected output rate. This includes the block
+that crosses the cutoff, even if delivery was delayed.
+Only subsequent blocks contribute to `-n`, rate statistics and WAV data.
+At 10 MSPS IQ the settling interval uses two unpacked or three packed blocks.
+The interval covers the startup transient measured on an R2 with rc10-6.
+External equipment powered by the bias tee may need more time.
+
 ### Bias power during capture
 
 On the development branch, `airspy_rx` requests bias OFF during receiver
 setup to clear power left on by a previous application. The default
 `-b 0` leaves it off. With `-b 1`, the tool enables the bias tee only
 after opening the output, flushing any WAV header, installing signal
-handling, starting RX and tuning. It skips per-second rate messages
+handling, tuning and starting RX. It skips per-second rate messages
 while powered so a blocked stderr cannot delay the OFF request.
 
 Once the tool attempts ON, it requests OFF on completion, Ctrl-C,
@@ -133,10 +157,6 @@ exits with status 1 even if a retry succeeds.
 **Power may remain on** if all attempts fail or the process is forcibly
 killed. Applications using the library still control power explicitly
 with `Device::set_rf_bias`.
-
-Callbacks observed during setup do not consume the sample limit. Samples
-already queued in the receiver can still predate the tune
-([#109](https://github.com/jasonherald/libairspy-rs/issues/109)).
 
 ## Building
 
@@ -158,6 +178,8 @@ Airspy and run each suite with one test thread.
 cargo test -p libairspy-rs --test device --release -- --ignored --test-threads=1
 # R2 with firmware that supports reading cached tuner registers in standby
 cargo test -p airspy-tools --bin airspy_rx --release -- --ignored --test-threads=1
+# R2 with steady received power at 100 and 900 MHz at least 12 dB apart
+cargo test -p airspy-tools --test rx_settling --release -- --ignored --test-threads=1
 ```
 
 ## Unsigned command-line values

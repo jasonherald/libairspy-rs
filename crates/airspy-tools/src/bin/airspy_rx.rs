@@ -47,6 +47,8 @@ fn print_error(context: &str, err: &Error) {
 struct RxShared {
     writer: Option<Box<dyn Write + Send>>,
     tracker: RateTracker,
+    /// Minimum number of output frames still to discard at startup.
+    settling_frames: u32,
     /// Remaining byte budget: the `-n` limit, the WAV data cap, or
     /// both (minimum).
     remaining: Option<u64>,
@@ -78,6 +80,12 @@ fn on_transfer(
     let mut state = lock_shared(shared);
     let state = &mut *state;
     let frames = frame_count(&transfer.samples, sample_type, packing);
+    // Consume whole blocks, including the one spanning the cutoff. A
+    // delayed callback can carry samples acquired well before it ran.
+    if state.settling_frames != 0 {
+        state.settling_frames = state.settling_frames.saturating_sub(frames);
+        return true;
+    }
     state
         .tracker
         .on_block(frames, started.elapsed().as_secs_f64());

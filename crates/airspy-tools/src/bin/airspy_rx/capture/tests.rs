@@ -1,6 +1,7 @@
 use std::io::{self, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use airspy_tools::wav::WAV_HEADER_LEN;
 use libairspy_rs::{Error, Samples, commands::SampleType};
@@ -90,17 +91,21 @@ impl Write for Script {
     }
 }
 
-type Callback = Box<dyn FnMut(Transfer<'_>) -> bool + Send>;
+// At 6 MSPS, two queued 32k-frame blocks straddle the 10 ms boundary.
+// The markers make even a one-frame capture sensitive to stale samples.
+const QUEUED_FRAMES: usize = 32_768;
+const SETTLED_IQ: [i16; 2] = [41, -42];
 
 struct FakeRadio<'a> {
     script: &'a Script,
-    callback: Option<Callback>,
+    deliver: Option<Box<dyn FnOnce(bool) -> bool>>,
+    powered: bool,
     checked_ready: bool,
 }
 
-fn block() -> Transfer<'static> {
+fn block(samples: &[i16]) -> Transfer<'_> {
     Transfer {
-        samples: Samples::Int16(&[1, 2]),
+        samples: Samples::Int16(samples),
         sample_type: SampleType::Int16Iq,
         dropped_samples: 0,
     }
@@ -110,7 +115,8 @@ impl<'a> FakeRadio<'a> {
     fn new(script: &'a Script) -> Self {
         Self {
             script,
-            callback: None,
+            deliver: None,
+            powered: false,
             checked_ready: false,
         }
     }
@@ -124,9 +130,27 @@ impl Radio for FakeRadio<'_> {
         if !self.script.step(Start) {
             return Err(Error::Other);
         }
-        // Early data must not consume the single frame or stop the receiver.
-        assert!(callback(block()));
-        self.callback = Some(Box::new(callback));
+        // An early callback, a full backlog from before bias ON, and two
+        // blocks spanning the settling interval. Only the last IQ is valid.
+        assert!(callback(block(&vec![11; QUEUED_FRAMES * 2])));
+        let before_power = vec![17; QUEUED_FRAMES * 2];
+        let queued = [vec![22; QUEUED_FRAMES * 2], vec![33; QUEUED_FRAMES * 2]];
+        self.deliver = Some(Box::new(move |powered| {
+            if powered {
+                // The last block includes the tail of the device buffer.
+                for _ in 0..=libairspy_rs::stream::MAX_RX_BACKLOG_BLOCKS {
+                    if !callback(block(&before_power)) {
+                        return false;
+                    }
+                }
+            }
+            for samples in &queued {
+                if !callback(block(samples)) {
+                    return false;
+                }
+            }
+            callback(block(&SETTLED_IQ))
+        }));
         Ok(())
     }
 
@@ -135,6 +159,7 @@ impl Radio for FakeRadio<'_> {
     }
 
     fn bias(&mut self, enabled: bool) -> Result<(), Error> {
+        self.powered = enabled;
         self.script
             .step(if enabled { On } else { Off })
             .then_some(())
@@ -148,9 +173,9 @@ impl Radio for FakeRadio<'_> {
         }
         if self.script.step(Stream)
             && !self.script.interrupted.load(Ordering::SeqCst)
-            && let Some(mut callback) = self.callback.take()
+            && let Some(deliver) = self.deliver.take()
         {
-            return callback(block());
+            return deliver(self.powered);
         }
         false
     }
@@ -177,10 +202,44 @@ fn output_and_signal_handling_must_be_ready_before_rx() {
 }
 
 #[test]
-fn failed_handler_leaves_a_valid_empty_wav_without_starting_rx() {
+fn failed_handler_or_tune_leaves_a_valid_empty_wav_without_starting_rx() {
     let directory = tempfile::tempdir().expect("WAV directory");
     let path = directory.path().join("capture.wav");
     let mut config = capture_config(&["-b", "1"]);
+    config.receive_wav = true;
+    config.path = path.to_str().expect("fixture path").to_owned();
+    let expected = crate::wav_header_finalized(
+        u32::try_from(WAV_HEADER_LEN).expect("header length"),
+        &config.wav_params,
+        FIXTURE_RATE_HZ,
+    );
+    for (failures, steps) in [
+        (&[Handler][..], &[Handler][..]),
+        (&[Tune], &[Handler, Tune, Stop]),
+    ] {
+        let script = Script {
+            failures,
+            ..Script::default()
+        };
+        let status = record(
+            FakeRadio::new(&script),
+            &config,
+            FIXTURE_RATE_HZ,
+            crate::open_output,
+            || script.step(Handler).then_some(()).ok_or(()),
+            &script.interrupted,
+        );
+        assert_eq!(status, 1);
+        assert_eq!(script.steps(), steps);
+        assert_eq!(std::fs::read(&path).expect("empty WAV"), expected);
+    }
+}
+
+#[test]
+fn one_frame_wav_contains_only_settled_iq_after_queued_blocks() {
+    let directory = tempfile::tempdir().expect("WAV directory");
+    let path = directory.path().join("capture.wav");
+    let mut config = capture_config(&["-b", "1", "-n", "1"]);
     config.receive_wav = true;
     config.path = path.to_str().expect("fixture path").to_owned();
     let script = Script::default();
@@ -189,17 +248,74 @@ fn failed_handler_leaves_a_valid_empty_wav_without_starting_rx() {
         &config,
         FIXTURE_RATE_HZ,
         crate::open_output,
-        || Err(()),
+        || Ok(()),
         &script.interrupted,
     );
-    assert_eq!(status, 1);
-    assert_eq!(script.steps(), []);
-    let expected = crate::wav_header_finalized(
-        u32::try_from(WAV_HEADER_LEN).expect("header length"),
-        &config.wav_params,
-        FIXTURE_RATE_HZ,
+    assert_eq!(status, 0);
+    let bytes = std::fs::read(path).expect("one-frame WAV");
+    let (header, iq) = bytes.split_at(WAV_HEADER_LEN);
+    assert_eq!(iq, SETTLED_IQ.map(i16::to_le_bytes).as_flattened());
+    assert_eq!(
+        header,
+        crate::wav_header_finalized(
+            u32::try_from(bytes.len()).expect("short capture"),
+            &config.wav_params,
+            FIXTURE_RATE_HZ,
+        )
     );
-    assert_eq!(std::fs::read(path).expect("empty WAV"), expected);
+}
+
+#[test]
+fn packed_raw_settling_counts_adc_frames_before_rates_and_byte_limits() {
+    check_packed_raw_settling(Instant::now());
+}
+
+#[test]
+fn delayed_callbacks_cannot_bypass_settling() {
+    let started = Instant::now()
+        .checked_sub(Duration::from_secs(1))
+        .expect("earlier start");
+    check_packed_raw_settling(started);
+}
+
+fn check_packed_raw_settling(started: Instant) {
+    let config = capture_config(&["-t", "5", "-p", "1", "-n", "8"]);
+    let script = Script::default();
+    // The selected output rate, not the requested index, determines the
+    // interval. Round up the fractional frame and discard its entire block.
+    let output =
+        super::prepare_output(&config, Box::new(script.clone()), 1_000_001).expect("open output");
+    let shared = Mutex::new(output);
+    let deliver = |bytes: &[u8]| {
+        crate::on_transfer(
+            &shared,
+            started,
+            config.sample_type,
+            config.packing,
+            &Transfer {
+                samples: Samples::Raw(bytes),
+                sample_type: config.sample_type,
+                dropped_samples: 0,
+            },
+        )
+    };
+    // 15,000 packed bytes contain 10,000 ADC samples. The next eight
+    // samples straddle the cutoff. Neither transfer belongs in the file.
+    assert!(deliver(&vec![11; 15_000]));
+    assert_eq!(crate::lock_shared(&shared).settling_frames, 1);
+    assert!(deliver(&[22; 12]));
+    {
+        let state = crate::lock_shared(&shared);
+        assert_eq!(state.remaining, Some(12));
+        assert_eq!(state.tracker.t_start, None);
+        assert_eq!(state.settling_frames, 0);
+    }
+    assert!(!deliver(&[33; 12]));
+    let state = crate::lock_shared(&shared);
+    assert_eq!(state.remaining, Some(0));
+    assert!(state.tracker.t_start.is_some());
+    assert_eq!(state.buf, [33; 12]);
+    assert_eq!(script.steps(), [Data]);
 }
 
 #[test]
@@ -225,7 +341,7 @@ fn rx_stopping_after_tune_before_bias_still_stops_and_flushes() {
     assert_eq!(script.capture("1", false), 1);
     assert_eq!(
         script.steps(),
-        [Open, Handler, Start, Tune, Ready, Stop, Flush]
+        [Open, Handler, Tune, Start, Ready, Stop, Flush]
     );
 }
 
@@ -236,14 +352,14 @@ fn successful_capture_only_powers_the_recording() {
     assert_eq!(
         script.steps(),
         [
-            Open, Handler, Start, Tune, Ready, On, Stream, Data, Off, Stop, Flush
+            Open, Handler, Tune, Start, Ready, On, Stream, Data, Off, Stop, Flush
         ]
     );
     let script = Script::default();
     assert_eq!(script.capture("0", false), 0);
     assert_eq!(
         script.steps(),
-        [Open, Handler, Start, Tune, Ready, Stream, Data, Stop, Flush]
+        [Open, Handler, Tune, Start, Ready, Stream, Data, Stop, Flush]
     );
 }
 

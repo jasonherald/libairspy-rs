@@ -8,12 +8,23 @@ use std::time::Instant;
 
 use airspy_tools::rx_diagnostic;
 use airspy_tools::wav::WAV_MAX_DATA_BYTES;
+use libairspy_rs::stream::MAX_RX_BACKLOG_BLOCKS;
 use libairspy_rs::{Device, Error};
 
 use super::{
     Config, LOOP_SLEEP, RATE_TO_MSPS, RateTracker, RxShared, Transfer, capture_status,
     finalize_output, lock_shared, on_transfer, print_error, print_summary, wav_header_placeholder,
 };
+
+/// Discard at least 1/100 s (10 ms) of output frames after setup. On the
+/// R2 the first transfer can include ADC startup and tuner calibration.
+/// Use the selected rate and delivered frames, independent of host timing.
+const SETTLING_INTERVALS_PER_SECOND: u32 = 100;
+
+/// Bias is enabled with RX running. Allow one additional transfer for
+/// the firmware's 32 KiB ADC buffer (`airspy_m4/adchs.h`), smaller than
+/// either a packed or unpacked host transfer.
+const BIAS_DRAIN_BLOCKS: usize = MAX_RX_BACKLOG_BLOCKS + 1;
 
 pub(super) trait Radio {
     fn start(
@@ -70,24 +81,34 @@ impl<R: Radio> Session<R> {
         started: Instant,
         interrupted: &AtomicBool,
     ) -> Result<(), SetupError> {
-        let (sample_type, packing) = (config.sample_type, config.packing);
-        let accepting = Arc::clone(&self.accepting);
-        self.radio
-            .start(move |transfer| {
-                // Keep RX running without writing or counting callbacks during
-                // setup. This gate makes no guarantee about hardware settling.
-                !accepting.load(Ordering::Acquire)
-                    || on_transfer(&shared, started, sample_type, packing, &transfer)
-            })
-            .map_err(|err| SetupError::Command("airspy_start_rx()", err))?;
-
-        // As in airspy_rx.c, the receiver must be running for tuning.
-        if interrupted.load(Ordering::SeqCst) {
-            return Ok(());
-        }
+        // Unlike airspy_rx.c, tune in confirmed standby before start_rx
+        // can queue any sample transfers. The firmware saves priv->freq and
+        // restores it after tuner calibration (common/r820t.c, r820t_init).
         self.radio
             .tune(config.freq_hz)
             .map_err(|err| SetupError::Command("airspy_set_freq()", err))?;
+        if interrupted.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+
+        let (sample_type, packing) = (config.sample_type, config.packing);
+        let accepting = Arc::clone(&self.accepting);
+        let mut backlog = if config.biast { BIAS_DRAIN_BLOCKS } else { 0 };
+        self.radio
+            .start(move |transfer| {
+                if !accepting.load(Ordering::Acquire) {
+                    return true;
+                }
+                // Even the last sample acquired before bias ON must clear
+                // the pipeline before any frames count toward settling.
+                if backlog > 0 {
+                    backlog -= 1;
+                    return true;
+                }
+                on_transfer(&shared, started, sample_type, packing, &transfer)
+            })
+            .map_err(|err| SetupError::Command("airspy_start_rx()", err))?;
+
         if interrupted.load(Ordering::SeqCst) {
             return Ok(());
         }
@@ -186,6 +207,7 @@ fn prepare_output(
     Ok(RxShared {
         writer: Some(writer),
         tracker: RateTracker::new(rate as f32),
+        settling_frames: rate.div_ceil(SETTLING_INTERVALS_PER_SECOND),
         remaining,
         buf: Vec::new(),
         write_failed: false,
