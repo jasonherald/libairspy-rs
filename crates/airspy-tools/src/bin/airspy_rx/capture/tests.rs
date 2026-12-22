@@ -220,6 +220,30 @@ fn wav_cap_applies_to_the_validated_byte_count() {
 }
 
 #[test]
+fn non_wav_output_keeps_the_full_budget_and_skips_the_header() {
+    let prepare = |options: &[&str]| {
+        let config = capture_config(options);
+        let script = Script::default();
+        let output = super::prepare_output(&config, Box::new(script.clone()), FIXTURE_RATE_HZ)
+            .expect("prepare non-WAV output");
+        assert_eq!(script.steps(), []);
+        assert_eq!(
+            output.remaining,
+            config.limit_num_samples.then_some(config.bytes_to_xfer)
+        );
+        output.remaining
+    };
+    for kind in ["0", "1", "2", "3", "4", "5"] {
+        for packing in ["0", "1"] {
+            assert_eq!(prepare(&["-t", kind, "-p", packing]), None);
+            assert_eq!(prepare(&["-t", kind, "-p", packing, "-n", "0"]), Some(0));
+            let large = prepare(&["-t", kind, "-p", packing, "-n", FIRST_IQ_BIT_OVERFLOW]);
+            assert!(large.expect("explicit budget") > u64::from(u32::MAX));
+        }
+    }
+}
+
+#[test]
 fn output_and_signal_handling_must_be_ready_before_rx() {
     for (failures, expected) in [
         (&[Open][..], &[Open][..]),
