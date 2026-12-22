@@ -611,6 +611,21 @@ mod tests {
     }
 
     #[test]
+    fn packed_adc_preserves_unsigned_codes_and_centers_signed_pcm() {
+        // One group in the wire format consumed by airspy.c unpack_samples.
+        let codes = [0, 2048, 4095, 2049, 1, 2047, 4094, 1024];
+        let packed = pack_group(codes);
+        let mut scratch = Scratch::default();
+        let (samples, count) = convert_block(SampleType::Uint16Real, true, &packed, &mut scratch);
+        assert_eq!(count, codes.len());
+        assert!(matches!(samples, Samples::Uint16(words) if words == codes));
+        let (samples, count) = convert_block(SampleType::Int16Real, true, &packed, &mut scratch);
+        assert_eq!(count, codes.len());
+        let expected = [i16::MIN, 0, 32752, 16, -32752, -16, 32736, -16384];
+        assert!(matches!(samples, Samples::Int16(words) if words == expected));
+    }
+
+    #[test]
     fn dispatch_unpacks_before_converting_when_packing_enabled() {
         // consumer_threadproc: packing_enabled && type != RAW → unpack
         // first. One packed group of 2048s converts to eight zeros.

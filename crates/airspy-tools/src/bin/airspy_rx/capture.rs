@@ -90,7 +90,7 @@ impl<R: Radio> Session<R> {
             return Ok(());
         }
 
-        let (sample_type, packing) = (config.sample_type, config.packing);
+        let (sample_type, packing) = (config.stream_sample_type(), config.packing);
         let accepting = Arc::clone(&self.accepting);
         let mut backlog = if config.biast { BIAS_DRAIN_BLOCKS } else { 0 };
         self.radio

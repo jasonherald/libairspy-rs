@@ -159,7 +159,7 @@ impl RateDevice for Device {
 /// the WAV and display rate, including for index requests.
 fn configure_samplerate(device: &mut impl RateDevice, config: &Config) -> Result<u32, ()> {
     device
-        .set_sample_type(config.sample_type)
+        .set_sample_type(config.stream_sample_type())
         .map_err(|err| print_error("airspy_set_sample_type()", &err))?;
     let rate = match device.select_samplerate(config.sample_rate_val) {
         Ok(rate) => rate,
@@ -556,6 +556,56 @@ mod tests {
         }
     }
 
+    pub(super) fn configured_format(config: &Config, rate: u32) -> SampleType {
+        let mut device = ScriptedRates {
+            reply: Some(Ok(rate)),
+            ..Default::default()
+        };
+        assert_eq!(configure_samplerate(&mut device, config), Ok(rate));
+        device.format.expect("configured stream format")
+    }
+
+    // Like the signal test, use Linux's reference to the running executable
+    // so a replacement at the original pathname cannot be run by the test.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn wav_diagnostics_keep_the_requested_unsigned_type() {
+        // Capture the real stderr stream in a child with a scripted receiver.
+        const CHILD: &str = "AIRSPY_RX_WAV_DIAGNOSTICS_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new("/proc/self/exe")
+                .args([
+                    "--exact",
+                    "tests::wav_diagnostics_keep_the_requested_unsigned_type",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .output()
+                .expect("run diagnostic test");
+            let log = String::from_utf8_lossy(&output.stderr);
+            assert!(output.status.success(), "{log}");
+            for expected in [
+                "sample_type -t 4",
+                "argument error: unsupported sample rate 1 for Uint16Real",
+            ] {
+                assert!(log.lines().any(|line| line == expected), "{log}");
+            }
+            return;
+        }
+
+        let args = Args::try_parse_from(["airspy_rx", "-d", "-w", "-t", "4", "-a", "1"])
+            .expect("unsigned WAV request");
+        let mut device = ScriptedRates {
+            reply: Some(Err(Error::InvalidParam)),
+            ..Default::default()
+        };
+        let status = run_cli(&args, |config| {
+            i32::from(configure_samplerate(&mut device, config).is_err())
+        });
+        assert_eq!(status, 1);
+        assert_eq!(device.format, Some(SampleType::Int16Real));
+    }
+
     fn check_wav_rate(
         config: &mut Config,
         path: &std::path::Path,
@@ -589,13 +639,13 @@ mod tests {
         // and real modes. RAW uses the real rates and disallows WAV.
         let iq = [6_000_000_u32, 3_000_000];
         let real = [12_000_000_u32, 6_000_000];
-        for (format, rates, label, frame_bytes) in [
-            ("0", iq, "IQ", Some(8)),
-            ("1", real, "Real", Some(4)),
-            ("2", iq, "IQ", Some(4)),
-            ("3", real, "Real", Some(2)),
-            ("4", real, "Real", Some(2)),
-            ("5", real, "Real", None),
+        for (format, stream, rates, label, frame_bytes) in [
+            ("0", SampleType::Float32Iq, iq, "IQ", Some(8)),
+            ("1", SampleType::Float32Real, real, "Real", Some(4)),
+            ("2", SampleType::Int16Iq, iq, "IQ", Some(4)),
+            ("3", SampleType::Int16Real, real, "Real", Some(2)),
+            ("4", SampleType::Int16Real, real, "Real", Some(2)),
+            ("5", SampleType::Raw, real, "Real", None),
         ] {
             let output: &[&str] = if frame_bytes.is_some() {
                 &["-w"]
@@ -615,7 +665,8 @@ mod tests {
                         ..Default::default()
                     };
                     let selected = configure_samplerate(&mut device, &config).expect("set");
-                    assert_eq!(device.format, Some(config.sample_type));
+                    assert_eq!((config.sample_type as u8).to_string(), format);
+                    assert_eq!(device.format, Some(stream));
                     assert_eq!(device.request, Some(request));
                     assert_eq!(selected, hz);
                     assert_eq!(

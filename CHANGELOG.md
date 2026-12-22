@@ -16,6 +16,10 @@ by crates.io publishes of `libairspy-rs`.
   the header. An incomplete header or partial frame leaves the file
   unchanged and returns status 1
   ([#112](https://github.com/jasonherald/libairspy-rs/issues/112)).
+- `airspy_rx -w -t 4` now centers and scales ADC readings to signed
+  16-bit PCM. The midpoint decodes to zero. To preserve unsigned
+  readings, use `-t 4 -r <filename>` without `-w`
+  ([#113](https://github.com/jasonherald/libairspy-rs/issues/113)).
 
 ## [0.4.1] - 2026-12-22
 
