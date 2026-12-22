@@ -7,8 +7,10 @@
 use libairspy_rs::Samples;
 use libairspy_rs::commands::SampleType;
 
+mod budget;
+
 pub use crate::parse_u32;
-use crate::wav::WavParams;
+pub use budget::{apply_byte_budget, bytes_to_xfer};
 
 /// `FREQ_ONE_MHZ` in `airspy_rx.c`.
 pub const FREQ_ONE_MHZ: u32 = 1_000_000;
@@ -38,11 +40,6 @@ pub const SENSITIVITY_GAIN_MAX: u32 = 21;
 pub const BIAST_MAX: u32 = 1;
 /// `FD_BUFFER_SIZE` in `airspy_rx.c` — the `setvbuf` output buffer.
 pub const FD_BUFFER_SIZE: usize = 16 * 1024;
-
-/// `unpack_samples` in airspy.c advances eight samples per three
-/// little-endian 32-bit words. Some samples span word boundaries.
-const PACKED_GROUP_SAMPLES: u64 = 8;
-const PACKED_GROUP_BYTES: u64 = 12;
 
 /// The per-buffer window of the C rate average (`buffer_count == 50`
 /// in `rx_callback`).
@@ -211,45 +208,6 @@ pub fn parse_freq_mhz(s: &str) -> u32 {
     }
 }
 
-/// Compute the uncapped `-n` byte count from the output format.
-///
-/// Unlike `airspy_rx.c`, count unpacked RAW as 16-bit words and require
-/// whole eight-sample groups for packed RAW. A byte prefix can omit
-/// high bits of a little-endian word needed to decode the last sample.
-///
-/// # Errors
-///
-/// Rejects partial packed RAW groups and counts above the largest
-/// complete output that fits in `u64` bytes, before any WAV size cap.
-pub fn bytes_to_xfer(
-    samples_to_xfer: u64,
-    sample_type: SampleType,
-    packing: bool,
-) -> Result<u64, String> {
-    let (group_samples, group_bytes) = match sample_type {
-        SampleType::Raw if packing => (PACKED_GROUP_SAMPLES, PACKED_GROUP_BYTES),
-        SampleType::Raw => (1, u64::from(u16::BITS / u8::BITS)),
-        _ => (
-            1,
-            u64::from(WavParams::for_sample_type(sample_type).block_align()),
-        ),
-    };
-    // Each group has at least one byte per sample. Divide first so
-    // both the sample limit and the validated byte count fit in u64.
-    let max = u64::MAX / group_bytes * group_samples;
-    if samples_to_xfer > max {
-        return Err(format!(
-            "argument error: num_samples must be at most {max} for this output format"
-        ));
-    }
-    if !samples_to_xfer.is_multiple_of(group_samples) {
-        return Err(format!(
-            "argument error: num_samples must be a multiple of {group_samples} for packed RAW (-t 5 -p 1)"
-        ));
-    }
-    Ok(samples_to_xfer / group_samples * group_bytes)
-}
-
 /// The streaming-rate bookkeeping from `rx_callback` in `airspy_rx.c`:
 /// the first packet latches the start times; afterwards every
 /// 50th buffer (`RATE_WINDOW_BUFFERS`) computes the window rate, applies
@@ -310,25 +268,6 @@ impl RateTracker {
             self.buffer_count = 0;
         }
     }
-}
-
-/// The `-n` limiting from `rx_callback` in `airspy_rx.c`: clamp the
-/// block to the remaining budget and deduct what will be written.
-/// Returns the byte count to write; `None` means unlimited.
-#[allow(clippy::cast_possible_truncation)]
-pub fn apply_byte_budget(remaining: &mut Option<u64>, block_len: usize) -> usize {
-    let Some(remaining) = remaining.as_mut() else {
-        return block_len;
-    };
-    // C: if (bytes_to_write >= bytes_to_xfer) bytes_to_write =
-    // bytes_to_xfer; bytes_to_xfer -= bytes_to_write;
-    let bytes_to_write = if block_len as u64 >= *remaining {
-        *remaining as usize
-    } else {
-        block_len
-    };
-    *remaining -= bytes_to_write as u64;
-    bytes_to_write
 }
 
 /// C's `transfer->sample_count` for a delivered block: frames (IQ
@@ -462,15 +401,6 @@ mod tests {
     }
 
     #[test]
-    fn raw_size_requires_whole_wire_groups_only_when_packed() {
-        assert_eq!(bytes_to_xfer(1000, SampleType::Raw, false), Ok(2000));
-        assert_eq!(bytes_to_xfer(1000, SampleType::Raw, true), Ok(1500));
-        assert_eq!(bytes_to_xfer(3, SampleType::Raw, false), Ok(6));
-        let error = bytes_to_xfer(3, SampleType::Raw, true).expect_err("partial group");
-        assert!(error.contains("multiple of 8"), "{error}");
-    }
-
-    #[test]
     fn rate_tracker_mirrors_c_averaging() {
         // rx_callback in airspy_rx.c: the first packet only latches
         // the start times; afterwards every 50th buffer computes
@@ -489,25 +419,6 @@ mod tests {
         assert_eq!(tracker.rate_samples, 1);
         assert!((tracker.average_rate - 10_000.0).abs() < 1.0);
         assert!((tracker.global_average_rate - 10_000.0).abs() < 1.0);
-    }
-
-    #[test]
-    fn apply_byte_budget_clamps_and_deducts_like_c() {
-        // No -n: everything is written, nothing tracked.
-        let mut unlimited = None;
-        assert_eq!(apply_byte_budget(&mut unlimited, 4096), 4096);
-        assert_eq!(unlimited, None);
-        // Budget larger than the block: full write, deducted.
-        let mut remaining = Some(10_000u64);
-        assert_eq!(apply_byte_budget(&mut remaining, 4096), 4096);
-        assert_eq!(remaining, Some(5904));
-        // Budget smaller than the block: clamp, then exhausted.
-        let mut remaining = Some(100u64);
-        assert_eq!(apply_byte_budget(&mut remaining, 4096), 100);
-        assert_eq!(remaining, Some(0));
-        // Exhausted budget writes nothing.
-        assert_eq!(apply_byte_budget(&mut remaining, 4096), 0);
-        assert_eq!(remaining, Some(0));
     }
 
     #[test]
