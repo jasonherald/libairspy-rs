@@ -1,14 +1,89 @@
-//! Exercise the end of a WAV recording without allocating a 4 GiB file.
+//! Check WAV encoding, frame limits and finalization with small captures.
 
 use std::fs;
 use std::io::{self, Write};
 use std::sync::Mutex;
+use std::time::Instant;
+
+use libairspy_rs::{Samples, commands::SampleType, stream::Transfer};
 
 use super::super::prepare_output;
 use super::{
     FIXTURE_RATE_HZ, FakeRadio, SETTLED_IQ, Script, WAV_HEADER_LEN, capture_config, record,
 };
+use crate::tests::configured_format;
 use crate::{apply_byte_budget, capture_status, finalize_output, wav_header_placeholder};
+
+// The real-mode converter in airspy.c delivers (ADC - 2048) << 4
+// for INT16_REAL and the original ADC words for UINT16_REAL.
+const ADC_MIDPOINT: i32 = 2048;
+const SAMPLE_SHIFT: u32 = 4;
+const ADC_CODES: [u16; 8] = [0, 2048, 4095, 2049, 1, 2047, 4094, 1024];
+
+fn record_adc(options: &[&str]) -> Vec<u8> {
+    let dir = tempfile::tempdir().expect("capture directory");
+    let path = dir.path().join("capture");
+    let mut config = capture_config(options);
+    config.path = path.to_str().expect("fixture path").to_owned();
+    let format = configured_format(&config, FIXTURE_RATE_HZ);
+    let pcm = ADC_CODES.map(|word| {
+        i16::try_from((i32::from(word) - ADC_MIDPOINT) << SAMPLE_SHIFT).expect("12-bit ADC")
+    });
+    let samples = match format {
+        SampleType::Uint16Real => Samples::Uint16(&ADC_CODES),
+        SampleType::Int16Real => Samples::Int16(&pcm),
+        _ => unreachable!("unexpected real stream format {format:?}"),
+    };
+    let transfer = Transfer {
+        samples,
+        sample_type: format,
+        dropped_samples: 0,
+    };
+    let writer = crate::open_output(&config).expect("open output");
+    let mut output = prepare_output(&config, writer, FIXTURE_RATE_HZ).expect("setup");
+    output.settling_frames = 0;
+    let shared = Mutex::new(output);
+    assert!(!crate::on_transfer(
+        &shared,
+        Instant::now(),
+        format,
+        config.packing,
+        &transfer
+    ));
+    assert!(finalize_output(&config, &shared, FIXTURE_RATE_HZ));
+    fs::read(path).expect("recording")
+}
+
+#[test]
+fn unsigned_adc_is_centered_only_in_wav_recordings() {
+    // Request three samples from one full group to check the byte budget too.
+    for packing in ["0", "1"] {
+        let binary = record_adc(&["-t", "4", "-p", packing, "-n", "3"]);
+        assert_eq!(
+            binary,
+            ADC_CODES[..3]
+                .iter()
+                .flat_map(|word| word.to_le_bytes())
+                .collect::<Vec<_>>()
+        );
+        let wav = record_adc(&["-w", "-t", "4", "-p", packing, "-n", "3"]);
+        let (header, data) = wav.split_at(WAV_HEADER_LEN);
+        let params = airspy_tools::wav::WavParams::for_sample_type(SampleType::Int16Real);
+        assert_eq!(
+            header,
+            crate::wav_header_finalized(wav.len() as u64, &params, FIXTURE_RATE_HZ)
+                .expect("mono PCM")
+        );
+        let (words, tail) = data.as_chunks::<2>();
+        assert_eq!(tail, []);
+        let decoded: Vec<_> = words.iter().copied().map(i16::from_le_bytes).collect();
+        assert_eq!(decoded, [i16::MIN, 0, 32752]);
+        assert_eq!(
+            wav,
+            record_adc(&["-w", "-t", "3", "-p", packing, "-n", "3"])
+        );
+    }
+}
 
 #[test]
 fn wav_limits_with_and_without_a_count_stop_on_the_last_frame() {

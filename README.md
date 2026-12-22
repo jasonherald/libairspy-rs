@@ -155,6 +155,13 @@ during setup and can leave an empty WAV on failure. After a write error,
 contains the full header and a whole number of sample frames. It leaves
 an incomplete header or partial frame untouched.
 
+With `airspy_rx -w -t 4`, the driver converts the 12-bit ADC readings to
+signed 16-bit mono PCM, just as it does for `-w -t 3`. It subtracts 2048
+and multiplies by 16, so readings of 0, 2048 and 4095 become −32768, 0
+and 32752. To keep the original unsigned readings, omit `-w` and use
+`-t 4 -r samples.bin` or `-t 4 -r -` for stdout. Each reading occupies
+one little-endian 16-bit word, even with USB packing enabled.
+
 ### Tuning and the first recorded samples
 
 `airspy_rx` tunes in standby before starting RX. This keeps

@@ -52,7 +52,8 @@ pub struct Args {
     #[arg(short = 'r', value_name = "filename")]
     pub receive_file: Option<String>,
 
-    /// Receive data into file with WAV header and automatic name
+    /// Write an automatically named WAV file. With -t 4, center and scale
+    /// ADC samples to signed 16-bit PCM. For unsigned words use -t 4 -r FILE without -w
     #[arg(short = 'w')]
     pub receive_wav: bool,
 
@@ -126,6 +127,9 @@ pub fn usage() {
     );
     rx_diagnostic!("-w Receive data into file with WAV header and automatic name");
     rx_diagnostic!(" This is for SDR# compatibility and may not work with other software");
+    rx_diagnostic!(
+        " -w -t 4 writes signed 16-bit PCM. For unsigned words use -t 4 -r <filename> without -w"
+    );
     rx_diagnostic!("[-s serial_number_64bits]: Open device with specified 64bits serial number");
     rx_diagnostic!("[-p packing]: Set packing for samples, ");
     rx_diagnostic!(" 1=enabled(12bits packed), 0=disabled(default 16bits not packed)");
@@ -201,6 +205,21 @@ pub struct Config {
     pub bytes_to_xfer: u64,
     /// `-d`.
     pub verbose: bool,
+}
+
+impl Config {
+    /// Format to request from the driver, keeping the user's `-t` for diagnostics.
+    ///
+    /// Deviation from `airspy_rx.c`: 16-bit WAV PCM is signed. For `-w -t 4`
+    /// reuse the driver's `convert_samples_int16` path after unpacking. Both
+    /// real formats have the same sample rate and two bytes per frame.
+    pub fn stream_sample_type(&self) -> SampleType {
+        if self.receive_wav && self.sample_type == SampleType::Uint16Real {
+            SampleType::Int16Real
+        } else {
+            self.sample_type
+        }
+    }
 }
 
 /// The `-t` value → sample type mapping from the C switch (`None` is
