@@ -9,6 +9,14 @@ by crates.io publishes of `libairspy-rs`.
 
 ## [Unreleased]
 
+## [0.4.1] - 2026-12-22
+
+Applications using `libairspy-rs = "0.4.0"` can update their lockfile
+with `cargo update -p libairspy-rs --precise 0.4.1`. The minimum Rust
+version remains 1.95. The CLI changes below ship in the tagged workspace.
+For packed RAW output (`-t 5 -p 1`), use a multiple of eight with `-n`
+or omit the limit.
+
 ### RX termination reports
 
 - `Device::rx_termination()`, the blocking iterator and both async streams

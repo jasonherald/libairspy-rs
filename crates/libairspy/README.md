@@ -22,7 +22,7 @@ for USB access.
 
 ```toml
 [dependencies]
-libairspy-rs = "0.4.0"
+libairspy-rs = "0.4.1"
 ```
 
 ### Migrating from 0.3.x
@@ -54,7 +54,7 @@ Choose the sample type first, then read `device.samplerates()`. Each
 entry gives the output rate for that format. Real and RAW rates are
 twice the IQ rates at the same index.
 
-In 0.4.0, `device.set_samplerate()` matches literal Hz from 1,000,000
+Since 0.4.0, `device.set_samplerate()` matches literal Hz from 1,000,000
 upward against the active format's rates. Smaller values must be valid
 zero-based table indices in the range 0–63. Use
 `device.select_samplerate(request)?` to set the rate and get the
@@ -115,13 +115,12 @@ If setup fails after enabling RX, the driver joins both workers if started,
 attempts receiver OFF and returns the original error. Check `stop_rx()?`
 to confirm shutdown before maintenance.
 
-### Why RX ended (development branch)
+### Why RX ended
 
-After a successful start, call `rx_termination()` on the device, blocking
-iterator, Tokio stream or smol stream. The method returns `None` until a
-stop cause is recorded. It works even if the sample channel is full or
-the iterator or stream has already returned `None`. This API is new
-since 0.4.0.
+Version 0.4.1 adds `rx_termination()` to the device, blocking iterator,
+Tokio stream and smol stream. After a successful start, the method
+returns `None` until a stop cause is recorded. It works even if the sample
+channel is full or the iterator or stream has already returned `None`.
 
 For example, a radio app can check for a USB disconnect after the
 blocking iterator ends.
@@ -159,7 +158,7 @@ start clears the previous report.
 Startup errors come directly from the constructor and leave the last
 successfully started stream's report intact.
 
-### Stopping callback streams (development branch)
+### Stopping callback streams
 
 Return `false` from the callback to cancel. Let the device owner call
 `stop_rx()` to join the workers. Calling `stop_rx()` inside the callback
@@ -195,7 +194,7 @@ to the handle throughout programming and verification.
 
 The driver returns `Error::Busy` for overlapping flash requests or
 attempts to modify flash before the driver confirms RX shutdown.
-See [range validation and a chunked read example](https://docs.rs/libairspy-rs/0.4.0/libairspy_rs/spiflash/index.html).
+See [range validation and a chunked read example](https://docs.rs/libairspy-rs/0.4.1/libairspy_rs/spiflash/index.html).
 
 ## License
 
