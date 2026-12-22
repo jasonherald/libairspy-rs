@@ -65,14 +65,34 @@ fn invalid_ranges_and_existing_files_stop_before_open() {
             &input,
             || {
                 opened = true;
-                Err(SelectionError::NoMatch)
+                Err(io::Error::other(libairspy_rs::SelectionError::NoMatch))
             },
             &mut Vec::new(),
         )
         .expect_err("unsafe request");
-        assert!(error.contains(reason), "{error}");
+        assert!(error.to_string().contains(reason), "{error}");
     }
     assert!(!opened);
+    check_only_file(&path, ORIGINAL);
+}
+
+#[test]
+fn losing_progress_after_one_page_aborts_before_publishing() {
+    let dir = tempfile::tempdir().expect("backup directory");
+    let path = dir.path().join("backup");
+    fs::write(&path, ORIGINAL).expect("previous backup");
+    let input = args(&path, 0, IMAGE_LEN, true);
+    let (reader, mut writer) = io::pipe().expect("progress pipe");
+    let mut reader = Some(reader);
+    let mut flash = FakeFlash::new();
+    // The fake reports the first read through this hook. Close the pipe
+    // after the first progress line and before the second one.
+    flash.on_step = Box::new(move |_| drop(reader.take()));
+    let error =
+        read_from_args(&input, || Ok(flash.open()), &mut writer).expect_err("closed progress pipe");
+    assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
+    assert_eq!(flash.reads, &IMAGE_TRANSFERS[..1]);
+    assert_eq!(flash.releases, 1);
     check_only_file(&path, ORIGINAL);
 }
 
@@ -82,21 +102,24 @@ fn selection_and_progress_errors_leave_the_existing_backup_alone() {
     let path = dir.path().join("backup");
     fs::write(&path, ORIGINAL).expect("previous backup");
     let input = args(&path, 0, IMAGE_LEN, true);
-    let error =
-        read_from_args::<FakeHandle<'_>>(&input, || Err(SelectionError::NoMatch), &mut io::sink())
-            .expect_err("device unavailable");
-    assert!(error.contains("cannot open Airspy"), "{error}");
+    let error = read_from_args::<FakeHandle<'_>>(
+        &input,
+        || Err(io::Error::other(libairspy_rs::SelectionError::NoMatch)),
+        &mut io::sink(),
+    )
+    .expect_err("device unavailable");
+    assert!(error.to_string().contains("cannot open Airspy"), "{error}");
     let mut flash = FakeFlash::new();
     let mut full = io::Cursor::new([0_u8; 0]);
     let error =
         read_from_args(&input, || Ok(flash.open()), &mut full).expect_err("progress unavailable");
-    assert!(error.contains("progress"), "{error}");
+    assert!(error.to_string().contains("progress"), "{error}");
     assert_eq!(flash.releases, 1);
     assert_eq!(flash.reads, []);
     let mut buffered = io::BufWriter::new(full);
     let error = read_from_args(&input, || Ok(flash.open()), &mut buffered)
         .expect_err("flush fails after the final read");
-    assert!(error.contains("flush read progress"), "{error}");
+    assert!(error.to_string().contains("flush read progress"), "{error}");
     assert_eq!(flash.releases, 2);
     assert_eq!(flash.off_attempts, 0);
     assert_eq!(flash.reads, IMAGE_TRANSFERS);
@@ -120,7 +143,10 @@ fn first_and_last_read_failures_leave_old_and_new_paths_untouched() {
             let input = args(dest, 0, IMAGE_LEN, true);
             let error = read_from_args(&input, || Ok(flash.open()), &mut Vec::new())
                 .expect_err("failed USB read");
-            assert!(error.contains(&format!("0x{failed_at:06X}")), "{error}");
+            assert!(
+                error.to_string().contains(&format!("0x{failed_at:06X}")),
+                "{error}"
+            );
             assert_eq!(flash.reads, IMAGE_TRANSFERS[..calls]);
             assert_eq!(flash.releases, 1);
             assert_eq!(flash.erases, 0);
@@ -235,7 +261,7 @@ fn failed_staging_directory_does_not_publish_a_backup() {
     );
     let error = result.expect_err("cannot create staged file");
     assert_eq!(flash.releases, 1);
-    assert!(error.contains("cannot save"), "{error}");
+    assert!(error.to_string().contains("cannot save"), "{error}");
     assert_eq!(fs::read_dir(dir.path()).expect("list").count(), 0);
 }
 

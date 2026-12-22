@@ -50,6 +50,10 @@ by crates.io publishes of `libairspy-rs`.
   effect. Empty commands and selectors alone skip device discovery.
   Device failures stop later operations without undoing earlier writes
   ([#132](https://github.com/jasonherald/libairspy-rs/issues/132)).
+- Inventory, GPIO, register, flash backup and calibration read commands
+  release open radios before terminating by SIGPIPE on Unix. A failed
+  output stops queued operations and prevents a partial backup
+  ([#186](https://github.com/jasonherald/libairspy-rs/issues/186)).
 
 ## [0.4.1] - 2026-12-22
 

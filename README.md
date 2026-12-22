@@ -286,6 +286,17 @@ groups before opening the radio or output. Omit `-n` to stream the
 original bytes unchanged. For other sample counts, use unpacked RAW
 (`-t 5 -p 0`) or a converted sample type.
 
+## Closed output pipes
+
+On Unix, `airspy_info`, the GPIO and register tools, `airspy_spiflash -r`
+and `airspy_calibrate -r` stop at the first broken output pipe. They drop
+all open radios before terminating by SIGPIPE (usually status 141 in the
+shell). Pending commands are skipped. Earlier writes remain in effect.
+If backup progress fails, the destination stays untouched.
+
+RX capture and firmware and calibration writes keep their own shutdown
+and verification rules.
+
 ## GPIO and register commands
 
 `airspy_gpio`, `airspy_gpiodir`, `airspy_r820t` and `airspy_si5351c`

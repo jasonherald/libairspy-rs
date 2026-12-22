@@ -6,7 +6,8 @@
 //! formats stay in the binaries; everything here is hardware-free
 //! and unit-tested.
 
-use libairspy_rs::Error;
+use crate::output::OperationError;
+use std::io::{self, Write};
 
 use crate::gpio_cli::{ReplayOutcome, execute_plan, parse_u8};
 
@@ -62,8 +63,8 @@ pub enum RegReadScope {
 /// stop at the first failed read.
 pub fn dump_all_registers(
     register_max: u8,
-    per_register: &mut impl FnMut(u8) -> Result<(), Error>,
-) -> Result<(), Error> {
+    per_register: &mut impl FnMut(u8) -> Result<(), OperationError>,
+) -> Result<(), OperationError> {
     for register in 0..=register_max {
         per_register(register)?;
     }
@@ -112,22 +113,22 @@ fn plan_registers(spec: RegToolSpec, ops: &[RegOp]) -> Result<Vec<RegAction>, Op
 pub fn replay_reg_ops<D>(
     spec: RegToolSpec,
     ops: &[RegOp],
-    open: impl FnOnce() -> Option<D>,
-    mut read: impl FnMut(&D, RegReadScope) -> Result<(), Error>,
-    mut write: impl FnMut(&D, u8, u8) -> Result<(), Error>,
-    mut config: impl FnMut(&D) -> Result<(), Error>,
-    out: impl FnOnce(String),
-) -> ReplayOutcome {
+    open: impl FnOnce() -> io::Result<Option<D>>,
+    mut read: impl FnMut(&D, RegReadScope) -> Result<(), OperationError>,
+    mut write: impl FnMut(&D, u8, u8) -> Result<(), OperationError>,
+    mut config: impl FnMut(&D) -> Result<(), OperationError>,
+    out: impl FnOnce(String) -> io::Result<()>,
+) -> io::Result<ReplayOutcome> {
     if ops.is_empty() {
-        return ReplayOutcome::NoOps;
+        return Ok(ReplayOutcome::NoOps);
     }
     let actions = match plan_registers(spec, ops) {
         Ok(actions) => actions,
         Err(message) => {
             if let Some(message) = message {
-                out(message);
+                out(message)?;
             }
-            return ReplayOutcome::Invalid;
+            return Ok(ReplayOutcome::Invalid);
         }
     };
     execute_plan(actions, open, |device, action| match action {
@@ -142,12 +143,12 @@ pub fn replay_reg_ops<D>(
 pub fn run_reg_command<D>(
     spec: RegToolSpec,
     matches: &clap::ArgMatches,
-    open: impl FnOnce() -> Option<D>,
-    mut dump: impl FnMut(&D, u8) -> Result<(), Error>,
-    write: impl FnMut(&D, u8, u8) -> Result<(), Error>,
-    config: impl FnMut(&D) -> Result<(), Error>,
-    usage: impl FnOnce(),
-) -> std::process::ExitCode {
+    open: impl FnOnce() -> io::Result<Option<D>>,
+    mut dump: impl FnMut(&D, u8) -> Result<(), OperationError>,
+    write: impl FnMut(&D, u8, u8) -> Result<(), OperationError>,
+    config: impl FnMut(&D) -> Result<(), OperationError>,
+    usage: impl FnOnce() -> io::Result<()>,
+) -> io::Result<std::process::ExitCode> {
     replay_reg_ops(
         spec,
         &reg_ops_from_matches(matches),
@@ -160,8 +161,8 @@ pub fn run_reg_command<D>(
         },
         write,
         config,
-        |line| println!("{line}"),
-    )
+        |line| writeln!(io::stdout(), "{line}"),
+    )?
     .finish(usage)
 }
 
@@ -316,7 +317,7 @@ mod tests {
             ops,
             || {
                 opened = true;
-                Some(&log)
+                Ok(Some(&log))
             },
             |log, scope| {
                 log.borrow_mut().push(format!("read {scope:?}"));
@@ -330,8 +331,12 @@ mod tests {
                 log.borrow_mut().push("config".into());
                 Ok(())
             },
-            |line| out.push(line),
-        );
+            |line| {
+                out.push(line);
+                Ok(())
+            },
+        )
+        .expect("output");
         let calls = log.into_inner();
         assert_eq!(
             opened,
@@ -577,15 +582,19 @@ mod tests {
                 RegOp::Config,
                 RegOp::Write("0".into()),
             ],
-            || Some(()),
+            || Ok(Some(())),
             |(), _| Ok(()),
             |(), register, value| {
                 writes.push((register, value));
                 Ok(())
             },
-            |()| Err(Error::NotFound),
-            |line| out.push(line),
-        );
+            |()| Err(Error::NotFound.into()),
+            |line| {
+                out.push(line);
+                Ok(())
+            },
+        )
+        .expect("output");
         assert_eq!(outcome, ReplayOutcome::Failed);
         assert_eq!(writes, [(5, 42)]);
         assert!(out.is_empty(), "device errors are not argument errors");
@@ -598,7 +607,7 @@ mod tests {
         let result = dump_all_registers(31, &mut |register| {
             calls.push(register);
             if register == 2 {
-                Err(Error::NotFound)
+                Err(Error::NotFound.into())
             } else {
                 Ok(())
             }

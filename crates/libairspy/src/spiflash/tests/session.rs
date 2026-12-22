@@ -48,6 +48,39 @@ fn flash_reads_release_after_off_even_on_disconnect() {
 }
 
 #[test]
+fn broken_output_returns_after_receiver_off_and_interface_release() {
+    use std::io::{self, Write};
+
+    // The caller owns the radio until it returns the output error. Exercise
+    // the real Device destructor without an explicit stop or drop.
+    fn display_bytes(open: impl FnOnce() -> Device, mut out: impl Write) -> io::Result<()> {
+        let device = open();
+        let mut byte = [0];
+        for address in 0..2 {
+            device
+                .spiflash_read(address, &mut byte)
+                .expect("read flash");
+            writeln!(out, "{}", byte[0])?;
+        }
+        Ok(())
+    }
+
+    let (transport, device) = mock_device();
+    transport.script_reads(vec![Ok(vec![42]), Ok(vec![43])]);
+    let (reader, writer) = io::pipe().expect("output pipe");
+    drop(reader);
+    let error = display_bytes(|| device, writer).expect_err("closed pipe");
+    assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
+    assert_released_after(
+        &transport,
+        &[
+            (wire::SPIFLASH_READ, 0),
+            (wire::RECEIVER_MODE, wire::RECEIVER_MODE_OFF),
+        ],
+    );
+}
+
+#[test]
 fn programming_outcome_and_final_off_failure_do_not_prevent_release() {
     let off = (wire::RECEIVER_MODE, wire::RECEIVER_MODE_OFF);
     for fail_write in [false, true] {

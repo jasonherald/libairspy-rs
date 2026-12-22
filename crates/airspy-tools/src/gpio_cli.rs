@@ -5,8 +5,9 @@
 //! C getopt loops. Both tools share the read order and diagnostics.
 //! The binaries supply the device operations and output sink.
 
-use libairspy_rs::Error;
+use crate::output::OperationError;
 use libairspy_rs::commands::{GpioPin, GpioPort};
+use std::io::{self, Write};
 
 mod dump;
 pub use dump::{dump_directions, dump_levels, dump_scope};
@@ -162,14 +163,17 @@ pub enum ReplayOutcome {
 
 impl ReplayOutcome {
     /// Preserve the C tools' usage rules and return status 1 on errors.
-    pub fn finish(self, usage: impl FnOnce()) -> std::process::ExitCode {
+    pub fn finish(
+        self,
+        usage: impl FnOnce() -> io::Result<()>,
+    ) -> io::Result<std::process::ExitCode> {
         if self != Self::Completed {
-            usage();
+            usage()?;
         }
-        match self {
+        Ok(match self {
             Self::NoOps | Self::Completed => std::process::ExitCode::SUCCESS,
             Self::Invalid | Self::Failed => std::process::ExitCode::FAILURE,
-        }
+        })
     }
 }
 
@@ -177,21 +181,23 @@ impl ReplayOutcome {
 // ownership here so every return after open drops the device.
 pub(crate) fn execute_plan<D, A>(
     actions: Vec<A>,
-    open: impl FnOnce() -> Option<D>,
-    mut execute: impl FnMut(&D, A) -> Result<(), Error>,
-) -> ReplayOutcome {
+    open: impl FnOnce() -> io::Result<Option<D>>,
+    mut execute: impl FnMut(&D, A) -> Result<(), OperationError>,
+) -> io::Result<ReplayOutcome> {
     if actions.is_empty() {
-        return ReplayOutcome::Completed;
+        return Ok(ReplayOutcome::Completed);
     }
-    let Some(device) = open() else {
-        return ReplayOutcome::Failed;
+    let Some(device) = open()? else {
+        return Ok(ReplayOutcome::Failed);
     };
     for action in actions {
-        if execute(&device, action).is_err() {
-            return ReplayOutcome::Failed;
+        match execute(&device, action) {
+            Ok(()) => {}
+            Err(OperationError::Device(_)) => return Ok(ReplayOutcome::Failed),
+            Err(OperationError::Output(error)) => return Err(error),
         }
     }
-    ReplayOutcome::Completed
+    Ok(ReplayOutcome::Completed)
 }
 
 enum GpioAction {
@@ -250,27 +256,30 @@ fn plan_gpio(ops: &[GpioOp], mode: GpioMode) -> Result<Vec<GpioAction>, String> 
 pub fn replay_ops<D>(
     ops: &[GpioOp],
     mode: GpioMode,
-    open: impl FnOnce() -> Option<D>,
-    mut read: impl FnMut(&D, ReadScope) -> Result<(), Error>,
-    mut write: impl FnMut(&D, GpioPort, GpioPin, u8) -> Result<(), Error>,
-    mut out: impl FnMut(String),
-) -> ReplayOutcome {
+    open: impl FnOnce() -> io::Result<Option<D>>,
+    mut read: impl FnMut(&D, ReadScope) -> Result<(), OperationError>,
+    mut write: impl FnMut(&D, GpioPort, GpioPin, u8) -> Result<(), OperationError>,
+    mut out: impl FnMut(String) -> io::Result<()>,
+) -> io::Result<ReplayOutcome> {
     if ops.is_empty() {
-        return ReplayOutcome::NoOps;
+        return Ok(ReplayOutcome::NoOps);
     }
     let actions = match plan_gpio(ops, mode) {
         Ok(actions) => actions,
         Err(message) => {
-            out(message);
-            return ReplayOutcome::Invalid;
+            out(message)?;
+            return Ok(ReplayOutcome::Invalid);
         }
     };
     execute_plan(actions, open, |device, action| {
-        match action {
+        let result = match action {
             GpioAction::Read(scope) => read(device, scope),
             GpioAction::Write(port, pin, value) => write(device, port, pin, value),
+        };
+        if let Err(OperationError::Device(err)) = &result {
+            out(format!("argument error: {} ({})", err.name(), err.code()))?;
         }
-        .inspect_err(|err| out(format!("argument error: {} ({})", err.name(), err.code())))
+        result
     })
 }
 
@@ -279,14 +288,15 @@ pub fn replay_ops<D>(
 /// `airspy_open`, and the C failure message (stdout) — the caller
 /// prints its usage and exits on `None` (the message has already
 /// been printed here, C-style).
-pub fn open_from_matches(matches: &clap::ArgMatches) -> Option<libairspy_rs::Device> {
+pub fn open_from_matches(matches: &clap::ArgMatches) -> io::Result<Option<libairspy_rs::Device>> {
     let serial = matches.get_one::<u64>("serial").copied();
     if let Some(serial) = serial {
-        println!(
+        writeln!(
+            io::stdout(),
             "Board serial number to open: 0x{:08X}{:08X}",
             (serial >> 32) as u32,
             (serial & 0xFFFF_FFFF) as u32
-        );
+        )?;
     }
     let (result, context) = match serial {
         Some(serial) => (
@@ -296,10 +306,10 @@ pub fn open_from_matches(matches: &clap::ArgMatches) -> Option<libairspy_rs::Dev
         None => (libairspy_rs::Device::open(), "airspy_open()"),
     };
     match result {
-        Ok(device) => Some(device),
+        Ok(device) => Ok(Some(device)),
         Err(err) => {
-            println!("{context} failed: {} ({})", err.name(), err.code());
-            None
+            crate::output::device_error(io::stdout(), context, &err)?;
+            Ok(None)
         }
     }
 }
@@ -450,7 +460,7 @@ mod tests {
             mode,
             || {
                 opened = true;
-                Some(&log)
+                Ok(Some(&log))
             },
             |log, scope| {
                 log.borrow_mut().push(format!("read {scope:?}"));
@@ -461,8 +471,12 @@ mod tests {
                     .push(format!("write {port:?} {pin:?} {value}"));
                 Ok(())
             },
-            |line| out.push(line),
-        );
+            |line| {
+                out.push(line);
+                Ok(())
+            },
+        )
+        .expect("output");
         let calls = log.into_inner();
         assert_eq!(
             opened,
@@ -654,7 +668,7 @@ mod tests {
 
     #[test]
     fn execution_stops_if_open_fails() {
-        let outcome = execute_plan(vec![()], || None::<()>, |(), ()| Ok(()));
+        let outcome = execute_plan(vec![()], || Ok(None::<()>), |(), ()| Ok(())).expect("output");
         assert_eq!(outcome, ReplayOutcome::Failed);
     }
 
@@ -668,13 +682,45 @@ mod tests {
         }
         for (result, expected) in [
             (Ok(()), ReplayOutcome::Completed),
-            (Err(Error::NotFound), ReplayOutcome::Failed),
+            (Err(Error::NotFound.into()), ReplayOutcome::Failed),
         ] {
             let mut dropped = false;
-            let outcome = execute_plan(vec![result], || Some(Device(&mut dropped)), |_, r| r);
+            let outcome = execute_plan(vec![result], || Ok(Some(Device(&mut dropped))), |_, r| r)
+                .expect("output");
             assert_eq!(outcome, expected);
             assert!(dropped);
         }
+    }
+
+    #[test]
+    fn a_failed_write_confirmation_stops_the_next_write() {
+        let mut writes = Vec::new();
+        let mut diagnostics = Vec::new();
+        let result = replay_ops(
+            &[
+                GpioOp::Port("0".into()),
+                GpioOp::Pin("1".into()),
+                GpioOp::Write("1".into()),
+                GpioOp::Write("0".into()),
+            ],
+            GpioMode::Levels,
+            || Ok(Some(())),
+            |(), _| Ok(()),
+            |(), _, _, value| {
+                writes.push(value);
+                Err(io::Error::from(io::ErrorKind::WriteZero).into())
+            },
+            |message| {
+                diagnostics.push(message);
+                Ok(())
+            },
+        );
+        assert_eq!(
+            result.expect_err("write confirmation").kind(),
+            io::ErrorKind::WriteZero
+        );
+        assert_eq!(writes, [1]);
+        assert_eq!(diagnostics, Vec::<String>::new());
     }
 
     #[test]
@@ -690,14 +736,18 @@ mod tests {
                 GpioOp::Write("0".into()),
             ],
             GpioMode::Levels,
-            || Some(()),
-            |(), _| Err(Error::NotFound),
+            || Ok(Some(())),
+            |(), _| Err(Error::NotFound.into()),
             |(), port, pin, value| {
                 writes.push((port, pin, value));
                 Ok(())
             },
-            |line| out.push(line),
-        );
+            |line| {
+                out.push(line);
+                Ok(())
+            },
+        )
+        .expect("output");
         assert_eq!(outcome, ReplayOutcome::Failed);
         assert_eq!(writes, [(GpioPort::Port0, GpioPin::Pin1, 1)]);
         assert_eq!(out, ["argument error: AIRSPY_ERROR_NOT_FOUND (-5)"]);

@@ -4,46 +4,42 @@
 use std::io::{self, Write};
 use std::path::Path;
 
-use libairspy_rs::{Device, SelectionError};
 use tempfile::NamedTempFile;
 
 use super::program::Flash;
-use super::{FlashRangeError, open_reader_with, transfer_chunks, validate_range};
+use super::{FlashRangeError, open_flash_reader, transfer_chunks, validate_range};
 
 /// Save the range requested by `airspy_spiflash -r`. An existing regular
 /// file can only be replaced with an explicit `--overwrite`.
-pub fn read_backup(matches: &clap::ArgMatches) -> Result<(), String> {
-    read_from_args(
-        matches,
-        || open_reader_with(matches, Device::open, Device::open_verified),
-        &mut io::stdout(),
-    )
+pub fn read_backup(matches: &clap::ArgMatches) -> io::Result<()> {
+    read_from_args(matches, || open_flash_reader(matches), &mut io::stdout())
 }
 
 fn read_from_args<T: Flash>(
     matches: &clap::ArgMatches,
-    open: impl FnOnce() -> Result<T, SelectionError>,
+    open: impl FnOnce() -> io::Result<T>,
     progress: &mut impl Write,
-) -> Result<(), String> {
+) -> io::Result<()> {
     let path = Path::new(
         matches
             .get_one::<String>("read")
-            .ok_or("missing backup path")?,
+            .ok_or_else(|| io::Error::other("missing backup path"))?,
     );
     let address = matches.get_one::<u32>("address").copied().unwrap_or(0);
     let length = matches.get_one::<u32>("length").copied().unwrap_or(0);
-    validate_range(address, length).map_err(|error| match error {
+    validate_range(address, length).map_err(|error| io::Error::other(match error {
         FlashRangeError::ZeroLength => "Requested transfer of zero bytes.".to_owned(),
         FlashRangeError::ExceedsFlash => format!(
             "Request exceeds size of flash memory.\naddress=0x{address:08X} size={length} Bytes."
         ),
-    })?;
+    }))?;
     let mode = destination(path, matches.get_flag("overwrite"))
-        .map_err(|e| format!("cannot use {}: {e}", path.display()))?;
-    let device = open().map_err(|e| format!("cannot open Airspy for reading: {e}"))?;
+        .map_err(|e| io::Error::other(format!("cannot use {}: {e}", path.display())))?;
+    let device = open()
+        .map_err(|e| io::Error::new(e.kind(), format!("cannot open Airspy for reading: {e}")))?;
     let data = read_pages(device, address, length, progress)?;
     stage_and_publish(path, mode, |file| write_backup(file, &data))
-        .map_err(|e| format!("cannot save {}: {e}", path.display()))
+        .map_err(|e| io::Error::other(format!("cannot save {}: {e}", path.display())))
 }
 
 fn read_pages(
@@ -51,21 +47,25 @@ fn read_pages(
     address: u32,
     length: u32,
     progress: &mut impl Write,
-) -> Result<Vec<u8>, String> {
+) -> io::Result<Vec<u8>> {
     let mut data = vec![0; length as usize];
     let mut offset = 0;
     for (chunk_address, len) in transfer_chunks(address, length) {
         writeln!(progress, "Reading {len} bytes from 0x{chunk_address:06x}.")
-            .map_err(|e| format!("cannot display read progress: {e}"))?;
+            .map_err(|e| io::Error::new(e.kind(), format!("cannot display read progress: {e}")))?;
         let end = offset + usize::from(len);
         device
             .read(chunk_address, &mut data[offset..end])
-            .map_err(|e| format!("airspy_spiflash_read() failed at 0x{chunk_address:06X}: {e}"))?;
+            .map_err(|e| {
+                io::Error::other(format!(
+                    "airspy_spiflash_read() failed at 0x{chunk_address:06X}: {e}"
+                ))
+            })?;
         offset = end;
     }
     progress
         .flush()
-        .map_err(|e| format!("cannot flush read progress: {e}"))?;
+        .map_err(|e| io::Error::new(e.kind(), format!("cannot flush read progress: {e}")))?;
     Ok(data)
 }
 

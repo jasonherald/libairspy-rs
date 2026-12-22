@@ -1,15 +1,17 @@
 //! GPIO dumps and read diagnostics shared by both command-line tools.
 
 use super::{GPIO_PINS, GPIO_PORTS, ReadScope};
+use crate::output::OperationError;
 use libairspy_rs::Error;
 use libairspy_rs::commands::{GpioPin, GpioPort};
+use std::io;
 
 /// Visit selected pins in port and pin order. Stop at the first error
 /// so a later success cannot hide a failed read as in C's `dump_port`.
 pub fn dump_scope(
     scope: ReadScope,
-    per_pin: &mut impl FnMut(GpioPort, GpioPin) -> Result<(), Error>,
-) -> Result<(), Error> {
+    per_pin: &mut impl FnMut(GpioPort, GpioPin) -> Result<(), OperationError>,
+) -> Result<(), OperationError> {
     match scope {
         ReadScope::PortPin(port, pin) => per_pin(port, pin),
         ReadScope::Port(port) => {
@@ -33,16 +35,15 @@ pub fn dump_levels(
     scope: ReadScope,
     mut level: impl FnMut(GpioPort, GpioPin) -> Result<u8, Error>,
     mut direction: impl FnMut(GpioPort, GpioPin) -> Result<u8, Error>,
-    mut out: impl FnMut(String),
-) -> Result<(), Error> {
+    mut out: impl FnMut(String) -> io::Result<()>,
+) -> Result<(), OperationError> {
     dump_scope(scope, &mut |port, pin| {
-        let value = level(port, pin)
-            .inspect_err(|err| out(read_error("airspy_gpio_read", port, pin, err)))?;
+        let value = read_pin("airspy_gpio_read", port, pin, level(port, pin), &mut out)?;
         let dir = read_direction(port, pin, &mut direction, &mut out)?;
         out(format!(
             "gpio[{}][{:2}] -> 0x{value:02X} {dir}",
             port as u8, pin as u8
-        ));
+        ))?;
         Ok(())
     })
 }
@@ -51,11 +52,11 @@ pub fn dump_levels(
 pub fn dump_directions(
     scope: ReadScope,
     mut direction: impl FnMut(GpioPort, GpioPin) -> Result<u8, Error>,
-    mut out: impl FnMut(String),
-) -> Result<(), Error> {
+    mut out: impl FnMut(String) -> io::Result<()>,
+) -> Result<(), OperationError> {
     dump_scope(scope, &mut |port, pin| {
         let dir = read_direction(port, pin, &mut direction, &mut out)?;
-        out(format!("gpiodir[{}][{:2}] -> {dir}", port as u8, pin as u8));
+        out(format!("gpiodir[{}][{:2}] -> {dir}", port as u8, pin as u8))?;
         Ok(())
     })
 }
@@ -64,12 +65,11 @@ fn read_direction(
     port: GpioPort,
     pin: GpioPin,
     direction: &mut impl FnMut(GpioPort, GpioPin) -> Result<u8, Error>,
-    out: &mut impl FnMut(String),
-) -> Result<&'static str, Error> {
+    out: &mut impl FnMut(String) -> io::Result<()>,
+) -> Result<&'static str, OperationError> {
     // dump_port_pin in airspy_gpio.c and airspy_gpiodir.c tests value == 1.
     const DIRECTION_OUTPUT: u8 = 1;
-    let value = direction(port, pin)
-        .inspect_err(|err| out(read_error("airspy_gpiodir_read", port, pin, err)))?;
+    let value = read_pin("airspy_gpiodir_read", port, pin, direction(port, pin), out)?;
     Ok(if value == DIRECTION_OUTPUT {
         "out(1)"
     } else {
@@ -77,14 +77,25 @@ fn read_direction(
     })
 }
 
-fn read_error(operation: &str, port: GpioPort, pin: GpioPin, err: &Error) -> String {
-    format!(
+fn read_pin(
+    operation: &str,
+    port: GpioPort,
+    pin: GpioPin,
+    result: Result<u8, Error>,
+    out: &mut impl FnMut(String) -> io::Result<()>,
+) -> Result<u8, OperationError> {
+    let err = match result {
+        Ok(value) => return Ok(value),
+        Err(err) => err,
+    };
+    out(format!(
         "{operation}() failed at port {} pin {}: {} ({})",
         port as u8,
         pin as u8,
         err.name(),
         err.code()
-    )
+    ))?;
+    Err(err.into())
 }
 
 #[cfg(test)]
@@ -117,9 +128,12 @@ mod tests {
                     directions.push(pin);
                     Ok(0)
                 },
-                |line| lines.push(line),
+                |line| {
+                    lines.push(line);
+                    Ok(())
+                },
             );
-            assert!(matches!(result, Err(Error::Busy)));
+            assert!(matches!(result, Err(OperationError::Device(Error::Busy))));
             assert_eq!(directions, GPIO_PINS[..failed as usize]);
             assert_eq!(lines.len(), failed as usize + 1);
             assert_eq!(
@@ -145,10 +159,27 @@ mod tests {
             };
             let mut levels = Vec::new();
             let mut directions = Vec::new();
-            let result = dump_levels(scope, |_, _| Ok(1), direction, |line| levels.push(line));
-            assert!(matches!(result, Err(Error::NotFound)));
-            let result = dump_directions(scope, direction, |line| directions.push(line));
-            assert!(matches!(result, Err(Error::NotFound)));
+            let result = dump_levels(
+                scope,
+                |_, _| Ok(1),
+                direction,
+                |line| {
+                    levels.push(line);
+                    Ok(())
+                },
+            );
+            assert!(matches!(
+                result,
+                Err(OperationError::Device(Error::NotFound))
+            ));
+            let result = dump_directions(scope, direction, |line| {
+                directions.push(line);
+                Ok(())
+            });
+            assert!(matches!(
+                result,
+                Err(OperationError::Device(Error::NotFound))
+            ));
             for lines in [levels, directions] {
                 assert_eq!(lines.len(), failed as usize + 1);
                 assert_eq!(
@@ -195,20 +226,21 @@ mod tests {
             } else {
                 GpioMode::Directions { force: true }
             },
-            || Some(()),
+            || Ok(Some(())),
             |(), scope| {
                 if include_level {
-                    dump_levels(scope, |_, _| Ok(1), &mut direction, |_| {})
+                    dump_levels(scope, |_, _| Ok(1), &mut direction, |_| Ok(()))
                 } else {
-                    dump_directions(scope, &mut direction, |_| {})
+                    dump_directions(scope, &mut direction, |_| Ok(()))
                 }
             },
             |(), port, pin, value| {
                 writes.push((port, pin, value));
                 Ok(())
             },
-            |_| {},
-        );
+            |_| Ok(()),
+        )
+        .expect("output");
         if let Some((port, pin)) = failure {
             assert_eq!(outcome, ReplayOutcome::Failed);
             assert_eq!(writes, []);
@@ -227,12 +259,18 @@ mod tests {
     #[test]
     fn single_pin_dumps_keep_the_c_output_format() {
         let mut lines = Vec::new();
-        let scope = ReadScope::PortPin(GpioPort::Port0, GpioPin::Pin0);
-        dump_levels(scope, |_, _| Ok(1), |_, _| Ok(0), |line| lines.push(line)).expect("level");
-        dump_directions(scope, |_, _| Ok(0), |line| lines.push(line)).expect("direction");
-        let scope = ReadScope::PortPin(GpioPort::Port3, GpioPin::Pin12);
-        dump_levels(scope, |_, _| Ok(0), |_, _| Ok(1), |line| lines.push(line)).expect("level");
-        dump_directions(scope, |_, _| Ok(1), |line| lines.push(line)).expect("direction");
+        let mut record = |line| {
+            lines.push(line);
+            Ok(())
+        };
+        for (port, pin, level, direction) in [
+            (GpioPort::Port0, GpioPin::Pin0, 1, 0),
+            (GpioPort::Port3, GpioPin::Pin12, 0, 1),
+        ] {
+            let scope = ReadScope::PortPin(port, pin);
+            dump_levels(scope, |_, _| Ok(level), |_, _| Ok(direction), &mut record).expect("level");
+            dump_directions(scope, |_, _| Ok(direction), &mut record).expect("direction");
+        }
         assert_eq!(
             lines,
             [
