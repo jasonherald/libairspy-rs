@@ -95,23 +95,19 @@ fn on_transfer(
 
 fn main() {
     airspy_tools::reset_sigpipe();
-    let status = run_cli(std::env::args_os(), run).unwrap_or_else(|err| err.exit());
-    std::process::exit(status);
+    let args = Args::parse();
+    std::process::exit(run_cli(&args, run));
 }
 
-/// Finish parsing and validation before allowing any USB or output setup.
-fn run_cli(
-    argv: impl IntoIterator<Item = std::ffi::OsString>,
-    capture: impl FnOnce(&Config) -> i32,
-) -> Result<i32, clap::Error> {
-    let options = Args::try_parse_from(argv)?;
+/// Validate the parsed arguments before allowing any USB or output setup.
+fn run_cli(args: &Args, capture: impl FnOnce(&Config) -> i32) -> i32 {
     let date_time = format_wav_time(&jiff::ZonedDateTime::now());
-    let config = match build_config(&options, &date_time) {
+    let config = match build_config(args, &date_time) {
         Ok(config) => config,
         Err(message) => {
             eprintln!("{message}");
             usage();
-            return Ok(1);
+            return 1;
         }
     };
     if config.receive_wav {
@@ -120,7 +116,7 @@ fn run_cli(
     if config.verbose {
         print_verbose(&config);
     }
-    Ok(capture(&config))
+    capture(&config)
 }
 
 /// The rate table depends on the format selected on this receiver.
@@ -584,12 +580,13 @@ mod tests {
     #[test]
     fn invalid_unsigned_options_never_reach_capture_setup() {
         let mut starts = 0;
+        let mut capture = |_: &Config| {
+            starts += 1;
+            0
+        };
         let mut invoke = |flag: &str, input: &str| {
-            let args = ["airspy_rx", "-r", "-", flag, input].map(Into::into);
-            run_cli(args, |_| {
-                starts += 1;
-                0
-            })
+            Args::try_parse_from(["airspy_rx", "-r", "-", flag, input])
+                .map(|args| run_cli(&args, &mut capture))
         };
         for flag in ["-b", "-p", "-t", "-v", "-m", "-l", "-g", "-h", "-a"] {
             let err = invoke(flag, "4294967297").expect_err("32-bit overflow");
