@@ -45,6 +45,11 @@ by crates.io publishes of `libairspy-rs`.
   transfer. Both GPIO tools check all write values before opening the
   radio and exit with status 2 for an invalid value
   ([#131](https://github.com/jasonherald/libairspy-rs/issues/131)).
+- The GPIO and register tools validate every option before opening the
+  radio. A bad trailing option can no longer leave earlier writes in
+  effect. Empty commands and selectors alone skip device discovery.
+  Device failures stop later operations without undoing earlier writes
+  ([#132](https://github.com/jasonherald/libairspy-rs/issues/132)).
 
 ## [0.4.1] - 2026-12-22
 

@@ -3,8 +3,8 @@
 //! tool's format. Read failures include the port and pin.
 
 use airspy_tools::gpio_cli::{
-    GpioOp, PIN_NUM_MAX, PIN_NUM_MIN, PORT_NUM_MAX, PORT_NUM_MIN, ReplayOutcome, dump_directions,
-    gpio_command, open_from_matches, ops_from_matches, replay_ops,
+    GpioMode, PIN_NUM_MAX, PIN_NUM_MIN, PORT_NUM_MAX, PORT_NUM_MIN, dump_directions, gpio_command,
+    open_from_matches, ops_from_matches, replay_ops,
 };
 use libairspy_rs::commands::{GpioPin, GpioPort};
 use libairspy_rs::{Device, Error};
@@ -57,9 +57,8 @@ fn write_port_pin(device: &Device, port: GpioPort, pin: GpioPin, value: u8) -> R
     }
 }
 
-fn main() {
-    airspy_tools::reset_sigpipe();
-    let matches = gpio_command(
+fn command() -> clap::Command {
+    gpio_command(
         "airspy_gpiodir",
         "Read and write Airspy GPIO pin directions",
     )
@@ -69,42 +68,74 @@ fn main() {
             .action(clap::ArgAction::SetTrue)
             .help("confirm direction writes (-w) — they can damage the GPIO/MCU"),
     )
-    .get_matches();
+}
 
-    let ops = ops_from_matches(&matches);
-    // Deviation: C performs the direction write with no gate despite
-    // its own destroy-warning banner; per this project's rules a
-    // destructive operation needs explicit confirmation, so -w
-    // requires --force (reads are untouched).
-    if !matches.get_flag("force") && ops.iter().any(|op| matches!(op, GpioOp::Write(_))) {
-        println!(
-            "error: -w reconfigures GPIO direction and can damage the GPIO/MCU; re-run with --force to confirm"
-        );
-        usage();
-        std::process::exit(1);
-    }
+fn main() -> std::process::ExitCode {
+    airspy_tools::reset_sigpipe();
+    let matches = command().get_matches();
+    run(
+        &matches,
+        || open_from_matches(&matches),
+        Device::gpiodir_read,
+        write_port_pin,
+    )
+}
 
-    let Some(device) = open_from_matches(&matches) else {
-        usage();
-        std::process::exit(1);
-    };
-    let outcome = replay_ops(
-        &ops,
-        &mut |scope| {
+fn run<D>(
+    matches: &clap::ArgMatches,
+    open: impl FnOnce() -> Option<D>,
+    mut direction: impl FnMut(&D, GpioPort, GpioPin) -> Result<u8, Error>,
+    write: impl FnMut(&D, GpioPort, GpioPin, u8) -> Result<(), Error>,
+) -> std::process::ExitCode {
+    replay_ops(
+        &ops_from_matches(matches),
+        GpioMode::Directions {
+            force: matches.get_flag("force"),
+        },
+        open,
+        |device, scope| {
             dump_directions(
                 scope,
-                |port, pin| device.gpiodir_read(port, pin),
+                |port, pin| direction(device, port, pin),
                 |line| println!("{line}"),
             )
         },
-        &mut |port, pin, value| write_port_pin(&device, port, pin, value),
-        &mut |line| println!("{line}"),
-    );
+        write,
+        |line| println!("{line}"),
+    )
+    .finish(usage)
+}
 
-    if outcome != ReplayOutcome::Completed {
-        usage();
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::process::ExitCode;
+
+    #[test]
+    fn confirmed_direction_write_failure_skips_following_read() {
+        let matches = command()
+            .try_get_matches_from(["t", "--force", "-p", "0", "-n", "1", "-w", "1", "-r"])
+            .expect("parse");
+        for (result, expected) in [
+            (Ok(()), ExitCode::SUCCESS),
+            (Err(Error::NotFound), ExitCode::FAILURE),
+        ] {
+            let mut reads = Vec::new();
+            let code = run(
+                &matches,
+                || Some(()),
+                |(), port, pin| {
+                    reads.push((port, pin));
+                    Ok(1)
+                },
+                |(), _, _, _| result.clone(),
+            );
+            assert_eq!(code, expected);
+            if expected == ExitCode::SUCCESS {
+                assert_eq!(reads, [(GpioPort::Port0, GpioPin::Pin1)]);
+            } else {
+                assert_eq!(reads, []);
+            }
+        }
     }
-    // Deviation: C exits 0 even when an operation failed; a failed
-    // operation surfaces as status 1 here.
-    std::process::exit(i32::from(outcome == ReplayOutcome::Failed));
 }

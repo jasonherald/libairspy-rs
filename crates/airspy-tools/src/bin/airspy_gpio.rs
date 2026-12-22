@@ -3,7 +3,7 @@
 //! tool's format. Read failures include the port and pin.
 
 use airspy_tools::gpio_cli::{
-    PIN_NUM_MAX, PIN_NUM_MIN, PORT_NUM_MAX, PORT_NUM_MIN, ReplayOutcome, dump_levels, gpio_command,
+    GpioMode, PIN_NUM_MAX, PIN_NUM_MIN, PORT_NUM_MAX, PORT_NUM_MIN, dump_levels, gpio_command,
     open_from_matches, ops_from_matches, replay_ops,
 };
 use libairspy_rs::commands::{GpioPin, GpioPort};
@@ -51,34 +51,83 @@ fn write_port_pin(device: &Device, port: GpioPort, pin: GpioPin, value: u8) -> R
     }
 }
 
-fn main() {
+fn command() -> clap::Command {
+    gpio_command("airspy_gpio", "Read and write Airspy GPIO pins")
+}
+
+fn main() -> std::process::ExitCode {
     airspy_tools::reset_sigpipe();
-    let matches = gpio_command("airspy_gpio", "Read and write Airspy GPIO pins").get_matches();
+    let matches = command().get_matches();
+    run(
+        &matches,
+        || open_from_matches(&matches),
+        Device::gpio_read,
+        Device::gpiodir_read,
+        write_port_pin,
+    )
+}
 
-    let Some(device) = open_from_matches(&matches) else {
-        usage();
-        std::process::exit(1);
-    };
-
-    let ops = ops_from_matches(&matches);
-    let outcome = replay_ops(
-        &ops,
-        &mut |scope| {
+fn run<D, Level, Direction, Write>(
+    matches: &clap::ArgMatches,
+    open: impl FnOnce() -> Option<D>,
+    mut level: Level,
+    mut direction: Direction,
+    write: Write,
+) -> std::process::ExitCode
+where
+    Level: FnMut(&D, GpioPort, GpioPin) -> Result<u8, Error>,
+    Direction: FnMut(&D, GpioPort, GpioPin) -> Result<u8, Error>,
+    Write: FnMut(&D, GpioPort, GpioPin, u8) -> Result<(), Error>,
+{
+    replay_ops(
+        &ops_from_matches(matches),
+        GpioMode::Levels,
+        open,
+        |device, scope| {
             dump_levels(
                 scope,
-                |port, pin| device.gpio_read(port, pin),
-                |port, pin| device.gpiodir_read(port, pin),
+                |port, pin| level(device, port, pin),
+                |port, pin| direction(device, port, pin),
                 |line| println!("{line}"),
             )
         },
-        &mut |port, pin, value| write_port_pin(&device, port, pin, value),
-        &mut |line| println!("{line}"),
-    );
+        write,
+        |line| println!("{line}"),
+    )
+    .finish(usage)
+}
 
-    if outcome != ReplayOutcome::Completed {
-        usage();
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::process::ExitCode;
+
+    #[test]
+    fn failed_level_read_skips_following_write() {
+        let matches = command()
+            .try_get_matches_from(["t", "-p", "0", "-n", "1", "-r", "-w", "1"])
+            .expect("parse");
+        for (result, expected) in [
+            (Ok(1), ExitCode::SUCCESS),
+            (Err(Error::NotFound), ExitCode::FAILURE),
+        ] {
+            let mut writes = Vec::new();
+            let code = run(
+                &matches,
+                || Some(()),
+                |(), _, _| result.clone(),
+                |(), _, _| Ok(1),
+                |(), port, pin, value| {
+                    writes.push((port, pin, value));
+                    Ok(())
+                },
+            );
+            assert_eq!(code, expected);
+            if expected == ExitCode::SUCCESS {
+                assert_eq!(writes, [(GpioPort::Port0, GpioPin::Pin1, 1)]);
+            } else {
+                assert_eq!(writes, []);
+            }
+        }
     }
-    // Deviation: C exits 0 even when an operation failed; a failed
-    // operation surfaces as status 1 here.
-    std::process::exit(i32::from(outcome == ReplayOutcome::Failed));
 }

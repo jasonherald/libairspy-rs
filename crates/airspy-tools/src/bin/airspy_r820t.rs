@@ -3,10 +3,8 @@
 //! Output goes to stdout with the C tool's exact formats so the two
 //! are diffable.
 
-use airspy_tools::gpio_cli::{ReplayOutcome, open_from_matches};
-use airspy_tools::reg_cli::{
-    R820T_SPEC, RegReadScope, dump_all_registers, reg_command, reg_ops_from_matches, replay_reg_ops,
-};
+use airspy_tools::gpio_cli::open_from_matches;
+use airspy_tools::reg_cli::{R820T_SPEC, reg_command, run_reg_command};
 use libairspy_rs::{Device, Error};
 
 /// `CONF_R820T_START_REG` in `airspy_r820t.c`.
@@ -90,39 +88,75 @@ fn configure_registers(device: &Device) -> Result<(), Error> {
     Ok(())
 }
 
-fn main() {
-    airspy_tools::reset_sigpipe();
-    let matches = reg_command(
+fn command() -> clap::Command {
+    reg_command(
         "airspy_r820t",
         "Read and write the Airspy R820T tuner registers",
         false,
     )
-    .get_matches();
+}
 
-    let Some(device) = open_from_matches(&matches) else {
-        usage();
-        std::process::exit(1);
-    };
-
-    let ops = reg_ops_from_matches(&matches);
-    let outcome = replay_reg_ops(
+fn main() -> std::process::ExitCode {
+    airspy_tools::reset_sigpipe();
+    let matches = command().get_matches();
+    run_reg_command(
         R820T_SPEC,
-        &ops,
-        &mut |scope| match scope {
-            RegReadScope::All => dump_all_registers(R820T_SPEC.register_max, &mut |register| {
-                dump_register(&device, register)
-            }),
-            RegReadScope::Single(register) => dump_register(&device, register),
-        },
-        &mut |register, value| write_register(&device, register, value),
-        &mut || configure_registers(&device),
-        &mut |line| println!("{line}"),
-    );
+        &matches,
+        || open_from_matches(&matches),
+        dump_register,
+        write_register,
+        configure_registers,
+        usage,
+    )
+}
 
-    if outcome != ReplayOutcome::Completed {
-        usage();
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::process::ExitCode;
+
+    #[test]
+    fn register_dump_failure_stops_before_configuration() {
+        let matches = command()
+            .try_get_matches_from(["t", "-r", "-n", "5", "-w", "42", "-c"])
+            .expect("parse");
+        for failure in [Some(5), None] {
+            let mut reads = Vec::new();
+            let mut writes = Vec::new();
+            let mut configured = false;
+            let code = run_reg_command(
+                R820T_SPEC,
+                &matches,
+                || Some(()),
+                |(), register| {
+                    reads.push(register);
+                    if Some(register) == failure {
+                        Err(Error::NotFound)
+                    } else {
+                        Ok(())
+                    }
+                },
+                |(), register, value| {
+                    writes.push((register, value));
+                    Ok(())
+                },
+                |()| {
+                    configured = true;
+                    Ok(())
+                },
+                usage,
+            );
+            if let Some(register) = failure {
+                assert_eq!(code, ExitCode::FAILURE);
+                assert_eq!(reads, (0..=register).collect::<Vec<_>>());
+                assert_eq!(writes, []);
+                assert!(!configured);
+            } else {
+                assert_eq!(code, ExitCode::SUCCESS);
+                assert_eq!(reads, (0..=R820T_SPEC.register_max).collect::<Vec<_>>());
+                assert_eq!(writes, [(5, 42)]);
+                assert!(configured);
+            }
+        }
     }
-    // Deviation: C exits 0 even when an operation failed; a failed
-    // operation surfaces as status 1 here.
-    std::process::exit(i32::from(outcome == ReplayOutcome::Failed));
 }

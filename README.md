@@ -286,7 +286,18 @@ groups before opening the radio or output. Omit `-n` to stream the
 original bytes unchanged. For other sample counts, use unpacked RAW
 (`-t 5 -p 0`) or a converted sample type.
 
-## GPIO reads and writes
+## GPIO and register commands
+
+`airspy_gpio`, `airspy_gpiodir`, `airspy_r820t` and `airspy_si5351c`
+validate the entire command before opening the radio. For example,
+`airspy_r820t -c -n 32` rejects register 32 without writing the default
+configuration. Empty commands show usage. Valid port, pin or register
+selections alone exit quietly. Neither case opens the radio.
+
+Operations run in command-line order. Each uses the selections in effect
+at that point. A GPIO write needs both `-p` and `-n`, and a register write
+needs `-n`. A device failure stops the command with status 1. Earlier
+writes remain in effect, including any completed part of `airspy_r820t -c`.
 
 `airspy_gpio -r` reads levels and directions. `airspy_gpiodir -r` reads
 directions alone. To select one port, use `-p 2 -r`. Add a pin number
@@ -294,9 +305,8 @@ to read a single pin, for example `-p 2 -n 16 -r`.
 
 Both commands stop at the first failed read, report the port and pin
 on stdout, and exit with status 1. Earlier complete rows remain in the
-output. Check the exit status before using a dump. Later operations on
-the same command line are skipped, including writes. Earlier writes
-are never rolled back.
+output. For compatibility with the C tools, a device error also prints
+the legacy `argument error` line. Check the exit status before using a dump.
 
 Both GPIO tools check every `-w` or `--write` value before opening the
 radio. Use 0 for low and 1 for high with `airspy_gpio`. With
