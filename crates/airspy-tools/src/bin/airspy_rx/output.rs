@@ -14,9 +14,15 @@ const MAX_CAPTURE_SYMLINKS: usize = 40;
 
 enum Output {
     Existing(File),
-    New(PathBuf),
+    New(NewRecording),
     Streaming(BufWriter<File>),
     Failed,
+}
+
+struct NewRecording {
+    #[cfg(unix)]
+    directory: Option<File>,
+    path: PathBuf,
 }
 
 pub(super) fn open(name: &str) -> io::Result<impl Write + Send + 'static> {
@@ -60,7 +66,7 @@ fn check_destination(path: &Path, writer_uid: u32) -> io::Result<std::fs::Metada
     Ok(entry)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 fn verify_opened(checked: &std::fs::Metadata, opened: &std::fs::Metadata) -> io::Result<()> {
     use std::os::unix::fs::MetadataExt;
     if checked.dev() != opened.dev()
@@ -109,19 +115,76 @@ fn prepare_new(mut path: PathBuf) -> io::Result<Output> {
     // Check directory access before RX. Close and remove the probe now.
     // The recording itself requires neither rename nor hard-link support.
     let parent = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
+    let parent = if parent.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        parent
+    };
+    #[cfg(unix)]
+    let directory = open_directory(parent)?;
     NamedTempFile::new_in(parent)?.close()?;
-    Ok(Output::New(path))
+    #[cfg(unix)]
+    if let Some(handle) = &directory {
+        verify_opened(&parent.metadata()?, &handle.metadata()?)?;
+    }
+    Ok(Output::New(NewRecording {
+        #[cfg(unix)]
+        directory,
+        path,
+    }))
 }
 
-fn create_recording(path: &Path) -> io::Result<File> {
-    let mut options = File::options();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
+#[cfg(unix)]
+fn open_directory(parent: &Path) -> io::Result<Option<File>> {
+    use rustix::fs::{Mode, OFlags, open};
+    use rustix::io::Errno;
+    const DIRECTORY: OFlags = OFlags::DIRECTORY.union(OFlags::CLOEXEC);
+    // Prefer a path or search handle so a writable destination does
+    // not also have to allow directory listings.
+    let flags = DIRECTORY;
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "emscripten"))]
+    let flags = flags | OFlags::PATH;
+    #[cfg(any(
+        target_vendor = "apple",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "aix",
+        target_os = "solaris",
+        target_os = "illumos",
+    ))]
+    let flags = flags | OFlags::from_bits_retain(libc::O_SEARCH.cast_unsigned());
+    // An older kernel may lack a search flag exposed by the build SDK.
+    let handle = match open(parent, flags, Mode::empty()) {
+        Err(Errno::INVAL | Errno::NOTSUP) if flags != DIRECTORY => {
+            open(parent, DIRECTORY, Mode::empty())
+        }
+        result => result,
+    };
+    match handle {
+        Ok(handle) => Ok(Some(File::from(handle))),
+        // If the handle would require listing permission, the caller
+        // still probes file creation before starting the receiver.
+        Err(Errno::ACCESS) => Ok(None),
+        Err(err) => Err(err.into()),
     }
-    // Never follow a link or overwrite an entry created during startup.
-    options.write(true).create_new(true).open(path)
+}
+
+impl NewRecording {
+    // Create only the final component relative to the directory checked
+    // before RX. A rename during settling cannot redirect the samples.
+    fn create(self) -> io::Result<File> {
+        #[cfg(unix)]
+        if let Some(directory) = self.directory {
+            use rustix::fs::{Mode, OFlags, openat};
+            // Match File::create and fopen("wb") in airspy_rx.c. The OS
+            // applies the caller's umask and directory defaults.
+            const FILE_MODE: Mode = Mode::from_raw_mode(0o666);
+            let name = self.path.file_name().ok_or(io::ErrorKind::InvalidInput)?;
+            let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC;
+            return Ok(File::from(openat(directory, name, flags, FILE_MODE)?));
+        }
+        File::options().write(true).create_new(true).open(self.path)
+    }
 }
 
 impl Output {
@@ -147,7 +210,7 @@ impl Write for Output {
                 file.set_len(0)?;
                 file
             }
-            Self::New(path) => create_recording(&path)?,
+            Self::New(recording) => recording.create()?,
             Self::Failed | Self::Streaming(_) => {
                 return Err(io::Error::other("capture output failed"));
             }
@@ -244,6 +307,78 @@ mod tests {
         output.write_all(b"second").expect("continue");
         output.flush().expect("flush");
         assert_eq!(fs::read(&path).expect("recording"), b"firstsecond");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn path_only_creation_also_protects_a_competing_file() {
+        let dir = tempfile::tempdir().expect("capture directory");
+        let path = dir.path().join("samples");
+        let new = || super::NewRecording {
+            directory: None,
+            path: path.clone(),
+        };
+        new().create().expect("exclusive create");
+        fs::write(&path, b"first").expect("first writer");
+        assert_eq!(
+            new().create().expect_err("collision").kind(),
+            std::io::ErrorKind::AlreadyExists
+        );
+        assert_eq!(fs::read(&path).expect("original"), b"first");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn writable_searchable_directory_does_not_need_listing_access() {
+        use std::os::unix::fs::PermissionsExt;
+        const OWNER_WRITE_SEARCH: u32 = 0o300;
+        const OWNER_FULL_ACCESS: u32 = 0o700;
+        let dir = tempfile::tempdir().expect("capture directory");
+        let path = dir.path().join("samples");
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(OWNER_WRITE_SEARCH))
+            .expect("write and search");
+        let result = super::open(path.to_str().expect("fixture path"))
+            .and_then(|mut output| output.write_all(b"data"));
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(OWNER_FULL_ACCESS))
+            .expect("restore listing");
+        result.expect("capture without listing");
+        assert_eq!(fs::read(path).expect("capture"), b"data");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn new_file_uses_the_same_permissions_as_an_ordinary_recording() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().expect("capture directory");
+        let ordinary = dir.path().join("ordinary");
+        let path = dir.path().join("samples");
+        fs::File::create(&ordinary).expect("ordinary file");
+        let mut output = super::open(path.to_str().expect("fixture path")).expect("open");
+        output.write_all(b"data").expect("create");
+        assert_eq!(
+            path.metadata().expect("samples").permissions().mode(),
+            ordinary.metadata().expect("ordinary").permissions().mode()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rotating_the_directory_before_samples_cannot_redirect_a_recording() {
+        let dir = tempfile::tempdir().expect("capture directory");
+        let active = dir.path().join("active");
+        let saved = dir.path().join("saved");
+        let path = active.join("samples");
+        fs::create_dir(&active).expect("original directory");
+        let mut output = super::open(path.to_str().expect("fixture path")).expect("open");
+        fs::rename(&active, &saved).expect("rotate directory");
+        fs::create_dir(&active).expect("replacement directory");
+        output.write_all(b"data").expect("create");
+        output.flush().expect("flush");
+        assert!(!path.exists());
+        assert_eq!(
+            fs::read(saved.join("samples")).expect("original directory"),
+            b"data"
+        );
     }
 
     #[test]
