@@ -286,6 +286,18 @@ groups before opening the radio or output. Omit `-n` to stream the
 original bytes unchanged. For other sample counts, use unpacked RAW
 (`-t 5 -p 0`) or a converted sample type.
 
+## GPIO reads
+
+`airspy_gpio -r` reads levels and directions. `airspy_gpiodir -r` reads
+directions alone. To select one port, use `-p 2 -r`. Add a pin number
+to read a single pin, for example `-p 2 -n 16 -r`.
+
+Both commands stop at the first failed read, report the port and pin
+on stdout, and exit with status 1. Earlier complete rows remain in the
+output. Check the exit status before using a dump. Later operations on
+the same command line are skipped, including writes. Earlier writes
+are never rolled back.
+
 ## Selecting a radio for firmware or calibration
 
 Both `airspy_spiflash` and `airspy_calibrate` accept `-s` or `--serial`.

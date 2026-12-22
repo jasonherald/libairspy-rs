@@ -36,6 +36,10 @@ by crates.io publishes of `libairspy-rs`.
   deletion. Setup checks directory access without creating a temporary
   file. The first settled write still creates the recording exclusively
   ([#171](https://github.com/jasonherald/libairspy-rs/issues/171)).
+- `airspy_gpio` and `airspy_gpiodir` stop at the first failed read,
+  report the port and pin, and exit with status 1. A later successful
+  read can no longer hide the failure or allow a queued write to run
+  ([#130](https://github.com/jasonherald/libairspy-rs/issues/130)).
 
 ## [0.4.1] - 2026-12-22
 
