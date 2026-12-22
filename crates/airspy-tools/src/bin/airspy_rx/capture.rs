@@ -8,6 +8,7 @@ use std::time::Instant;
 
 use airspy_tools::rx_diagnostic;
 use airspy_tools::wav::WAV_MAX_DATA_BYTES;
+use libairspy_rs::stream::MAX_RX_BACKLOG_BLOCKS;
 use libairspy_rs::{Device, Error};
 
 use super::{
@@ -19,6 +20,11 @@ use super::{
 /// R2 the first transfer can include ADC startup and tuner calibration.
 /// Use the selected rate and delivered frames, independent of host timing.
 const SETTLING_INTERVALS_PER_SECOND: u32 = 100;
+
+/// Bias is enabled with RX running. Allow one additional transfer for
+/// the firmware's 32 KiB ADC buffer (`airspy_m4/adchs.h`), smaller than
+/// either a packed or unpacked host transfer.
+const BIAS_DRAIN_BLOCKS: usize = MAX_RX_BACKLOG_BLOCKS + 1;
 
 pub(super) trait Radio {
     fn start(
@@ -87,11 +93,19 @@ impl<R: Radio> Session<R> {
 
         let (sample_type, packing) = (config.sample_type, config.packing);
         let accepting = Arc::clone(&self.accepting);
+        let mut backlog = if config.biast { BIAS_DRAIN_BLOCKS } else { 0 };
         self.radio
             .start(move |transfer| {
-                // Setup callbacks do not count toward the settling interval.
-                !accepting.load(Ordering::Acquire)
-                    || on_transfer(&shared, started, sample_type, packing, &transfer)
+                if !accepting.load(Ordering::Acquire) {
+                    return true;
+                }
+                // Even the last sample acquired before bias ON must clear
+                // the pipeline before any frames count toward settling.
+                if backlog > 0 {
+                    backlog -= 1;
+                    return true;
+                }
+                on_transfer(&shared, started, sample_type, packing, &transfer)
             })
             .map_err(|err| SetupError::Command("airspy_start_rx()", err))?;
 

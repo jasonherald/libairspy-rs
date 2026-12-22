@@ -1,6 +1,7 @@
 use std::io::{self, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use airspy_tools::wav::WAV_HEADER_LEN;
 use libairspy_rs::{Error, Samples, commands::SampleType};
@@ -97,7 +98,8 @@ const SETTLED_IQ: [i16; 2] = [41, -42];
 
 struct FakeRadio<'a> {
     script: &'a Script,
-    deliver: Option<Box<dyn FnOnce() -> bool>>,
+    deliver: Option<Box<dyn FnOnce(bool) -> bool>>,
+    powered: bool,
     checked_ready: bool,
 }
 
@@ -114,6 +116,7 @@ impl<'a> FakeRadio<'a> {
         Self {
             script,
             deliver: None,
+            powered: false,
             checked_ready: false,
         }
     }
@@ -127,11 +130,20 @@ impl Radio for FakeRadio<'_> {
         if !self.script.step(Start) {
             return Err(Error::Other);
         }
-        // An early callback and two blocks queued at startup but delivered
-        // after the callback gate opens. Only the final IQ pair is settled.
+        // An early callback, a full backlog from before bias ON, and two
+        // blocks spanning the settling interval. Only the last IQ is valid.
         assert!(callback(block(&vec![11; QUEUED_FRAMES * 2])));
+        let before_power = vec![17; QUEUED_FRAMES * 2];
         let queued = [vec![22; QUEUED_FRAMES * 2], vec![33; QUEUED_FRAMES * 2]];
-        self.deliver = Some(Box::new(move || {
+        self.deliver = Some(Box::new(move |powered| {
+            if powered {
+                // The last block includes the tail of the device buffer.
+                for _ in 0..=libairspy_rs::stream::MAX_RX_BACKLOG_BLOCKS {
+                    if !callback(block(&before_power)) {
+                        return false;
+                    }
+                }
+            }
             for samples in &queued {
                 if !callback(block(samples)) {
                     return false;
@@ -147,6 +159,7 @@ impl Radio for FakeRadio<'_> {
     }
 
     fn bias(&mut self, enabled: bool) -> Result<(), Error> {
+        self.powered = enabled;
         self.script
             .step(if enabled { On } else { Off })
             .then_some(())
@@ -162,7 +175,7 @@ impl Radio for FakeRadio<'_> {
             && !self.script.interrupted.load(Ordering::SeqCst)
             && let Some(deliver) = self.deliver.take()
         {
-            return deliver();
+            return deliver(self.powered);
         }
         false
     }
@@ -254,6 +267,18 @@ fn one_frame_wav_contains_only_settled_iq_after_queued_blocks() {
 
 #[test]
 fn packed_raw_settling_counts_adc_frames_before_rates_and_byte_limits() {
+    check_packed_raw_settling(Instant::now());
+}
+
+#[test]
+fn delayed_callbacks_cannot_bypass_settling() {
+    let started = Instant::now()
+        .checked_sub(Duration::from_secs(1))
+        .expect("earlier start");
+    check_packed_raw_settling(started);
+}
+
+fn check_packed_raw_settling(started: Instant) {
     let config = capture_config(&["-t", "5", "-p", "1", "-n", "8"]);
     let script = Script::default();
     // The selected output rate, not the requested index, determines the
@@ -261,7 +286,6 @@ fn packed_raw_settling_counts_adc_frames_before_rates_and_byte_limits() {
     let output =
         super::prepare_output(&config, Box::new(script.clone()), 1_000_001).expect("open output");
     let shared = Mutex::new(output);
-    let started = std::time::Instant::now();
     let deliver = |bytes: &[u8]| {
         crate::on_transfer(
             &shared,

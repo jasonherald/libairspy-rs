@@ -52,7 +52,10 @@ by crates.io publishes of `libairspy-rs`.
 
 - `airspy_rx` tunes in standby before queuing sample transfers. After
   setup it discards at least 10 ms of samples in whole blocks before
-  writing data or counting toward `-n`. A failed tune leaves an empty
+  writing data or counting toward `-n`. With `-b 1` it first skips 33
+  blocks to drain samples queued before power was enabled. The new
+  `stream::MAX_RX_BACKLOG_BLOCKS` constant bounds the host backlog.
+  A failed tune leaves an empty
   capture with a finalized header in WAV mode
   ([#109](https://github.com/jasonherald/libairspy-rs/issues/109)).
 

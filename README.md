@@ -124,11 +124,19 @@ stream. The firmware [saves the frequency](https://github.com/airspy/airspyone_f
 and [restores it after calibration](https://github.com/airspy/airspyone_firmware/blob/v1.0.0-rc10-6/common/r820t.c#L685-L710).
 If tuning fails, the tool never starts RX or enables bias.
 
-The tool ignores callbacks during setup. Once setup succeeds, it discards
-whole blocks covering at least 10 ms at the selected output rate. This
-includes the block that crosses the cutoff, even if delivery was delayed.
+The tool ignores callbacks during setup. With `-b 1`, RX is already
+running when bias turns on. The tool first drains up to a full pipeline
+of old samples by skipping 33 blocks after the ON command succeeds.
+That covers 32 host transfers and one more for the
+[receiver buffer](https://github.com/airspy/airspyone_firmware/blob/v1.0.0-rc10-6/airspy_m4/adchs.h#L41-L48).
+This adds about 0.16 to 0.87 seconds at the two standard R2 rates,
+depending on packing. The default `-b 0` skips this extra drain.
+
+With either bias setting, the tool then discards whole blocks covering
+at least 10 ms at the selected output rate. This includes the block
+that crosses the cutoff, even if delivery was delayed.
 Only subsequent blocks contribute to `-n`, rate statistics and WAV data.
-At 10 MSPS IQ this discards two unpacked blocks or three packed blocks.
+At 10 MSPS IQ the settling interval uses two unpacked or three packed blocks.
 The interval covers the startup transient measured on an R2 with rc10-6.
 External equipment powered by the bias tee may need more time.
 
