@@ -286,7 +286,7 @@ groups before opening the radio or output. Omit `-n` to stream the
 original bytes unchanged. For other sample counts, use unpacked RAW
 (`-t 5 -p 0`) or a converted sample type.
 
-## GPIO reads
+## GPIO reads and writes
 
 `airspy_gpio -r` reads levels and directions. `airspy_gpiodir -r` reads
 directions alone. To select one port, use `-p 2 -r`. Add a pin number
@@ -297,6 +297,16 @@ on stdout, and exit with status 1. Earlier complete rows remain in the
 output. Check the exit status before using a dump. Later operations on
 the same command line are skipped, including writes. Earlier writes
 are never rolled back.
+
+Both GPIO tools check every `-w` or `--write` value before opening the
+radio. Use 0 for low and 1 for high with `airspy_gpio`. With
+`airspy_gpiodir`, 0 selects input and 1 selects output. Direction
+writes also require `--force`. Any other value is an argument error
+(exit status 2), even if an earlier write has a valid value.
+
+`Device::gpio_write` and `Device::gpiodir_write` return
+`Error::InvalidParam` for values above 1 without issuing a USB request.
+The R820T and Si5351C register tools still accept values from 0 to 255.
 
 ## Selecting a radio for firmware or calibration
 

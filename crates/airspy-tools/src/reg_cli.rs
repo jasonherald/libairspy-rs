@@ -428,6 +428,20 @@ mod tests {
     }
 
     #[test]
+    fn register_writes_still_accept_the_full_byte_range() {
+        for spec in [R820T_SPEC, SI5351C_SPEC] {
+            for value in u8::MIN..=u8::MAX {
+                let (outcome, log, _) = run(
+                    spec,
+                    &[RegOp::Register("5".into()), RegOp::Write(value.to_string())],
+                );
+                assert_eq!(outcome, ReplayOutcome::Completed);
+                assert_eq!(log, [format!("write 5 {value}")]);
+            }
+        }
+    }
+
+    #[test]
     fn r820t_register_range_error_prints_c_message() {
         // airspy_r820t.c case 'n': out-of-range prints the message,
         // sets result = OTHER, and the loop breaks.
