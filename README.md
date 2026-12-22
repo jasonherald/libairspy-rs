@@ -222,6 +222,13 @@ The tools reject malformed or overflowing values before opening a radio.
 In particular, `airspy_rx -b 4294967297` is an error. Use `-b 1` only
 when you intend to enable bias power.
 
+On the development branch, `airspy_rx -n` reports the maximum sample
+count for the selected output format if the requested number of bytes
+exceeds `u64::MAX`. The default 16-bit IQ format uses four bytes per
+pair. WAV mode checks the requested length before applying its smaller
+file size cap. Omit `-n` for unlimited samples, subject to that cap.
+An explicit `-n 0` requests zero sample bytes.
+
 ## Selecting a radio for firmware or calibration
 
 Both `airspy_spiflash` and `airspy_calibrate` accept `-s` or `--serial`.

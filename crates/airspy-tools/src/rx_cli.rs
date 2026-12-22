@@ -11,8 +11,7 @@ use crate::parse_u64;
 use crate::rx::{
     BIAST_MAX, DEFAULT_FREQ_HZ, DEFAULT_LNA_GAIN, DEFAULT_MIXER_GAIN, DEFAULT_VGA_IF_GAIN,
     FREQ_HZ_MAX, FREQ_HZ_MIN, FREQ_ONE_MHZ, LINEARITY_GAIN_MAX, LNA_GAIN_MAX, MIXER_GAIN_MAX,
-    SAMPLES_TO_XFER_MAX, SENSITIVITY_GAIN_MAX, VGA_GAIN_MAX, bytes_to_xfer, parse_freq_mhz,
-    parse_u32,
+    SENSITIVITY_GAIN_MAX, VGA_GAIN_MAX, bytes_to_xfer, parse_freq_mhz, parse_u32,
 };
 use crate::wav::{WavParams, wav_filename};
 
@@ -196,7 +195,7 @@ pub struct Config {
     pub limit_num_samples: bool,
     /// The `-n` sample count.
     pub samples_to_xfer: u64,
-    /// The `-n` limit converted to output bytes.
+    /// The validated `-n` limit in output bytes, before the WAV cap.
     pub bytes_to_xfer: u64,
     /// `-d`.
     pub verbose: bool,
@@ -292,8 +291,9 @@ fn validate_ranges(args: &Args) -> Result<(u32, u32, u32, u32), String> {
     Ok((biast_val, vga_gain, mixer_gain, lna_gain))
 }
 
-/// Every post-getopt validation from `airspy_rx.c` `main()`, in C's order
-/// and with C's stderr messages. `date_time` is the pre-formatted
+/// Validate capture options before USB or file setup. Unlike the fixed
+/// sample limit in `airspy_rx.c`, the `-n` limit depends on the validated
+/// output format and packing. `date_time` is the pre-formatted
 /// `%Y%m%d_%H%M%S` local time for the `-w` automatic filename.
 ///
 /// Deviation: C's `-b` case sets the *`serial_number`* flag instead of
@@ -304,14 +304,6 @@ pub fn build_config(args: &Args, date_time: &str) -> Result<Config, String> {
         None => Some(SampleType::Int16Iq),
         Some(v) => sample_type_from_u32(v),
     };
-    let samples_to_xfer = args.num_samples.unwrap_or(0);
-    if samples_to_xfer >= SAMPLES_TO_XFER_MAX {
-        return Err(format!(
-            "argument error: num_samples must be less than {SAMPLES_TO_XFER_MAX}/{}Mio",
-            SAMPLES_TO_XFER_MAX / u64::from(FREQ_ONE_MHZ)
-        ));
-    }
-
     let freq_hz = resolve_freq(args)?;
     let path = resolve_capture_path(args, sample_type, freq_hz, date_time)?;
     if let Some(p) = args.packing
@@ -325,7 +317,8 @@ pub fn build_config(args: &Args, date_time: &str) -> Result<Config, String> {
     let (biast_val, vga_gain, mixer_gain, lna_gain) = validate_ranges(args)?;
     let packing = args.packing == Some(1);
     let wav_params = WavParams::for_sample_type(sample_type);
-    let bytes = bytes_to_xfer(samples_to_xfer, &wav_params, sample_type, packing);
+    let samples_to_xfer = args.num_samples.unwrap_or(0);
+    let bytes = bytes_to_xfer(samples_to_xfer, sample_type, packing)?;
 
     Ok(Config {
         path,
@@ -566,17 +559,61 @@ mod tests {
     }
 
     #[test]
-    fn num_samples_limit_computes_byte_budget() {
-        // int16 IQ: 16 bits * 2 channels / 8 = 4 bytes per sample.
-        let config =
-            build_config(&parse(&["-r", "f", "-n", "1000"]), "20260101_000000").expect("config");
-        assert!(config.limit_num_samples);
-        assert_eq!(config.bytes_to_xfer, 4000);
-        let err = build_config(
-            &parse(&["-r", "f", "-n", "0x8000000000000000"]),
-            "20260101_000000",
-        )
-        .expect_err("max");
-        assert!(err.contains("num_samples must be less than"));
+    fn default_iq_budget_survives_the_first_bit_count_overflow() {
+        let args = parse(&["-r", "-", "-n", "576460752303423488"]);
+        let config = build_config(&args, "").expect("2^59 IQ pairs fit in bytes");
+        assert_eq!(config.bytes_to_xfer, 1_u64 << 61);
+    }
+
+    fn config_for_count(format: &str, packing: &str, count: u64) -> Result<Config, String> {
+        let count = count.to_string();
+        let args = parse(&["-r", "-", "-t", format, "-p", packing, "-n", &count]);
+        build_config(&args, "")
+    }
+
+    #[test]
+    fn sample_count_boundaries_for_every_output_format() {
+        // Output bits per frame for each -t. Packing only changes RAW.
+        for (format, unpacked_bits) in [
+            ("0", 64_u64),
+            ("1", 32),
+            ("2", 32),
+            ("3", 16),
+            ("4", 16),
+            ("5", 16),
+        ] {
+            for packing in ["0", "1"] {
+                let packed_raw = format == "5" && packing == "1";
+                let bits = if packed_raw { 12 } else { unpacked_bits };
+                let first_bit_overflow = u64::MAX / bits + 1;
+                let max = if packed_raw {
+                    // Two packed samples take three bytes. u64::MAX is
+                    // divisible by three, so the final pair fits exactly.
+                    u64::MAX / 3 * 2
+                } else {
+                    u64::MAX / (bits / 8)
+                };
+                for count in [0, 1000, first_bit_overflow - 1, first_bit_overflow, max] {
+                    let expected = if packed_raw {
+                        count + count / 2
+                    } else {
+                        count * (bits / 8)
+                    };
+                    let capture =
+                        config_for_count(format, packing, count).expect("representable byte count");
+                    assert!(capture.limit_num_samples);
+                    assert_eq!(
+                        capture.bytes_to_xfer, expected,
+                        "-t {format} -p {packing} -n {count}"
+                    );
+                }
+                let error = config_for_count(format, packing, max + 1)
+                    .expect_err("unrepresentable byte count");
+                assert!(
+                    error.contains(&format!("num_samples must be at most {max}")),
+                    "{error}"
+                );
+            }
+        }
     }
 }

@@ -82,7 +82,12 @@ fn cancelling_before_samples_does_not_publish_an_empty_file() {
 
 #[test]
 fn settled_data_replaces_old_bytes_and_survives_incomplete_rx_and_stop_errors() {
-    for (failures, count, status) in [(&[][..], "1", 0), (&[], "2", 1), (&[Stop], "1", 1)] {
+    for (failures, count, status) in [
+        (&[][..], "1", 0),
+        (&[], "2", 1),
+        (&[], super::FIRST_IQ_BIT_OVERFLOW, 1),
+        (&[Stop], "1", 1),
+    ] {
         let dir = tempfile::tempdir().expect("capture directory");
         let path = dir.path().join("samples");
         fs::write(&path, ORIGINAL).expect("original");

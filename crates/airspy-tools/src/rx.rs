@@ -36,8 +36,6 @@ pub const LINEARITY_GAIN_MAX: u32 = 21;
 pub const SENSITIVITY_GAIN_MAX: u32 = 21;
 /// `BIAST_MAX` in `airspy_rx.c`.
 pub const BIAST_MAX: u32 = 1;
-/// `SAMPLES_TO_XFER_MAX_U64` in `airspy_rx.c`.
-pub const SAMPLES_TO_XFER_MAX: u64 = 0x8000_0000_0000_0000;
 /// `FD_BUFFER_SIZE` in `airspy_rx.c` — the `setvbuf` output buffer.
 pub const FD_BUFFER_SIZE: usize = 16 * 1024;
 
@@ -208,30 +206,34 @@ pub fn parse_freq_mhz(s: &str) -> u32 {
     }
 }
 
-/// `bytes_to_xfer = samples_to_xfer * wav_nb_bits_per_sample *
-/// wav_nb_channels / 8` in `airspy_rx.c` `main()`.
+/// Compute the uncapped `-n` byte count from the output format.
 ///
-/// Deviation: C uses the RAW 12-bit figure whether or not packing is
-/// enabled, so unpacked RAW captures (16-bit words on the wire) stop
-/// at 75% of the requested samples; the unpacked case uses 16 bits
-/// here.
+/// The formula in `airspy_rx.c` uses 12 bits even for unpacked RAW.
+/// Count the full 16-bit words in that mode. For packed RAW retain
+/// the existing whole-byte floor.
+///
+/// # Errors
+///
+/// Returns the format-specific sample limit if the byte count exceeds
+/// `u64::MAX`. Validate the request before applying any WAV size cap.
 pub fn bytes_to_xfer(
     samples_to_xfer: u64,
-    params: &WavParams,
     sample_type: SampleType,
     packing: bool,
-) -> u64 {
-    let bits = if sample_type == SampleType::Raw && !packing {
-        16
+) -> Result<u64, String> {
+    let params = WavParams::for_sample_type(sample_type);
+    let bits_per_frame = if sample_type == SampleType::Raw && !packing {
+        u128::from(u16::BITS)
     } else {
-        u64::from(params.bits_per_sample)
+        u128::from(params.bits_per_sample) * u128::from(params.channels)
     };
-    // C's intermediate bit count can wrap even for a valid sample
-    // count. Checked byte-budget arithmetic is tracked in #110.
-    samples_to_xfer
-        .wrapping_mul(bits)
-        .wrapping_mul(u64::from(params.channels))
-        / 8
+    // A u64 frame count times at most 64 bits fits in u128. Narrow
+    // only after division, since the bit count can exceed u64 first.
+    let bits = u128::from(samples_to_xfer) * bits_per_frame;
+    u64::try_from(bits / u128::from(u8::BITS)).map_err(|_| {
+        let max = u128::from(u64::MAX) * u128::from(u8::BITS) / bits_per_frame;
+        format!("argument error: num_samples must be at most {max} for this output format")
+    })
 }
 
 /// The streaming-rate bookkeeping from `rx_callback` in `airspy_rx.c`:
@@ -390,7 +392,6 @@ mod tests {
         assert_eq!(LINEARITY_GAIN_MAX, 21);
         assert_eq!(SENSITIVITY_GAIN_MAX, 21);
         assert_eq!(BIAST_MAX, 1);
-        assert_eq!(SAMPLES_TO_XFER_MAX, 0x8000_0000_0000_0000);
         assert_eq!(FD_BUFFER_SIZE, 16 * 1024);
     }
 
@@ -447,27 +448,10 @@ mod tests {
     }
 
     #[test]
-    fn bytes_to_xfer_matches_c_formula_with_raw_fix() {
-        // C: bytes_to_xfer = samples * bits * channels / 8. For RAW
-        // that always uses 12 bits — correct when packing is on,
-        // wrong (unpacked words are 16-bit) when off; deviation: the
-        // unpacked case uses 16 bits.
-        let iq16 = WavParams::for_sample_type(SampleType::Int16Iq);
-        assert_eq!(bytes_to_xfer(1000, &iq16, SampleType::Int16Iq, false), 4000);
-        let fiq = WavParams::for_sample_type(SampleType::Float32Iq);
-        assert_eq!(
-            bytes_to_xfer(1000, &fiq, SampleType::Float32Iq, false),
-            8000
-        );
-        let raw = WavParams::for_sample_type(SampleType::Raw);
-        assert_eq!(bytes_to_xfer(1000, &raw, SampleType::Raw, true), 1500);
-        assert_eq!(bytes_to_xfer(1000, &raw, SampleType::Raw, false), 2000);
-        // Values at/above SAMPLES_TO_XFER_MAX wrap like C's unsigned
-        // arithmetic; the caller rejects them right after computing.
-        assert_eq!(
-            bytes_to_xfer(SAMPLES_TO_XFER_MAX, &iq16, SampleType::Int16Iq, false),
-            0
-        );
+    fn raw_size_uses_wire_width_and_preserves_the_packed_byte_floor() {
+        assert_eq!(bytes_to_xfer(1000, SampleType::Raw, false), Ok(2000));
+        assert_eq!(bytes_to_xfer(1000, SampleType::Raw, true), Ok(1500));
+        assert_eq!(bytes_to_xfer(3, SampleType::Raw, true), Ok(4));
     }
 
     #[test]

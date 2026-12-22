@@ -499,6 +499,29 @@ mod tests {
         assert_eq!(starts, 1);
     }
 
+    #[test]
+    fn capture_setup_checks_the_full_byte_count_even_in_wav_mode() {
+        // 2^62 default IQ pairs would require 2^64 bytes.
+        let max = u64::MAX / 4;
+        for output in [&["-r", "capture.bin"][..], &["-w"]] {
+            for (count, expected_bytes) in [(max, Some(max * 4)), (max + 1, None)] {
+                let args = Args::try_parse_from(
+                    ["airspy_rx", "-n", &count.to_string()]
+                        .into_iter()
+                        .chain(output.iter().copied()),
+                )
+                .expect("valid sample count syntax");
+                let mut started_with = None;
+                let status = run_cli(&args, |config| {
+                    started_with = Some(config.bytes_to_xfer);
+                    0
+                });
+                assert_eq!(status, i32::from(expected_bytes.is_none()));
+                assert_eq!(started_with, expected_bytes);
+            }
+        }
+    }
+
     pub(super) fn capture_config(options: &[&str]) -> Config {
         let args = Args::try_parse_from(
             ["airspy_rx", "-r", "-"]

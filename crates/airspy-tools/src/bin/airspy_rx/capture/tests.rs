@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use airspy_tools::wav::WAV_HEADER_LEN;
+use airspy_tools::wav::{WAV_HEADER_LEN, WAV_MAX_DATA_BYTES};
 use libairspy_rs::{Error, Samples, commands::SampleType};
 
 use super::{Radio, Session, Transfer, record};
@@ -15,6 +15,9 @@ mod named;
 
 // Simulated output rate shared by the fake radio and WAV assertions.
 const FIXTURE_RATE_HZ: u32 = 6_000_000;
+
+// At 32 bits per IQ pair, 2^59 pairs overflow a u64 bit counter (#110).
+const FIRST_IQ_BIT_OVERFLOW: &str = "576460752303423488";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Step {
@@ -192,6 +195,17 @@ impl Radio for FakeRadio<'_> {
 
     fn stop(&mut self) -> Result<(), Error> {
         self.script.step(Stop).then_some(()).ok_or(Error::Other)
+    }
+}
+
+#[test]
+fn wav_cap_applies_to_the_validated_byte_count() {
+    for (count, bytes) in [("0", 0), ("1", 4), (FIRST_IQ_BIT_OVERFLOW, 1_u64 << 61)] {
+        let config = capture_config(&["-w", "-n", count]);
+        assert_eq!(config.bytes_to_xfer, bytes);
+        let output = super::prepare_output(&config, Box::new(io::sink()), FIXTURE_RATE_HZ)
+            .expect("prepare WAV");
+        assert_eq!(output.remaining, Some(bytes.min(WAV_MAX_DATA_BYTES)));
     }
 }
 
