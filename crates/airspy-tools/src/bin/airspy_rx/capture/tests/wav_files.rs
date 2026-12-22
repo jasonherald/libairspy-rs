@@ -5,7 +5,7 @@ use std::io::{self, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::sync::Mutex;
 
-use super::super::prepare_output;
+use super::super::{prepare_output, validate_output_rate};
 use super::Step::{Handler, Off, Open, Stop};
 use super::{
     FIXTURE_RATE_HZ, FakeRadio, SETTLED_IQ, Script, WAV_HEADER_LEN, capture_config, record,
@@ -18,6 +18,8 @@ use crate::{
 // A replacement large enough to pass both the header and alignment checks.
 const ONE_FRAME_FILE: usize = WAV_HEADER_LEN + size_of_val(&SETTLED_IQ);
 const OTHER: [u8; ONE_FRAME_FILE] = [0x5a; ONE_FRAME_FILE];
+// First Float32 IQ rate that needs 2^32 bytes per second in WAV (#175).
+const FLOAT32_IQ_OVERFLOW_HZ: u32 = 536_870_912;
 
 fn automatic_config(directory: &Path) -> Config {
     let mut config = capture_config(&["-w", "-b", "1", "-n", "1"]);
@@ -90,15 +92,32 @@ fn wav_byte_rate_is_checked_before_open_for_every_frame_width() {
 }
 
 #[test]
+fn overflow_diagnostic_reports_resolved_hz_and_frame_width() {
+    // Index zero reports the same output Hz for these two IQ formats.
+    // At this rate four-byte frames fit, while eight-byte frames overflow.
+    let config = capture_config(&["-w", "-a", "0", "-t", "0"]);
+    let (_, rate) = scripted_selection(&config, FLOAT32_IQ_OVERFLOW_HZ);
+    let message = validate_output_rate(&config, rate).expect_err("Float32 IQ overflow");
+    assert_eq!(
+        message,
+        "WAV byte rate exceeds 32 bits (536870912 Hz, 8 bytes per frame). Select a lower sample rate."
+    );
+    let pcm = capture_config(&["-w", "-a", "0", "-t", "2"]);
+    let (_, rate) = scripted_selection(&pcm, FLOAT32_IQ_OVERFLOW_HZ);
+    assert_eq!(validate_output_rate(&pcm, rate), Ok(()));
+}
+
+#[test]
 fn non_wav_output_accepts_the_same_indexed_rate() {
-    // The first Float32 IQ rate that needs 2^32 bytes per second in WAV.
-    const OVERFLOW_HZ: u32 = 536_870_912;
     let config = capture_config(&["-a", "0", "-t", "0"]);
     let script = Script {
         interrupt_at: Some(Handler),
         ..Default::default()
     };
-    assert_eq!(record_at_index_zero(&config, OVERFLOW_HZ, &script), 0);
+    assert_eq!(
+        record_at_index_zero(&config, FLOAT32_IQ_OVERFLOW_HZ, &script),
+        0
+    );
     assert_eq!(script.steps(), [Open, Handler, Stop]);
 }
 
