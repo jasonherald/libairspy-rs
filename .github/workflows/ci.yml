@@ -191,6 +191,11 @@ jobs:
           VCPKGRS_DYNAMIC: 0
         run: cargo test -p airspy-tools --test flash_backup --all-features --locked
 
+      - name: Test named recording output (no hardware)
+        env:
+          VCPKGRS_DYNAMIC: 0
+        run: cargo test -p airspy-tools --bin airspy_rx --all-features --locked -- capture::tests::named output::tests
+
       - name: Doctests (all features)
         env:
           VCPKGRS_DYNAMIC: 0

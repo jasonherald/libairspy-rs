@@ -6,7 +6,6 @@ use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 
 use airspy_tools::rx::FD_BUFFER_SIZE;
-use tempfile::NamedTempFile;
 
 /// Bound the fallback walk for missing targets using Linux's
 /// `MAXSYMLINKS` from `include/linux/namei.h`.
@@ -112,8 +111,8 @@ fn prepare_new(mut path: PathBuf) -> io::Result<Output> {
     ) {
         return Err(io::ErrorKind::InvalidInput.into());
     }
-    // Check directory access before RX. Close and remove the probe now.
-    // The recording itself requires neither rename nor hard-link support.
+    // Check directory access without creating a disposable file. A
+    // recording directory may allow adding files but forbid removal.
     let parent = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
     let parent = if parent.as_os_str().is_empty() {
         Path::new(".")
@@ -122,16 +121,69 @@ fn prepare_new(mut path: PathBuf) -> io::Result<Output> {
     };
     #[cfg(unix)]
     let directory = open_directory(parent)?;
-    NamedTempFile::new_in(parent)?.close()?;
     #[cfg(unix)]
-    if let Some(handle) = &directory {
-        verify_opened(&parent.metadata()?, &handle.metadata()?)?;
-    }
+    check_directory(parent, directory.as_ref())?;
+    #[cfg(not(unix))]
+    check_directory(parent)?;
     Ok(Output::New(NewRecording {
         #[cfg(unix)]
         directory,
         path,
     }))
+}
+
+#[cfg(unix)]
+fn check_directory(parent: &Path, directory: Option<&File>) -> io::Result<()> {
+    use rustix::fs::{Access, AtFlags, CWD, accessat};
+    #[cfg(not(target_vendor = "apple"))]
+    let access = Access::WRITE_OK | Access::EXEC_OK;
+    // Darwin's W_OK also requires permission to add subdirectories.
+    // Use the extended _WRITE_OK and _EXECUTE_OK from <sys/unistd.h>
+    // for just add-file and search. libc exposes only the POSIX bits.
+    #[cfg(target_vendor = "apple")]
+    let access = {
+        const DARWIN_WRITE_OK: i32 = 1 << 10;
+        const DARWIN_EXECUTE_OK: i32 = 1 << 11;
+        Access::from_bits_retain(DARWIN_WRITE_OK | DARWIN_EXECUTE_OK)
+    };
+    #[cfg(not(target_os = "android"))]
+    let flags = AtFlags::EACCESS;
+    // Android's libc does not expose AT_EACCESS.
+    #[cfg(target_os = "android")]
+    let flags = AtFlags::empty();
+    if let Some(handle) = directory {
+        // Check write and search permission on the same directory we
+        // will use for exclusive creation at the first settled write.
+        accessat(handle, ".", access, flags)?;
+        verify_opened(&parent.metadata()?, &handle.metadata()?)?;
+    } else {
+        accessat(CWD, parent, access, flags)?;
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn check_directory(parent: &Path) -> io::Result<()> {
+    let metadata = parent.metadata()?;
+    if !metadata.is_dir() {
+        return Err(io::ErrorKind::NotADirectory.into());
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{FILE_ADD_FILE, FILE_FLAG_BACKUP_SEMANTICS};
+        // Open the directory with the right to add a file. Neither
+        // listing its contents nor deleting a child is required.
+        File::options()
+            .access_mode(FILE_ADD_FILE)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(parent)?;
+    }
+    #[cfg(not(windows))]
+    if metadata.permissions().readonly() {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    Ok(())
 }
 
 #[cfg(unix)]
@@ -163,7 +215,7 @@ fn open_directory(parent: &Path) -> io::Result<Option<File>> {
     match handle {
         Ok(handle) => Ok(Some(File::from(handle))),
         // If the handle would require listing permission, the caller
-        // still probes file creation before starting the receiver.
+        // still checks write and search access by path before RX.
         Err(Errno::ACCESS) => Ok(None),
         Err(err) => Err(err.into()),
     }
@@ -314,6 +366,7 @@ mod tests {
     fn path_only_creation_also_protects_a_competing_file() {
         let dir = tempfile::tempdir().expect("capture directory");
         let path = dir.path().join("samples");
+        super::check_directory(dir.path(), None).expect("check access without a directory handle");
         let new = || super::NewRecording {
             directory: None,
             path: path.clone(),

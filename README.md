@@ -139,9 +139,12 @@ an existing file or FIFO only if it belongs to you or the directory owner.
   begins. Links and permissions are preserved. A write error can leave
   an empty or partial recording. A later disconnect or shutdown failure
   keeps the samples already written and returns status 1.
-- For a new file, the tool checks directory access before starting RX
-  and creates the recording exclusively on the first settled write.
-  A file created during setup wins the name and the capture fails.
+- For a new file, the tool checks directory access before starting RX.
+  It creates no temporary file, so a directory can allow new recordings
+  while forbidding deletion. The tool creates the recording exclusively
+  on the first settled write. That write can still fail because of a
+  quota, a creation policy or a permission change. A file created during
+  setup wins the name and the capture fails.
   A symlink to a missing file stays in place. Unix file permissions
   follow the usual umask and directory defaults. A write error can
   leave an empty or partial file.
@@ -219,7 +222,7 @@ External equipment powered by the bias tee may need more time.
 `airspy_rx` requests bias OFF during receiver setup to clear power
 left on by a previous application. The default
 `-b 0` leaves it off. With `-b 1`, the tool enables the bias tee only
-after opening the output, flushing any WAV header, installing signal
+after checking the output, flushing any WAV header, installing signal
 handling, tuning and starting RX. It skips per-second rate messages
 while powered so a blocked stderr cannot delay the OFF request.
 

@@ -28,6 +28,8 @@ ctrlc = { version = "3", features = ["termination"] }
 libc = "0.2"
 tempfile = "3"
 rustix = { version = "1", features = ["fs", "process"] }
+windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }
+landlock = "0.4.8"
 
 # Async-runtime integrations (optional, feature-gated in libairspy-rs;
 # same pattern as librtlsdr-rs)
