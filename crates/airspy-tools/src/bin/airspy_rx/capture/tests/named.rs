@@ -107,7 +107,11 @@ fn settled_data_replaces_old_bytes_and_survives_incomplete_rx_and_stop_errors() 
 #[test]
 fn new_recording_contains_only_settled_samples() {
     let dir = tempfile::tempdir().expect("capture directory");
-    let path = dir.path().join("samples");
+    check_new_recording(dir.path());
+}
+
+fn check_new_recording(directory: &Path) {
+    let path = directory.join("samples");
     assert_eq!(
         capture(&Script::default(), &path, "1", || assert!(!path.exists())),
         0
@@ -235,6 +239,47 @@ fn unwritable_directory_fails_before_tuning_or_power() {
         assert_eq!(script.steps(), []);
         assert_eq!(dir.path().read_dir().expect("entries").count(), 0);
     }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn fresh_capture_does_not_require_adding_subdirectories() {
+    if rustix::process::geteuid().is_root() {
+        return;
+    }
+    let dir = tempfile::tempdir().expect("capture directory");
+    let acl = std::process::Command::new("/bin/chmod")
+        .args(["+a", "everyone deny add_subdirectory"])
+        .arg(dir.path())
+        .output()
+        .expect("run chmod");
+    assert!(acl.status.success(), "{acl:?}");
+    let err = fs::create_dir(dir.path().join("child")).expect_err("subdirectories must be denied");
+    assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+    check_new_recording(dir.path());
+}
+
+#[cfg(windows)]
+#[test]
+fn denied_add_file_fails_before_tuning_or_power() {
+    let dir = tempfile::tempdir().expect("capture directory");
+    let path = dir.path().join("samples");
+    // Deny FILE_ADD_FILE to Everyone on this directory alone. Listing
+    // and removing the temporary directory remain permitted.
+    let acl = std::process::Command::new("icacls.exe")
+        .arg(dir.path())
+        .args(["/deny", "*S-1-1-0:(WD)"])
+        .output()
+        .expect("run icacls");
+    assert!(acl.status.success(), "{acl:?}");
+    let err = fs::File::create_new(&path).expect_err("creation must be denied");
+    assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+
+    let script = Script::default();
+    assert_eq!(capture(&script, &path, "1", || {}), 1);
+    assert_eq!(script.steps(), []);
+    assert_eq!(dir.path().read_dir().expect("entries").count(), 0);
+    dir.close().expect("remove capture directory");
 }
 
 #[cfg(target_os = "linux")]

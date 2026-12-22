@@ -135,7 +135,17 @@ fn prepare_new(mut path: PathBuf) -> io::Result<Output> {
 #[cfg(unix)]
 fn check_directory(parent: &Path, directory: Option<&File>) -> io::Result<()> {
     use rustix::fs::{Access, AtFlags, CWD, accessat};
+    #[cfg(not(target_vendor = "apple"))]
     let access = Access::WRITE_OK | Access::EXEC_OK;
+    // Darwin's W_OK also requires permission to add subdirectories.
+    // Use the extended _WRITE_OK and _EXECUTE_OK from <sys/unistd.h>
+    // for just add-file and search. libc exposes only the POSIX bits.
+    #[cfg(target_vendor = "apple")]
+    let access = {
+        const DARWIN_WRITE_OK: i32 = 1 << 10;
+        const DARWIN_EXECUTE_OK: i32 = 1 << 11;
+        Access::from_bits_retain(DARWIN_WRITE_OK | DARWIN_EXECUTE_OK)
+    };
     #[cfg(not(target_os = "android"))]
     let flags = AtFlags::EACCESS;
     // Android's libc does not expose AT_EACCESS.
