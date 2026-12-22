@@ -244,15 +244,16 @@ fn plan_gpio(ops: &[GpioOp], mode: GpioMode) -> Result<Vec<GpioAction>, String> 
 }
 
 /// Validate every option before opening USB, then run in command-line
-/// order. Device callbacks report their own errors. A failed operation
-/// stops execution without rolling back earlier writes.
+/// order. Keep the C tools' trailing `argument error` line after the
+/// device-specific diagnostic. The outcome distinguishes a failed
+/// operation from an invalid command. Earlier writes are never undone.
 pub fn replay_ops<D>(
     ops: &[GpioOp],
     mode: GpioMode,
     open: impl FnOnce() -> Option<D>,
     mut read: impl FnMut(&D, ReadScope) -> Result<(), Error>,
     mut write: impl FnMut(&D, GpioPort, GpioPin, u8) -> Result<(), Error>,
-    out: impl FnOnce(String),
+    mut out: impl FnMut(String),
 ) -> ReplayOutcome {
     if ops.is_empty() {
         return ReplayOutcome::NoOps;
@@ -264,9 +265,12 @@ pub fn replay_ops<D>(
             return ReplayOutcome::Invalid;
         }
     };
-    execute_plan(actions, open, |device, action| match action {
-        GpioAction::Read(scope) => read(device, scope),
-        GpioAction::Write(port, pin, value) => write(device, port, pin, value),
+    execute_plan(actions, open, |device, action| {
+        match action {
+            GpioAction::Read(scope) => read(device, scope),
+            GpioAction::Write(port, pin, value) => write(device, port, pin, value),
+        }
+        .inspect_err(|err| out(format!("argument error: {} ({})", err.name(), err.code())))
     })
 }
 
@@ -696,6 +700,6 @@ mod tests {
         );
         assert_eq!(outcome, ReplayOutcome::Failed);
         assert_eq!(writes, [(GpioPort::Port0, GpioPin::Pin1, 1)]);
-        assert!(out.is_empty(), "device errors are not argument errors");
+        assert_eq!(out, ["argument error: AIRSPY_ERROR_NOT_FOUND (-5)"]);
     }
 }

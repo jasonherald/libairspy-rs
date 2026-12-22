@@ -5,8 +5,8 @@
 
 use airspy_tools::gpio_cli::open_from_matches;
 use airspy_tools::reg_cli::{
-    DIV_LUT, RegReadScope, SI5351C_SPEC, dump_all_registers, ms_int_output_mhz, ms_output_mhz,
-    ms_params, reg_command, reg_ops_from_matches, replay_reg_ops,
+    DIV_LUT, SI5351C_SPEC, ms_int_output_mhz, ms_output_mhz, ms_params, reg_command,
+    run_reg_command,
 };
 use libairspy_rs::{Device, Error};
 
@@ -68,7 +68,10 @@ fn write_register(device: &Device, register: u8, value: u8) -> Result<(), Error>
 
 /// `dump_multisynth_config` in `airspy_si5351c.c`. The caller finishes
 /// the pending `MS%d:` line if a register read fails.
-fn dump_multisynth_config(device: &Device, ms_number: u8) -> Result<(), Error> {
+fn dump_multisynth_config(
+    read: &mut impl FnMut(u8) -> Result<u8, Error>,
+    ms_number: u8,
+) -> Result<(), Error> {
     print!("MS{ms_number}:");
     let r_div;
     if ms_number < 6 {
@@ -77,7 +80,7 @@ fn dump_multisynth_config(device: &Device, ms_number: u8) -> Result<(), Error> {
         for (i, slot) in parameters.iter_mut().enumerate() {
             #[allow(clippy::cast_possible_truncation)]
             let register = reg_base + i as u8;
-            *slot = device.si5351c_read(register)?;
+            *slot = read(register)?;
         }
         let params = ms_params(&parameters);
         r_div = params.r_div;
@@ -93,7 +96,7 @@ fn dump_multisynth_config(device: &Device, ms_number: u8) -> Result<(), Error> {
         for (i, slot) in parameters.iter_mut().enumerate() {
             #[allow(clippy::cast_possible_truncation)]
             let register = MS_INTEGER_REG_BASE + i as u8;
-            *slot = device.si5351c_read(register)?;
+            *slot = read(register)?;
         }
         r_div = if ms_number == 6 {
             u32::from(parameters[2] & 0x7)
@@ -119,41 +122,117 @@ fn dump_multisynth_config(device: &Device, ms_number: u8) -> Result<(), Error> {
 
 /// `dump_configuration` in `airspy_si5351c.c`: all eight multisynth
 /// blocks, stopping at the first failure.
-fn dump_configuration(device: &Device) -> Result<(), Error> {
+fn dump_configuration(
+    mut read: impl FnMut(u8) -> Result<u8, Error>,
+    mut report: impl FnMut(String),
+) -> Result<(), Error> {
     for ms_number in 0..8 {
-        dump_multisynth_config(device, ms_number).inspect_err(|err| {
-            println!(
+        dump_multisynth_config(&mut read, ms_number).inspect_err(|err| {
+            report(format!(
                 " airspy_si5351c_read() failed: {} ({})",
                 err.name(),
                 err.code()
-            );
+            ));
         })?;
     }
     Ok(())
 }
 
-fn main() -> std::process::ExitCode {
-    airspy_tools::reset_sigpipe();
-    let matches = reg_command(
+fn command() -> clap::Command {
+    reg_command(
         "airspy_si5351c",
         "Read and write the Airspy si5351c clock generator registers",
         true,
     )
-    .get_matches();
+}
 
-    replay_reg_ops(
+fn main() -> std::process::ExitCode {
+    airspy_tools::reset_sigpipe();
+    let matches = command().get_matches();
+    run_reg_command(
         SI5351C_SPEC,
-        &reg_ops_from_matches(&matches),
+        &matches,
         || open_from_matches(&matches),
-        |device, scope| match scope {
-            RegReadScope::All => dump_all_registers(SI5351C_SPEC.register_max, &mut |register| {
-                dump_register(device, register)
-            }),
-            RegReadScope::Single(register) => dump_register(device, register),
-        },
+        dump_register,
         write_register,
-        dump_configuration,
-        |line| println!("{line}"),
+        |device| {
+            dump_configuration(
+                |register| device.si5351c_read(register),
+                |line| println!("{line}"),
+            )
+        },
+        usage,
     )
-    .finish(usage)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::process::ExitCode;
+
+    // MS6 and MS7 read the same three integer registers.
+    fn configuration_registers() -> Vec<u8> {
+        let integer = MS_INTEGER_REG_BASE..MS_INTEGER_REG_BASE + 3;
+        (MS_FRACTIONAL_REG_BASE..MS_INTEGER_REG_BASE)
+            .chain(integer.clone())
+            .chain(integer)
+            .collect()
+    }
+
+    #[test]
+    fn configuration_failure_reports_the_read_and_skips_later_operations() {
+        let matches = command()
+            .try_get_matches_from(["t", "-n", "5", "-c", "-r", "-w", "42"])
+            .expect("parse");
+        // Fail in a fractional block and an integer block, then run to completion.
+        let failures = [MS_FRACTIONAL_REG_BASE, MS_INTEGER_REG_BASE];
+        for failure in failures.map(Some).into_iter().chain([None]) {
+            let mut reads = Vec::new();
+            let mut selected = Vec::new();
+            let mut writes = Vec::new();
+            let mut errors = Vec::new();
+            let mut read = |register| {
+                reads.push(register);
+                if Some(register) == failure {
+                    Err(Error::NotFound)
+                } else {
+                    Ok(1)
+                }
+            };
+            let code = run_reg_command(
+                SI5351C_SPEC,
+                &matches,
+                || Some(()),
+                |(), register| {
+                    selected.push(register);
+                    Ok(())
+                },
+                |(), register, value| {
+                    writes.push((register, value));
+                    Ok(())
+                },
+                |()| dump_configuration(&mut read, |line| errors.push(line)),
+                usage,
+            );
+            if let Some(register) = failure {
+                assert_eq!(code, ExitCode::FAILURE);
+                assert_eq!(
+                    reads,
+                    (MS_FRACTIONAL_REG_BASE..=register).collect::<Vec<_>>()
+                );
+                assert_eq!(
+                    errors,
+                    [" airspy_si5351c_read() failed: AIRSPY_ERROR_NOT_FOUND (-5)"]
+                );
+                assert_eq!(selected, []);
+                assert_eq!(writes, []);
+            } else {
+                assert_eq!(code, ExitCode::SUCCESS);
+                assert_eq!(reads, configuration_registers());
+                assert_eq!(selected, [5]);
+                assert_eq!(errors, Vec::<String>::new());
+                assert_eq!(writes, [(5, 42)]);
+            }
+        }
+    }
 }

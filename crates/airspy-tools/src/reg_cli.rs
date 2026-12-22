@@ -137,6 +137,34 @@ pub fn replay_reg_ops<D>(
     })
 }
 
+/// Run either register tool with its single-register handlers. A read
+/// without a selector walks the tool's full range in ascending order.
+pub fn run_reg_command<D>(
+    spec: RegToolSpec,
+    matches: &clap::ArgMatches,
+    open: impl FnOnce() -> Option<D>,
+    mut dump: impl FnMut(&D, u8) -> Result<(), Error>,
+    write: impl FnMut(&D, u8, u8) -> Result<(), Error>,
+    config: impl FnMut(&D) -> Result<(), Error>,
+    usage: impl FnOnce(),
+) -> std::process::ExitCode {
+    replay_reg_ops(
+        spec,
+        &reg_ops_from_matches(matches),
+        open,
+        |device, scope| match scope {
+            RegReadScope::All => {
+                dump_all_registers(spec.register_max, &mut |register| dump(device, register))
+            }
+            RegReadScope::Single(register) => dump(device, register),
+        },
+        write,
+        config,
+        |line| println!("{line}"),
+    )
+    .finish(usage)
+}
+
 /// `div_lut` in `dump_multisynth_config` (`airspy_si5351c.c`) — the
 /// output-divider power-of-two table.
 pub const DIV_LUT: [u32; 8] = [1, 2, 4, 8, 16, 32, 64, 128];

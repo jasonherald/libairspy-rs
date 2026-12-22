@@ -305,7 +305,8 @@ to read a single pin, for example `-p 2 -n 16 -r`.
 
 Both commands stop at the first failed read, report the port and pin
 on stdout, and exit with status 1. Earlier complete rows remain in the
-output. Check the exit status before using a dump.
+output. For compatibility with the C tools, a device error also prints
+the legacy `argument error` line. Check the exit status before using a dump.
 
 Both GPIO tools check every `-w` or `--write` value before opening the
 radio. Use 0 for low and 1 for high with `airspy_gpio`. With

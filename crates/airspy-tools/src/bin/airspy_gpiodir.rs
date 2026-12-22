@@ -57,9 +57,8 @@ fn write_port_pin(device: &Device, port: GpioPort, pin: GpioPin, value: u8) -> R
     }
 }
 
-fn main() -> std::process::ExitCode {
-    airspy_tools::reset_sigpipe();
-    let matches = gpio_command(
+fn command() -> clap::Command {
+    gpio_command(
         "airspy_gpiodir",
         "Read and write Airspy GPIO pin directions",
     )
@@ -69,23 +68,74 @@ fn main() -> std::process::ExitCode {
             .action(clap::ArgAction::SetTrue)
             .help("confirm direction writes (-w) — they can damage the GPIO/MCU"),
     )
-    .get_matches();
+}
 
+fn main() -> std::process::ExitCode {
+    airspy_tools::reset_sigpipe();
+    let matches = command().get_matches();
+    run(
+        &matches,
+        || open_from_matches(&matches),
+        Device::gpiodir_read,
+        write_port_pin,
+    )
+}
+
+fn run<D>(
+    matches: &clap::ArgMatches,
+    open: impl FnOnce() -> Option<D>,
+    mut direction: impl FnMut(&D, GpioPort, GpioPin) -> Result<u8, Error>,
+    write: impl FnMut(&D, GpioPort, GpioPin, u8) -> Result<(), Error>,
+) -> std::process::ExitCode {
     replay_ops(
-        &ops_from_matches(&matches),
+        &ops_from_matches(matches),
         GpioMode::Directions {
             force: matches.get_flag("force"),
         },
-        || open_from_matches(&matches),
+        open,
         |device, scope| {
             dump_directions(
                 scope,
-                |port, pin| device.gpiodir_read(port, pin),
+                |port, pin| direction(device, port, pin),
                 |line| println!("{line}"),
             )
         },
-        write_port_pin,
+        write,
         |line| println!("{line}"),
     )
     .finish(usage)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::process::ExitCode;
+
+    #[test]
+    fn confirmed_direction_write_failure_skips_following_read() {
+        let matches = command()
+            .try_get_matches_from(["t", "--force", "-p", "0", "-n", "1", "-w", "1", "-r"])
+            .expect("parse");
+        for (result, expected) in [
+            (Ok(()), ExitCode::SUCCESS),
+            (Err(Error::NotFound), ExitCode::FAILURE),
+        ] {
+            let mut reads = Vec::new();
+            let code = run(
+                &matches,
+                || Some(()),
+                |(), port, pin| {
+                    reads.push((port, pin));
+                    Ok(1)
+                },
+                |(), _, _, _| result.clone(),
+            );
+            assert_eq!(code, expected);
+            if expected == ExitCode::SUCCESS {
+                assert_eq!(reads, [(GpioPort::Port0, GpioPin::Pin1)]);
+            } else {
+                assert_eq!(reads, []);
+            }
+        }
+    }
 }
