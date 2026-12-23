@@ -295,7 +295,10 @@ jobs:
       - name: Workspace coverage (LCOV)
         run: cargo llvm-cov --locked --workspace --all-features --lcov --output-path lcov.info
       - name: Validate tracked sources and make LCOV paths repository-relative
-        run: python3 scripts/normalize_lcov.py lcov.info
+        shell: bash
+        run: |
+          env -u GIT_DIR -u GIT_WORK_TREE -u GIT_COMMON_DIR -u GIT_INDEX_FILE \
+            git ls-files -z | python3 scripts/normalize_lcov.py lcov.info
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: lcov

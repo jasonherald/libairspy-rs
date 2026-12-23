@@ -336,7 +336,8 @@ run these commands from the Git checkout root with `cargo-llvm-cov`,
 
 ```sh
 cargo llvm-cov --locked --workspace --all-features --lcov --output-path lcov.info
-python3 scripts/normalize_lcov.py lcov.info
+env -u GIT_DIR -u GIT_WORK_TREE -u GIT_COMMON_DIR -u GIT_INDEX_FILE \
+  git ls-files -z | python3 scripts/normalize_lcov.py lcov.info
 python3 scripts/cli_coverage.py lcov.info
 ```
 

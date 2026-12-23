@@ -1,6 +1,5 @@
-"""Exercise the LCOV artifact boundary with a real Git index."""
+"""Check how the LCOV artifact is matched against Git's file list."""
 
-import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -21,11 +20,13 @@ class NormalizeTests(unittest.TestCase):
         self.source = self.root / self.name
         self.source.parent.mkdir(parents=True)
         self.source.touch()
-        self.git("init", "--quiet")
-        self.git("add", self.name)
+        self.names = f"Cargo.toml\0{self.name}\0".encode()
 
-    def git(self, *args):
-        subprocess.run(["git", *args], cwd=self.root, check=True)
+    def test_missing_or_truncated_file_list_is_rejected(self):
+        for names in (b"", b"\0", self.names[:-1]):
+            with self.subTest(names=names):
+                with self.assertRaisesRegex(ValueError, "list of tracked files"):
+                    normalize(record(self.name), self.root, names)
 
     def test_only_source_paths_change_and_repeated_records_survive(self):
         path = self.root / "lcov.info"
@@ -36,11 +37,13 @@ class NormalizeTests(unittest.TestCase):
         path.write_bytes(raw.replace("\n", "\r\n").encode())
         expected = raw.replace(str(self.source), self.name).replace("SF:./", "SF:")
         for _ in range(2):
-            normalize_file(path, self.root)
+            normalize_file(path, self.root, self.names)
             self.assertEqual(path.read_bytes(), expected.replace("\n", "\r\n").encode())
 
     def test_zero_hits_still_measure_a_line(self):
-        self.assertEqual(normalize(record(self.name), self.root), record(self.name))
+        self.assertEqual(
+            normalize(record(self.name), self.root, self.names), record(self.name)
+        )
 
     def test_unmapped_source_after_valid_record_leaves_input_intact(self):
         path = self.root / "lcov.info"
@@ -54,20 +57,19 @@ class NormalizeTests(unittest.TestCase):
                 report = (record(self.source) + record(name)).encode()
                 path.write_bytes(report)
                 with self.assertRaisesRegex(ValueError, "Unmapped"):
-                    normalize_file(path, self.root)
+                    normalize_file(path, self.root, self.names)
                 self.assertEqual(path.read_bytes(), report)
 
     def test_tracked_but_deleted_source_is_rejected(self):
         self.source.unlink()
         with self.assertRaisesRegex(ValueError, "Unmapped"):
-            normalize(record(self.name), self.root)
+            normalize(record(self.name), self.root, self.names)
 
     def test_tracked_symlink_cannot_redirect_coverage(self):
         link = self.root / "link.rs"
         link.symlink_to(self.source)
-        self.git("add", link.name)
         with self.assertRaisesRegex(ValueError, "Unmapped"):
-            normalize(record(link.name), self.root)
+            normalize(record(link.name), self.root, self.names + b"link.rs\0")
 
     def test_empty_and_incomplete_reports_are_rejected(self):
         source = f"SF:{self.name}\n"
@@ -83,7 +85,7 @@ class NormalizeTests(unittest.TestCase):
         ):
             with self.subTest(report=report):
                 with self.assertRaises(ValueError):
-                    normalize(report, self.root)
+                    normalize(report, self.root, self.names)
 
 
 if __name__ == "__main__":

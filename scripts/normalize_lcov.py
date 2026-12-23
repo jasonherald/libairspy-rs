@@ -1,17 +1,17 @@
 """Validate cargo-llvm-cov sources before the checkout-free Codacy upload."""
 
 import re
-import subprocess
 import sys
 from pathlib import Path
 
 LINE_DATA = re.compile(r"DA:[1-9][0-9]*,[0-9]+(,.*)?")
 
 
-def tracked_sources(root):
-    """Read literal names, including paths with spaces and non-ASCII characters."""
-    names = subprocess.check_output(["git", "ls-files", "-z"], cwd=root)
-    return {root / name for name in names.decode("utf-8").split("\0") if name}
+def tracked_sources(root, names):
+    """Read the NUL-delimited output of git ls-files -z without splitting spaces."""
+    if not names.endswith(b"\0") or names == b"\0":
+        raise ValueError("Expected a nonempty, NUL-terminated list of tracked files")
+    return {root / name for name in names[:-1].decode("utf-8").split("\0")}
 
 
 def relative_source(name, root, tracked):
@@ -23,9 +23,9 @@ def relative_source(name, root, tracked):
     return path.relative_to(root).as_posix()
 
 
-def normalize(report, root):
+def normalize(report, root, names):
     """Make LCOV source paths relative to the checkout, preserving coverage data."""
-    tracked = tracked_sources(root)
+    tracked = tracked_sources(root, names)
     lines = report.splitlines(keepends=True)
     source = None
     has_data = False
@@ -51,16 +51,20 @@ def normalize(report, root):
     return "".join(lines)
 
 
-def normalize_file(path, root):
+def normalize_file(path, root, names):
     # Validate the whole report before replacing any of its contents.
-    report = normalize(path.read_bytes().decode("utf-8"), root)
+    report = normalize(path.read_bytes().decode("utf-8"), root, names)
     path.write_bytes(report.encode("utf-8"))
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 2:
-        sys.exit("Usage: python3 scripts/normalize_lcov.py lcov.info")
+    if len(sys.argv) != 2 or sys.stdin.isatty():
+        sys.exit("Usage: git ls-files -z | python3 scripts/normalize_lcov.py lcov.info")
     try:
-        normalize_file(Path(sys.argv[1]), Path(__file__).resolve().parents[1])
-    except (OSError, ValueError, subprocess.CalledProcessError) as error:
+        normalize_file(
+            Path(sys.argv[1]),
+            Path(__file__).resolve().parents[1],
+            sys.stdin.buffer.read(),
+        )
+    except (OSError, ValueError) as error:
         sys.exit(f"Cannot normalize LCOV report: {error}")
