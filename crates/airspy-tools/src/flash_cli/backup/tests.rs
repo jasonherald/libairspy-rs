@@ -82,7 +82,7 @@ fn losing_progress_after_one_page_aborts_before_publishing() {
     let path = dir.path().join("backup");
     fs::write(&path, ORIGINAL).expect("previous backup");
     let input = args(&path, 0, IMAGE_LEN, true);
-    let (reader, mut writer) = io::pipe().expect("progress pipe");
+    let (reader, mut writer) = crate::test_io::pipe();
     let mut reader = Some(reader);
     let mut flash = FakeFlash::new();
     // The fake reports the first read through this hook. Close the pipe

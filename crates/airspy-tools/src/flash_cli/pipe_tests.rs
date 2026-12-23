@@ -4,7 +4,7 @@
 #[cfg(target_os = "linux")]
 mod linux;
 
-use std::io::{self, Write};
+use std::io::Write;
 
 use super::fake::{FakeFlash, IMAGE_LEN, IMAGE_TRANSFERS, RECORD_TRANSFER, Step, image};
 use super::program::Target;
@@ -48,8 +48,6 @@ fn assert_complete(flash: &FakeFlash, target: Target) {
 
 #[test]
 fn writers_handle_closed_pipes_and_interrupts() {
-    // Keep the real pipe tests sequential with process creation. A
-    // concurrent fork could briefly hold a reader open until exec.
     #[cfg(target_os = "linux")]
     linux::run_subprocess_cases();
     closed_plan_pipe_stops_both_writers_before_erase();
@@ -59,7 +57,7 @@ fn writers_handle_closed_pipes_and_interrupts() {
 fn closed_plan_pipe_stops_both_writers_before_erase() {
     for target in [Target::Firmware, Target::Calibration] {
         let mut flash = FakeFlash::new();
-        let (reader, mut output) = io::pipe().expect("pipe");
+        let (reader, mut output) = crate::test_io::pipe();
         drop(reader);
         let error =
             run_writer(&mut flash, target, &mut output, || Ok(())).expect_err("closed pipe");
@@ -71,7 +69,7 @@ fn closed_plan_pipe_stops_both_writers_before_erase() {
 fn closing_pipe_during_update_does_not_prevent_readback() {
     for target in [Target::Firmware, Target::Calibration] {
         let mut flash = FakeFlash::new();
-        let (reader, mut output) = io::pipe().expect("pipe");
+        let (reader, mut output) = crate::test_io::pipe();
         let mut reader = Some(reader);
         flash.on_step = Box::new(move |step| {
             if matches!(
