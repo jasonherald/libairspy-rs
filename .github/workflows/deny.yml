@@ -26,8 +26,20 @@ jobs:
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@631a55b12751854ce901bb631d5902ceb48146f7 # stable
+      # cargo-deny matches license exceptions by name and version across sources.
+      # Cargo rejects an ambiguous name even if the versions are identical.
+      - name: Verify the GPL exception identifies only the workspace CLI
+        shell: bash
+        run: |
+          cli=$(cargo pkgid --locked --manifest-path crates/airspy-tools/Cargo.toml)
+          named=$(cargo pkgid --locked airspy-tools)
+          if [[ "$named" != "$cli" ]]; then
+            echo "Expected airspy-tools to resolve to $cli, got $named" >&2
+            exit 1
+          fi
       - uses: EmbarkStudios/cargo-deny-action@91bf2b620e09e18d6eb78b92e7861937469acedb # v2
         with:
+          arguments: --locked --all-features
           # Pinned explicitly — defaults to `check all`, but
           # depending on the upstream default leaves us exposed if a
           # future action version narrows the default scope (e.g. to
