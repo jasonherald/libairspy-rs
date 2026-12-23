@@ -1,13 +1,16 @@
-//! Sample-format conversion, starting with the 12-bit packed-mode
-//! unpacker (`unpack_samples` in airspy.c). The IQ converters land
-//! here with the DSP milestone.
+//! Packed 12-bit ADC decoding and conversion to real or IQ samples.
+
+use crate::commands::SampleType;
+use crate::filters::{HB_KERNEL_FLOAT, HB_KERNEL_INT16};
+use crate::iqconverter_float::IqConverterFloat;
+use crate::iqconverter_int16::IqConverterInt16;
 
 /// Bytes per packed 32-bit word (`uint32_t *input` in
 /// `unpack_samples`, airspy.c).
 const WORD_BYTES: usize = 4;
-/// Bytes consumed per unpacked group — three 32-bit words (`i += 3`
-/// in `unpack_samples`, airspy.c).
-const BYTES_PER_GROUP: usize = 3 * WORD_BYTES;
+/// Input words per group (`i += 3` in `unpack_samples`, airspy.c).
+const WORDS_PER_GROUP: usize = 3;
+const BYTES_PER_GROUP: usize = WORDS_PER_GROUP * WORD_BYTES;
 /// Samples produced per group (`j += 8` in `unpack_samples`,
 /// airspy.c).
 const SAMPLES_PER_GROUP: usize = 8;
@@ -19,10 +22,9 @@ const SAMPLES_PER_GROUP: usize = 8;
 /// little-endian host; loading through `u32::from_le_bytes` gives the
 /// identical values portably and without alignment requirements.
 ///
-/// Returns the number of samples written. A full 147456-byte packed
-/// transfer yields 98304 samples, matching C's `input_bytes * 2 / 3`.
-/// For partial groups, decode only samples contained in complete input
-/// words and stop when the output is full.
+/// Any input length and output capacity are valid. Ignore trailing bytes
+/// that do not complete a word. Write and return the smaller of
+/// [`unpacked_sample_count`] and the output length, leaving spare slots untouched.
 // Every assembled value is at most 12 bits ((0xFF << 4) | 0xF =
 // 0xFFF), but clippy cannot prove it through the shift-or pairs.
 #[allow(clippy::cast_possible_truncation)]
@@ -32,10 +34,8 @@ pub(crate) fn unpack_samples(input: &[u8], output: &mut [u16]) -> usize {
     let groups = byte_groups.len().min(sample_groups.len());
     let word = |chunk: &[u8], i: usize| -> u32 {
         // Full groups have three words. Tail reads are length-checked below.
-        chunk
-            .get(i * 4..i * 4 + 4)
-            .and_then(|b| b.try_into().ok())
-            .map_or(0, u32::from_le_bytes)
+        let (words, _) = chunk.as_chunks::<WORD_BYTES>();
+        words.get(i).copied().map_or(0, u32::from_le_bytes)
     };
     for (bytes, samples) in byte_groups.iter().zip(sample_groups) {
         let (w0, w1, w2) = (word(bytes, 0), word(bytes, 1), word(bytes, 2));
@@ -54,8 +54,7 @@ pub(crate) fn unpack_samples(input: &[u8], output: &mut [u16]) -> usize {
 
     // Partial tail: decode the samples fully contained in the
     // remaining in-bounds words (a 4-byte tail carries s0/s1, an
-    // 8-byte tail s0..s4 of the C layout above). This is how the port
-    // reaches C's bytes*2/3 count without C's overrun.
+    // 8-byte tail s0..s4 of the C layout above).
     let mut written = groups * SAMPLES_PER_GROUP;
     // Same bit expressions as the group loop above (s0..s4 of the C
     // layout), applied to however many complete tail words exist.
@@ -88,21 +87,25 @@ pub(crate) fn unpack_samples(input: &[u8], output: &mut [u16]) -> usize {
     written
 }
 
-/// The sample count [`unpack_samples`] yields for `len` packed bytes —
-/// C's `((buffer_size / 2) * 4) / 3` generalized: `len * 2 / 3`.
+/// Number of complete 12-bit samples [`unpack_samples`] can decode from
+/// `len` bytes with sufficient output space. Each full group yields eight
+/// samples. One or two remaining complete words yield two or five more.
 pub(crate) const fn unpacked_sample_count(len: usize) -> usize {
-    len * 2 / 3
+    let words = len / WORD_BYTES;
+    let groups = words / WORDS_PER_GROUP;
+    let tail_words = words % WORDS_PER_GROUP;
+    // Divide before multiplying so even usize::MAX bytes fit. The tail
+    // product is at most 2 * 8 and the total never exceeds the byte count.
+    let tail_samples = tail_words.strict_mul(SAMPLES_PER_GROUP) / WORDS_PER_GROUP;
+    groups
+        .strict_mul(SAMPLES_PER_GROUP)
+        .strict_add(tail_samples)
 }
-
-use crate::commands::SampleType;
-use crate::filters::{HB_KERNEL_FLOAT, HB_KERNEL_INT16};
 
 /// Values per complex sample — IQ slices interleave I and Q, and C
 /// halves `sample_count` for the IQ types (`consumer_threadproc`,
 /// airspy.c).
 const IQ_COMPONENTS: usize = 2;
-use crate::iqconverter_float::IqConverterFloat;
-use crate::iqconverter_int16::IqConverterInt16;
 
 /// `SAMPLE_SHIFT` (airspy.c): `SAMPLE_ENCAPSULATION (16) -
 /// SAMPLE_RESOLUTION (12)`.
@@ -217,9 +220,8 @@ pub(crate) fn convert_block<'a>(
 ) -> (Samples<'a>, usize) {
     // RAW bypasses all preparation.
     if matches!(sample_type, SampleType::Raw) {
-        // C sets the packed sample_count before the RAW branch skips
-        // unpacking, so a packed RAW stream reports the unpacked
-        // count (98304 per 147456-byte packed buffer), not bytes/2.
+        // Preserve every RAW byte, including any incomplete final word.
+        // Report the decodable count (98,304 per 147,456-byte packed block).
         let count = if packing_enabled {
             unpacked_sample_count(bytes.len())
         } else {
@@ -304,7 +306,8 @@ fn prepare_words(packing_enabled: bool, bytes: &[u8], scratch: &mut Scratch) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::commands::SampleType;
+    use crate::stream::PACKED_BUFFER_SIZE;
+    use crate::test_vectors::load_scenario;
 
     /// Test-only inverse of the unpacker: pack eight 12-bit samples
     /// into three words exactly as the firmware lays them out
@@ -410,11 +413,75 @@ mod tests {
         assert_eq!(&out15[8..], &g2[..7]);
     }
 
+    // Independent of the unpacker's group masks and shifts. Consume each
+    // complete little-endian word MSB first, then take whole 12-bit samples.
+    fn reference_samples(input: &[u8]) -> Vec<u16> {
+        let (words, _) = input.as_chunks::<4>();
+        let bits: Vec<_> = words
+            .iter()
+            .flat_map(|word| word.iter().rev())
+            .flat_map(|&byte| (0..8).rev().map(move |bit| (byte >> bit) & 1))
+            .collect();
+        let (samples, _) = bits.as_chunks::<12>();
+        samples
+            .iter()
+            .map(|sample| sample.iter().fold(0, |n, &bit| (n << 1) | u16::from(bit)))
+            .collect()
+    }
+
+    #[test]
+    fn packed_prefixes_match_the_bitstream_at_every_output_capacity() {
+        // Five groups and three trailing bytes. Vary the data across word
+        // boundaries and exercise both extremes of the 12-bit mask.
+        let varied: Vec<_> = (0..63_u8).map(|i| i.wrapping_mul(73)).collect();
+        for input in [&varied[..], &[0xff; 63], &[0; 63]] {
+            let max_capacity = reference_samples(input).len() + 1;
+            let mut output = vec![u16::MAX; max_capacity + 1];
+            for len in 0..=input.len() {
+                let bytes = &input[..len];
+                let expected = reference_samples(bytes);
+                assert_eq!(unpacked_sample_count(len), expected.len(), "{len} bytes");
+
+                for capacity in 0..=max_capacity {
+                    output.fill(u16::MAX);
+                    let written = unpack_samples(bytes, &mut output[..capacity]);
+                    let want = capacity.min(expected.len());
+                    assert_eq!(written, want, "{len} bytes, capacity {capacity}");
+                    assert_eq!(&output[..written], &expected[..want]);
+                    assert!(output[..written].iter().all(|&value| value <= 0x0fff));
+                    assert!(output[written..].iter().all(|&value| value == u16::MAX));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn packed_raw_keeps_every_byte_and_reports_only_decodable_samples() {
+        let input = [0xa5; 63];
+        let mut scratch = Scratch::for_stream(SampleType::Uint16Real, true, input.len());
+        for len in 0..=input.len() {
+            let bytes = &input[..len];
+            let (raw, count) = convert_block(SampleType::Raw, true, bytes, &mut scratch);
+            assert!(matches!(raw, Samples::Raw(data) if data == bytes));
+            let (samples, decoded) =
+                convert_block(SampleType::Uint16Real, true, bytes, &mut scratch);
+            assert_eq!(count, decoded, "{len} bytes");
+            assert!(matches!(samples, Samples::Uint16(words) if words.len() == count));
+            assert_eq!(scratch.unpacked.len(), decoded);
+        }
+    }
+
+    #[test]
+    fn packed_counts_fit_near_the_usize_limit() {
+        for len in usize::MAX - 24..=usize::MAX {
+            let bits = (len as u128 / 4) * 32;
+            assert_eq!(unpacked_sample_count(len) as u128, bits / 12, "{len} bytes");
+        }
+    }
+
     /// The packed count used for RAW delivery must agree with the unpacker.
     #[test]
     fn full_stream_buffer_matches_c_sample_count() {
-        use crate::stream::PACKED_BUFFER_SIZE;
-
         // airspy.c: airspy_set_packing sets 6144 * 24 bytes, then
         // consumer_threadproc computes ((buffer_size / 2) * 4) / 3.
         const C_PACKED_SAMPLE_COUNT: usize = 98_304;
@@ -426,6 +493,10 @@ mod tests {
         let input = vec![0u8; PACKED_BUFFER_SIZE];
         let mut output = vec![0u16; C_PACKED_SAMPLE_COUNT];
         assert_eq!(unpack_samples(&input, &mut output), C_PACKED_SAMPLE_COUNT);
+
+        let mut scratch = Scratch::default();
+        let (_, count) = convert_block(SampleType::Raw, true, &input, &mut scratch);
+        assert_eq!(count, C_PACKED_SAMPLE_COUNT);
     }
 
     #[test]
@@ -525,7 +596,6 @@ mod tests {
         // consumer_threadproc INT16_IQ: convert_samples_int16 →
         // iqconverter_int16_process → sample_count/2 (the buffer keeps
         // len interleaved I/Q values).
-        use crate::test_vectors::load_scenario;
         let v = load_scenario("noise");
         let bytes: Vec<u8> = v.input[..2048]
             .iter()
@@ -542,7 +612,6 @@ mod tests {
 
     #[test]
     fn dispatch_int16_iq_state_persists_across_blocks() {
-        use crate::test_vectors::load_scenario;
         let v = load_scenario("tone");
         let mut scratch = Scratch::default();
         for block in 0..3 {
@@ -576,7 +645,6 @@ mod tests {
 
     #[test]
     fn dispatch_float32_iq_matches_golden_vectors() {
-        use crate::test_vectors::load_scenario;
         let v = load_scenario("noise");
         let mut scratch = Scratch::default();
         for block in 0..3 {
