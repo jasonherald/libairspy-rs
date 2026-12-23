@@ -1,7 +1,6 @@
 //! Packed 12-bit ADC decoding and conversion to real or IQ samples.
 
 use crate::commands::SampleType;
-use crate::filters::{HB_KERNEL_FLOAT, HB_KERNEL_INT16};
 use crate::iqconverter_float::IqConverterFloat;
 use crate::iqconverter_int16::IqConverterInt16;
 
@@ -55,11 +54,9 @@ pub enum Samples<'a> {
     Raw(&'a [u8]),
 }
 
-/// Reusable consumer-thread buffers and converter state — C's
-/// `unpacked_samples`, `output_buffer`, and `cnv_i` (created at open
-/// with the stock kernels, reset per `airspy_start_rx`; a fresh
-/// `Scratch` per stream is that reset).
-#[derive(Debug)]
+/// One consumer's reusable buffers and stock IQ converters. Each RX
+/// stream starts with fresh, zeroed filter state.
+#[derive(Debug, Default)]
 pub(crate) struct Scratch {
     unpacked: Vec<u16>,
     words: Vec<u16>,
@@ -67,19 +64,6 @@ pub(crate) struct Scratch {
     out_f32: Vec<f32>,
     cnv_i: IqConverterInt16,
     cnv_f: IqConverterFloat,
-}
-
-impl Default for Scratch {
-    fn default() -> Self {
-        Self {
-            unpacked: Vec::new(),
-            words: Vec::new(),
-            out_i16: Vec::new(),
-            out_f32: Vec::new(),
-            cnv_i: IqConverterInt16::new(&HB_KERNEL_INT16),
-            cnv_f: IqConverterFloat::new(&HB_KERNEL_FLOAT),
-        }
-    }
 }
 
 impl Scratch {
@@ -343,20 +327,37 @@ mod tests {
     }
 
     #[test]
-    fn dispatch_int16_iq_state_persists_across_blocks() {
-        let v = load_scenario("tone");
-        let mut scratch = Scratch::default();
-        for block in 0..3 {
-            let range = block * 2048..(block + 1) * 2048;
-            let bytes: Vec<u8> = v.input[range.clone()]
-                .iter()
-                .flat_map(|&w| w.to_le_bytes())
-                .collect();
-            let (samples, _) = convert_block(SampleType::Int16Iq, false, &bytes, &mut scratch);
-            let Samples::Int16(out) = samples else {
-                unreachable!("Int16Iq delivers i16 samples");
-            };
-            assert_eq!(out, &v.int16[range], "block {block} mismatch");
+    fn dispatch_iq_matches_c_across_blocks_and_restarts() {
+        for (format, name) in [
+            (SampleType::Int16Iq, "tone"),
+            (SampleType::Float32Iq, "noise"),
+        ] {
+            let v = load_scenario(name);
+            let bytes = le_bytes(&v.input);
+            // Replay with fresh state, first in reference blocks and then
+            // one fs/4 period at a time across multiple FIR queue wraps.
+            for words in [2048, 4] {
+                assert_eq!(v.input.len() % words, 0);
+                let mut scratch = Scratch::for_stream(format, false, words * 2);
+                for (block, input) in bytes.chunks(words * 2).enumerate() {
+                    let start = block * words;
+                    let range = start..start + words;
+                    let (samples, count) = convert_block(format, false, input, &mut scratch);
+                    assert_eq!(count, words / 2, "IQ halves the sample count");
+                    match (format, samples) {
+                        (SampleType::Int16Iq, Samples::Int16(out)) => {
+                            assert_eq!(out, &v.int16[range], "block {block} of {words} words");
+                        }
+                        (SampleType::Float32Iq, Samples::Float32(out)) => {
+                            assert_eq!(out.len(), words);
+                            for (i, (got, want)) in out.iter().zip(&v.float[range]).enumerate() {
+                                assert_eq!(got.to_bits(), want.to_bits(), "sample {}", start + i);
+                            }
+                        }
+                        _ => unreachable!("unexpected output for {format:?}"),
+                    }
+                }
+            }
         }
     }
 
@@ -373,28 +374,6 @@ mod tests {
             unreachable!("Int16Iq delivers i16 samples");
         };
         assert_eq!(out.len(), 4, "only complete IQ pairs delivered");
-    }
-
-    #[test]
-    fn dispatch_float32_iq_matches_golden_vectors() {
-        let v = load_scenario("noise");
-        let mut scratch = Scratch::default();
-        for block in 0..3 {
-            let range = block * 2048..(block + 1) * 2048;
-            let bytes: Vec<u8> = v.input[range.clone()]
-                .iter()
-                .flat_map(|&w| w.to_le_bytes())
-                .collect();
-            let (samples, count) =
-                convert_block(SampleType::Float32Iq, false, &bytes, &mut scratch);
-            assert_eq!(count, 1024, "IQ halves the sample count");
-            let Samples::Float32(out) = samples else {
-                unreachable!("Float32Iq delivers f32 samples");
-            };
-            let got: Vec<u32> = out.iter().map(|f| f.to_bits()).collect();
-            let want: Vec<u32> = v.float[range].iter().map(|f| f.to_bits()).collect();
-            assert_eq!(got, want, "block {block} mismatch");
-        }
     }
 
     #[test]
