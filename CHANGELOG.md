@@ -59,6 +59,11 @@ by crates.io publishes of `libairspy-rs`.
   reports other opened boards. Reaching the end of a successful scan
   remains a normal exit
   ([#134](https://github.com/jasonherald/libairspy-rs/issues/134)).
+- The unpublished `airspy-tools` helpers `ms_output_mhz` and
+  `ms_int_output_mhz` now return `Result`. They reject invalid divider
+  indices, zero denominators and out-of-range fields with
+  `Error::InvalidParam`. The `airspy_si5351c -c` display is unchanged
+  ([#129](https://github.com/jasonherald/libairspy-rs/issues/129)).
 
 ## [0.4.1] - 2026-12-22
 

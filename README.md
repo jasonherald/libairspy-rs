@@ -323,6 +323,13 @@ at that point. A GPIO write needs both `-p` and `-n`, and a register write
 needs `-n`. A device failure stops the command with status 1. Earlier
 writes remain in effect, including any completed part of `airspy_r820t -c`.
 
+`airspy_si5351c -c` reports MS0 through MS7 in order, assuming an 800 MHz
+PLL. MS0 through MS5 use separate fractional register blocks. MS6 and MS7
+each read the shared integer block. If a denominator is zero, the command
+still prints the parameters and output divider and skips the frequency
+for that output. A failed register read stops the dump and any later
+operations.
+
 `airspy_gpio -r` reads levels and directions. `airspy_gpiodir -r` reads
 directions alone. To select one port, use `-p 2 -r`. Add a pin number
 to read a single pin, for example `-p 2 -n 16 -r`.
