@@ -8,9 +8,9 @@ mod tests {
     use std::os::unix::process::ExitStatusExt;
     use std::process::{Command, ExitCode};
 
-    use airspy_tools::gpio_cli::{GpioMode, GpioOp, dump_directions, replay_ops};
+    use airspy_tools::gpio_cli::{GpioAction, GpioMode, GpioOp, dump_directions, replay_ops};
     use airspy_tools::output;
-    use airspy_tools::reg_cli::{R820T_SPEC, reg_command, run_reg_command};
+    use airspy_tools::reg_cli::{R820T_SPEC, RegAction, reg_command, run_reg_command};
     use libairspy_rs::Error;
 
     const CASE: &str = "AIRSPY_TEST_READ_PIPE";
@@ -30,25 +30,22 @@ mod tests {
         replay_ops(
             &ops,
             GpioMode::Directions { force: true },
-            || Ok(Some(Radio)),
-            |_, scope| {
-                dump_directions(
+            |_| Ok(Some(Radio)),
+            |_, action, pipe| match action {
+                GpioAction::Read(scope) => dump_directions(
                     scope,
                     |_, _| {
                         eprintln!("read");
                         if fail_read { Err(Error::Busy) } else { Ok(1) }
                     },
                     |line| writeln!(pipe, "{line}"),
-                )
+                ),
+                GpioAction::Write(..) => {
+                    eprintln!("write");
+                    Ok(())
+                }
             },
-            |_, _, _, _| {
-                eprintln!("write");
-                Ok(())
-            },
-            |message| {
-                eprintln!("{message}");
-                Ok(())
-            },
+            pipe,
         )?
         .finish(usage)
     }
@@ -60,19 +57,22 @@ mod tests {
         run_reg_command(
             R820T_SPEC,
             &args,
-            || Ok(Some(Radio)),
-            |_, register| {
-                eprintln!("read");
-                writeln!(pipe, "{register}")?;
-                Ok(())
+            |_| Ok(Some(Radio)),
+            |_, action, pipe| match action {
+                RegAction::Read(register) => {
+                    eprintln!("read");
+                    writeln!(pipe, "{register}")?;
+                    Ok(())
+                }
+                RegAction::Write(..) => {
+                    eprintln!("write");
+                    Ok(())
+                }
+                RegAction::Config => unreachable!(),
             },
-            |_, _, _| {
-                eprintln!("write");
-                Ok(())
-            },
-            |_| Ok(()),
-            usage,
-        )
+            pipe,
+        )?
+        .finish(usage)
     }
 
     fn usage() -> io::Result<()> {

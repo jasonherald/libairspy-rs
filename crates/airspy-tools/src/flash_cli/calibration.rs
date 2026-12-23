@@ -62,6 +62,27 @@ mod tests {
     use crate::flash_cli::fake::{FakeFlash, FakeHandle, RECORD, RECORD_TRANSFER};
 
     #[test]
+    fn unconfirmed_calibration_never_opens_the_device_even_without_clap_validation() {
+        let matches = crate::flash_cli::fake::unconfirmed_write(calib_command(), "210");
+        let mut flash = FakeFlash::new();
+        let mut out = Vec::new();
+        let result = write_from_args(
+            &matches,
+            |_| Ok((flash.open(), 42)),
+            &mut out,
+            || unreachable!("protected an unconfirmed erase"),
+        );
+        assert_eq!(
+            result.expect_err("unconfirmed write"),
+            "calibration replacement requires --force"
+        );
+        assert_eq!(flash.releases, 0);
+        assert_eq!(flash.erases, 0);
+        assert_eq!(flash.writes, []);
+        assert_eq!(out, []);
+    }
+
+    #[test]
     fn serial_and_signed_correction_reach_the_selected_board() {
         let matches = calib_command()
             .try_get_matches_from(["t", "-w", "-1500", "--force", "-s", "0x1234"])

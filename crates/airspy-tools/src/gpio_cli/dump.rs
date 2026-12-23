@@ -101,7 +101,7 @@ fn read_pin(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::gpio_cli::{GpioMode, GpioOp, ReplayOutcome, replay_ops};
+    use crate::gpio_cli::{GpioAction, GpioMode, GpioOp, ReplayOutcome, replay_ops};
 
     // Independent of the Rust tables. Both C tools define PORT_NUM_MIN
     // through PORT_NUM_MAX as 0..=7 and PIN_NUM_MIN through PIN_NUM_MAX
@@ -226,19 +226,18 @@ mod tests {
             } else {
                 GpioMode::Directions { force: true }
             },
-            || Ok(Some(())),
-            |(), scope| {
-                if include_level {
+            |_| Ok(Some(())),
+            |(), action, _| match action {
+                GpioAction::Read(scope) if include_level => {
                     dump_levels(scope, |_, _| Ok(1), &mut direction, |_| Ok(()))
-                } else {
-                    dump_directions(scope, &mut direction, |_| Ok(()))
+                }
+                GpioAction::Read(scope) => dump_directions(scope, &mut direction, |_| Ok(())),
+                GpioAction::Write(port, pin, value) => {
+                    writes.push((port, pin, value));
+                    Ok(())
                 }
             },
-            |(), port, pin, value| {
-                writes.push((port, pin, value));
-                Ok(())
-            },
-            |_| Ok(()),
+            &mut io::sink(),
         )
         .expect("output");
         if let Some((port, pin)) = failure {

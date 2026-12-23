@@ -4,17 +4,10 @@ use std::io::{self, Write};
 use std::process::ExitCode;
 
 use airspy_tools::output;
-use libairspy_rs::{Device, Error};
+use libairspy_rs::Error;
 
 /// `AIRSPY_MAX_DEVICE` in `airspy_info.c`.
 const MAX_DEVICES: usize = 32;
-
-pub(super) fn open(serial: Option<u64>) -> libairspy_rs::Result<Device> {
-    match serial {
-        Some(serial) => Device::open_serial(serial),
-        None => Device::open(),
-    }
-}
 
 pub(super) fn open_devices<D>(
     mut open: impl FnMut() -> libairspy_rs::Result<D>,

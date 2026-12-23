@@ -28,7 +28,7 @@ struct Args {
 fn main() -> ExitCode {
     output::finish(inventory::run(
         Args::parse().serial_number,
-        discovery::open,
+        airspy_tools::open_device,
         &mut io::stdout(),
         &mut io::stderr(),
     ))

@@ -54,10 +54,15 @@ fn capture(
     serial: Option<u64>,
     replies: impl IntoIterator<Item = libairspy_rs::Result<Radio>>,
 ) -> (ExitCode, String, String) {
+    use clap::Parser as _;
+    let selection = serial.map(|number| format!("-s0x{number:x}"));
+    let args =
+        crate::Args::try_parse_from(std::iter::once("airspy_info").chain(selection.as_deref()))
+            .expect("parse serial");
     let mut replies = replies.into_iter();
     let (mut out, mut errors) = (Vec::new(), Vec::new());
     let status = run(
-        serial,
+        args.serial_number,
         |requested| {
             assert_eq!(requested, serial);
             replies.next().expect("extra discovery attempt")

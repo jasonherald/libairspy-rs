@@ -9,6 +9,14 @@ by crates.io publishes of `libairspy-rs`.
 
 ## [Unreleased]
 
+### Changed
+
+- The unpublished `airspy-tools` GPIO and register helpers now pass each
+  validated `GpioAction` or `RegAction` and the output writer to one handler.
+  `run_reg_command` returns a `ReplayOutcome` so callers can print usage to
+  the same writer. CLI behavior and the published driver API are unchanged
+  ([#141](https://github.com/jasonherald/libairspy-rs/issues/141)).
+
 ### Fixed
 
 - `airspy_rx -w` stops at the last complete sample frame below 4 GiB.

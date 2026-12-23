@@ -111,7 +111,15 @@ fn on_transfer(
 fn main() {
     // Keep Rust's ignored SIGPIPE. A closed pipe must reach bias cleanup.
     let args = Args::parse();
-    std::process::exit(run_cli(&args, run));
+    std::process::exit(run_cli(&args, |config| {
+        run(
+            config,
+            airspy_tools::open_device,
+            open_output,
+            install_signal_handler,
+            &DO_EXIT,
+        )
+    }));
 }
 
 /// Validate the parsed arguments before allowing any USB or output setup.
@@ -202,10 +210,31 @@ fn format_samplerate(config: &Config, wav_sample_per_sec: u32) -> String {
     )
 }
 
+// Setup must finish before the capture session can open its output.
+trait ReceiverSetup: RateDevice {
+    fn inferred_rates(&self) -> bool;
+    fn identity(&self) -> libairspy_rs::Result<libairspy_rs::PartIdSerial>;
+    fn configure(&mut self, step: CaptureStep) -> Result<(), ()>;
+}
+
+impl ReceiverSetup for Device {
+    fn inferred_rates(&self) -> bool {
+        self.samplerates_inferred()
+    }
+
+    fn identity(&self) -> libairspy_rs::Result<libairspy_rs::PartIdSerial> {
+        self.partid_serialno()
+    }
+
+    fn configure(&mut self, step: CaptureStep) -> Result<(), ()> {
+        step.apply(self)
+    }
+}
+
 /// The `airspy_board_partid_serialno_read` call and serial print
 /// from C `main()`.
-fn print_device_serial(device: &Device) -> Result<(), ()> {
-    match device.partid_serialno() {
+fn print_device_serial(device: &impl ReceiverSetup) -> Result<(), ()> {
+    match device.identity() {
         Ok(partid_serialno) => {
             rx_diagnostic!(
                 "Device Serial Number: 0x{:08X}{:08X}",
@@ -228,26 +257,30 @@ fn samplerate_notice(inferred: bool) -> Option<&'static str> {
 
 /// Confirm packing, receiver shutdown and gains before enabling bias
 /// power or opening a capture file. RX startup reuses the confirmed mode.
-fn open_configured_device(config: &Config) -> Result<(Device, u32), ()> {
-    let open_result = match config.serial_number {
-        Some(serial) => (Device::open_serial(serial), "airspy_open_sn()"),
-        None => (Device::open(), "airspy_open()"),
-    };
-    let mut device = match open_result {
-        (Ok(device), _) => device,
-        (Err(err), context) => {
+fn open_configured_device<D: ReceiverSetup>(
+    config: &Config,
+    open: impl FnOnce(Option<u64>) -> libairspy_rs::Result<D>,
+) -> Result<(D, u32), ()> {
+    let mut device = match open(config.serial_number) {
+        Ok(device) => device,
+        Err(err) => {
+            let context = if config.serial_number.is_some() {
+                "airspy_open_sn()"
+            } else {
+                "airspy_open()"
+            };
             print_error(context, &err);
             return Err(());
         }
     };
 
-    if let Some(notice) = samplerate_notice(device.samplerates_inferred()) {
+    if let Some(notice) = samplerate_notice(device.inferred_rates()) {
         rx_diagnostic!("{notice}");
     }
     let wav_sample_per_sec = configure_samplerate(&mut device, config)?;
     print_device_serial(&device)?;
 
-    configure_receiver(config, |step| step.apply(&mut device))?;
+    configure_receiver(config, |step| device.configure(step))?;
     Ok((device, wav_sample_per_sec))
 }
 
@@ -412,18 +445,17 @@ fn install_signal_handler() -> Result<(), ()> {
     })
 }
 
-fn run(config: &Config) -> i32 {
-    let Ok((device, rate)) = open_configured_device(config) else {
+fn run<D: ReceiverSetup + capture::Radio>(
+    config: &Config,
+    open: impl FnOnce(Option<u64>) -> libairspy_rs::Result<D>,
+    output: impl FnOnce(&Config) -> Result<Destination, ()>,
+    handler: impl FnOnce() -> Result<(), ()>,
+    interrupted: &AtomicBool,
+) -> i32 {
+    let Ok((device, rate)) = open_configured_device(config, open) else {
         return 1;
     };
-    capture::record(
-        device,
-        config,
-        rate,
-        open_output,
-        install_signal_handler,
-        &DO_EXIT,
-    )
+    capture::record(device, config, rate, output, handler, interrupted)
 }
 
 /// Normal stops are a signal, the `-n` limit or the WAV size cap.
@@ -879,7 +911,8 @@ mod tests {
 
             let mut config = capture_config(options);
             config.serial_number = Some(serial);
-            let (device, _) = open_configured_device(&config).expect("reopen");
+            let (device, _) =
+                open_configured_device(&config, airspy_tools::open_device).expect("reopen");
             let actual = [
                 device.r820t_read(LNA).expect("LNA") & (MODE | GAIN),
                 device.r820t_read(MIXER).expect("mixer") & (MODE | GAIN),

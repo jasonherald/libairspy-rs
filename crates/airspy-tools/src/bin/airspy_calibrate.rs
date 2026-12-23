@@ -36,36 +36,33 @@ fn read_calibration(
 }
 
 fn main() -> ExitCode {
-    let matches = calib_command().get_matches();
     run(
-        &matches,
-        || match open_flash_reader(&matches) {
-            Ok(device) => read_calibration(
-                |addr, buf| device.spiflash_read(addr, buf),
-                &mut io::stdout(),
-                &mut io::stderr(),
-            ),
-            Err(error) if error.kind() == io::ErrorKind::BrokenPipe => Err(error),
-            Err(error) => {
-                writeln!(io::stderr(), "Cannot open Airspy for reading: {error}")?;
-                Ok(ExitCode::FAILURE)
-            }
-        },
-        || write_calibration(&matches),
-        &mut std::io::stderr(),
+        &calib_command().get_matches(),
+        open_flash_reader,
+        libairspy_rs::Device::spiflash_read,
+        write_calibration,
+        &mut io::stdout(),
+        &mut io::stderr(),
     )
 }
 
-fn run(
+fn run<D>(
     matches: &clap::ArgMatches,
-    read: impl FnOnce() -> io::Result<ExitCode>,
-    write: impl FnOnce() -> Result<(), String>,
+    open: impl FnOnce(&clap::ArgMatches) -> io::Result<D>,
+    read: impl FnOnce(&D, u32, &mut [u8]) -> libairspy_rs::Result<()>,
+    write: impl FnOnce(&clap::ArgMatches) -> Result<(), String>,
+    out: &mut impl Write,
     errors: &mut impl Write,
 ) -> ExitCode {
     if matches.get_flag("read") {
-        return airspy_tools::output::finish(read());
+        return airspy_tools::output::finish(match open(matches) {
+            Ok(device) => read_calibration(|addr, buf| read(&device, addr, buf), out, errors),
+            Err(error) if error.kind() == io::ErrorKind::BrokenPipe => Err(error),
+            Err(error) => writeln!(errors, "Cannot open Airspy for reading: {error}")
+                .map(|()| ExitCode::FAILURE),
+        });
     }
-    match write() {
+    match write(matches) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             let _ = writeln!(errors, "Calibration failed: {error}");
@@ -165,46 +162,106 @@ mod tests {
     }
 
     #[test]
-    fn read_failure_returns_failure_without_a_write_diagnostic() {
-        let read = calib_command()
-            .try_get_matches_from(["t", "-r"])
-            .expect("read");
+    fn denied_open_never_reads_or_writes() {
+        let matches = calib_command()
+            .try_get_matches_from(["t", "-s", "42", "-r"])
+            .expect("parse");
         let mut errors = Vec::new();
-        let status = run(&read, || Ok(ExitCode::FAILURE), || Ok(()), &mut errors);
-        assert_eq!(status, ExitCode::FAILURE);
-        assert_eq!(errors, []);
+        let mut out = Vec::new();
+        let code = run(
+            &matches,
+            |args| {
+                assert_eq!(args.get_one::<u64>("serial"), Some(&42));
+                Err::<(), _>(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "USB access denied",
+                ))
+            },
+            |(), _, _| unreachable!(),
+            |_| unreachable!(),
+            &mut out,
+            &mut errors,
+        );
+        assert_eq!(code, ExitCode::FAILURE);
+        assert_eq!(out, []);
+        assert_eq!(
+            errors,
+            b"Cannot open Airspy for reading: USB access denied\n"
+        );
     }
 
     #[test]
-    fn read_and_confirmed_write_return_the_selected_result() {
-        let read = calib_command()
+    fn read_releases_the_device_even_if_it_disconnects() {
+        struct Guard<'a>(&'a mut bool);
+        impl Drop for Guard<'_> {
+            fn drop(&mut self) {
+                *self.0 = true;
+            }
+        }
+        let matches = calib_command()
             .try_get_matches_from(["t", "-r"])
-            .expect("read");
+            .expect("parse");
+        for fail in [false, true] {
+            let mut released = false;
+            let mut errors = Vec::new();
+            let status = run(
+                &matches,
+                |_| Ok(Guard(&mut released)),
+                |_, address, bytes| {
+                    assert_eq!(address, CALIB_OFFSET);
+                    if fail {
+                        return Err(libairspy_rs::Error::NotFound);
+                    }
+                    bytes.copy_from_slice(
+                        &Calib {
+                            header: CALIB_HEADER,
+                            timestamp: 0,
+                            correction_ppb: 210,
+                        }
+                        .to_le_bytes(),
+                    );
+                    Ok(())
+                },
+                |_| unreachable!(),
+                &mut Vec::new(),
+                &mut errors,
+            );
+            assert!(released);
+            if fail {
+                assert_eq!(status, ExitCode::FAILURE);
+                assert_eq!(
+                    errors,
+                    b"airspy_spiflash_read() failed: AIRSPY_ERROR_NOT_FOUND (-5)\n"
+                );
+            } else {
+                assert_eq!(status, ExitCode::SUCCESS);
+                assert_eq!(errors, []);
+            }
+        }
+    }
+
+    #[test]
+    fn confirmed_write_returns_the_selected_result_even_on_failed_diagnostics() {
         let write = calib_command()
             .try_get_matches_from(["t", "-w", "-1500", "--force"])
             .expect("write");
-        let mut full = std::io::Cursor::new([0_u8; 0]);
-        assert_eq!(
-            run(
-                &read,
-                || Ok(ExitCode::SUCCESS),
-                || Err("unexpected write".into()),
-                &mut full
-            ),
-            ExitCode::SUCCESS
-        );
-        assert_eq!(
-            run(&write, || Ok(ExitCode::FAILURE), || Ok(()), &mut full),
-            ExitCode::SUCCESS
-        );
-        assert_eq!(
-            run(
+        for (result, expected) in [
+            (Ok(()), ExitCode::SUCCESS),
+            (Err("verification failed".into()), ExitCode::FAILURE),
+        ] {
+            let code = run(
                 &write,
-                || Ok(ExitCode::SUCCESS),
-                || Err("verification failed".into()),
-                &mut full
-            ),
-            ExitCode::FAILURE
-        );
+                |_| -> io::Result<()> { unreachable!() },
+                |(), _, _| unreachable!(),
+                |args| {
+                    assert!(args.get_flag("force"));
+                    assert_eq!(args.get_one::<i32>("write"), Some(&-1500));
+                    result
+                },
+                &mut Vec::new(),
+                &mut io::Cursor::new([]),
+            );
+            assert_eq!(code, expected);
+        }
     }
 }

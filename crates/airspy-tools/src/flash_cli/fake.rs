@@ -26,6 +26,27 @@ pub(super) const IMAGE_LEN: usize = 2 * PAGE as usize + 1;
 pub(super) const IMAGE_TRANSFERS: [(u32, usize); 3] =
     [(0, PAGE as usize), (PAGE, PAGE as usize), (2 * PAGE, 1)];
 
+// Check clap first. Bypass only its confirmation rule in this test fixture
+// so an unconfirmed request also reaches the writer's independent check.
+pub(super) fn unconfirmed_write(command: clap::Command, value: &str) -> clap::ArgMatches {
+    let args = ["t", "-w", value];
+    let error = command
+        .clone()
+        .try_get_matches_from(args)
+        .expect_err("missing --force");
+    assert_eq!(
+        error.kind(),
+        clap::error::ErrorKind::MissingRequiredArgument
+    );
+    assert!(error.to_string().contains("--force"));
+    command
+        .mut_arg("write", |arg| {
+            arg.requires(clap::builder::Resettable::Reset)
+        })
+        .try_get_matches_from(args)
+        .expect("simulate missing confirmation")
+}
+
 pub(super) fn image(len: usize) -> Vec<u8> {
     let mut data = vec![0xa5; len];
     data[..4].copy_from_slice(&0x1009_1fe0_u32.to_le_bytes());

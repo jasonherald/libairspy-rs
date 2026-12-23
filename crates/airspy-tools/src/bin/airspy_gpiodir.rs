@@ -3,17 +3,16 @@
 //! tool's format. Read failures include the port and pin.
 
 use airspy_tools::gpio_cli::{
-    GpioMode, PIN_NUM_MAX, PIN_NUM_MIN, PORT_NUM_MAX, PORT_NUM_MIN, dump_directions, gpio_command,
-    open_from_matches, ops_from_matches, replay_ops,
+    GpioAction, GpioMode, PIN_NUM_MAX, PIN_NUM_MIN, PORT_NUM_MAX, PORT_NUM_MIN, dump_directions,
+    gpio_command, open_from_matches, ops_from_matches, replay_ops,
 };
 use airspy_tools::output::{self, OperationError};
+use libairspy_rs::Device;
 use libairspy_rs::commands::{GpioPin, GpioPort};
-use libairspy_rs::{Device, Error};
 use std::io::{self, Write};
 
 /// The C tool's `usage()`, including its reconfiguration warning.
-fn usage() -> io::Result<()> {
-    let mut out = io::stdout().lock();
+fn usage(out: &mut impl Write) -> io::Result<()> {
     writeln!(
         out,
         "WARNING this tool reconfigure GPIO Direction IN/OUT and can destroy GPIO/MCU in case of mistake"
@@ -57,22 +56,17 @@ fn usage() -> io::Result<()> {
 
 /// `write_port_pin` in `airspy_gpiodir.c`.
 fn write_port_pin(
-    device: &Device,
+    out: &mut impl Write,
+    result: libairspy_rs::Result<()>,
     port: GpioPort,
     pin: GpioPin,
     value: u8,
 ) -> Result<(), OperationError> {
-    output::device_result(
-        io::stdout(),
-        "airspy_gpiodir_write()",
-        device.gpiodir_write(port, pin, value),
-    )?;
+    output::device_result(&mut *out, "airspy_gpiodir_write()", result)?;
     writeln!(
-        io::stdout(),
+        out,
         "0x{:02X} -> gpiodir[{}][{:2}]",
-        value,
-        port as u8,
-        pin as u8
+        value, port as u8, pin as u8
     )?;
     Ok(())
 }
@@ -90,44 +84,67 @@ fn command() -> clap::Command {
     )
 }
 
+struct Directions<Direction, Set> {
+    direction: Direction,
+    write: Set,
+}
+
 fn main() -> std::process::ExitCode {
     let matches = command().get_matches();
     output::finish(run(
         &matches,
-        || open_from_matches(&matches),
-        Device::gpiodir_read,
-        write_port_pin,
+        airspy_tools::open_device,
+        Directions {
+            direction: Device::gpiodir_read,
+            write: Device::gpiodir_write,
+        },
+        &mut io::stdout(),
     ))
 }
 
-fn run<D>(
+fn run<D, Direction, Set>(
     matches: &clap::ArgMatches,
-    open: impl FnOnce() -> io::Result<Option<D>>,
-    mut direction: impl FnMut(&D, GpioPort, GpioPin) -> Result<u8, Error>,
-    write: impl FnMut(&D, GpioPort, GpioPin, u8) -> Result<(), OperationError>,
-) -> io::Result<std::process::ExitCode> {
+    open: impl FnOnce(Option<u64>) -> libairspy_rs::Result<D>,
+    mut pins: Directions<Direction, Set>,
+    out: &mut impl Write,
+) -> io::Result<std::process::ExitCode>
+where
+    Direction: FnMut(&D, GpioPort, GpioPin) -> libairspy_rs::Result<u8>,
+    Set: FnMut(&D, GpioPort, GpioPin, u8) -> libairspy_rs::Result<()>,
+{
     replay_ops(
         &ops_from_matches(matches),
         GpioMode::Directions {
             force: matches.get_flag("force"),
         },
-        open,
-        |device, scope| {
-            dump_directions(
+        |out| open_from_matches(matches, open, out),
+        |device, action, out| match action {
+            GpioAction::Read(scope) => dump_directions(
                 scope,
-                |port, pin| direction(device, port, pin),
-                |line| writeln!(io::stdout(), "{line}"),
-            )
+                |port, pin| (pins.direction)(device, port, pin),
+                |line| writeln!(out, "{line}"),
+            ),
+            GpioAction::Write(port, pin, value) => write_port_pin(
+                out,
+                (pins.write)(device, port, pin, value),
+                port,
+                pin,
+                value,
+            ),
         },
-        write,
-        |line| writeln!(io::stdout(), "{line}"),
+        out,
     )?
-    .finish(usage)
+    .finish(|| usage(out))
 }
+
+#[cfg(test)]
+#[path = "tests/usage.rs"]
+mod usage_tests;
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use libairspy_rs::Error;
     use std::process::ExitCode;
 
     #[test]
@@ -140,22 +157,55 @@ mod tests {
             (Err(Error::NotFound), ExitCode::FAILURE),
         ] {
             let mut reads = Vec::new();
+            let mut out = Vec::new();
             let code = run(
                 &matches,
-                || Ok(Some(())),
-                |(), port, pin| {
-                    reads.push((port, pin));
-                    Ok(1)
+                |_| Ok(()),
+                Directions {
+                    direction: |(): &(), port, pin| {
+                        reads.push((port, pin));
+                        Ok(1)
+                    },
+                    write: |(): &(), _, _, _| result.clone(),
                 },
-                |(), _, _, _| result.clone().map_err(OperationError::Device),
+                &mut out,
             )
             .expect("output");
             assert_eq!(code, expected);
             if expected == ExitCode::SUCCESS {
+                assert_eq!(out, b"0x01 -> gpiodir[0][ 1]\ngpiodir[0][ 1] -> out(1)\n");
                 assert_eq!(reads, [(GpioPort::Port0, GpioPin::Pin1)]);
             } else {
+                let text = String::from_utf8(out).expect("diagnostic");
+                assert!(
+                    text.starts_with("airspy_gpiodir_write() failed: AIRSPY_ERROR_NOT_FOUND (-5)"),
+                    "{text}"
+                );
+                assert!(text.contains("Usage:"), "{text}");
                 assert_eq!(reads, []);
             }
         }
+    }
+
+    #[test]
+    fn missing_confirmation_rejects_even_a_valid_target_before_open() {
+        let matches = command()
+            .try_get_matches_from(["t", "-p", "0", "-n", "1", "-r", "-w", "1"])
+            .expect("parse");
+        let mut out = Vec::new();
+        let status = run(
+            &matches,
+            |_| -> libairspy_rs::Result<()> { unreachable!("unconfirmed write opened a device") },
+            Directions {
+                direction: |(): &(), _, _| unreachable!(),
+                write: |(): &(), _, _, _| unreachable!(),
+            },
+            &mut out,
+        )
+        .expect("diagnostic");
+        assert_eq!(status, ExitCode::FAILURE);
+        let text = String::from_utf8(out).expect("warning");
+        assert!(text.starts_with("error: -w reconfigures GPIO direction"));
+        assert!(text.contains("--force"));
     }
 }

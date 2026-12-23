@@ -18,6 +18,25 @@ pub mod rx_cli;
 mod test_io;
 pub mod wav;
 
+/// Open a receiver for an ordinary CLI command, using the first available
+/// board only when no serial was supplied. Flash writes use the stricter
+/// [`libairspy_rs::Device::open_verified`] instead.
+pub fn open_device(serial: Option<u64>) -> libairspy_rs::Result<libairspy_rs::Device> {
+    open_with(
+        serial,
+        libairspy_rs::Device::open,
+        libairspy_rs::Device::open_serial,
+    )
+}
+
+fn open_with<D>(
+    serial: Option<u64>,
+    first: impl FnOnce() -> libairspy_rs::Result<D>,
+    selected: impl FnOnce(u64) -> libairspy_rs::Result<D>,
+) -> libairspy_rs::Result<D> {
+    serial.map_or_else(first, selected)
+}
+
 /// Invalid syntax or overflow in an unsigned CLI argument
 /// (C returns `AIRSPY_ERROR_INVALID_PARAM`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -68,6 +87,29 @@ pub fn serial_arg() -> clap::Arg {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn device_selection_never_falls_back_to_another_board() {
+        assert_eq!(
+            open_with(None, || Ok(42), |_| unreachable!()).expect("first board"),
+            42
+        );
+        for serial in [0, 42, u64::MAX] {
+            assert_eq!(
+                open_with(Some(serial), || unreachable!(), Ok).expect("selected board"),
+                serial
+            );
+            let denied = open_with(
+                Some(serial),
+                || unreachable!(),
+                |requested| {
+                    assert_eq!(requested, serial);
+                    Err::<(), _>(libairspy_rs::Error::Busy)
+                },
+            );
+            assert!(matches!(denied, Err(libairspy_rs::Error::Busy)));
+        }
+    }
 
     #[test]
     fn parses_decimal_hex_and_binary_like_c_parse_u64() {

@@ -5,7 +5,7 @@
 
 use airspy_tools::gpio_cli::open_from_matches;
 use airspy_tools::output::{self, OperationError};
-use airspy_tools::reg_cli::{R820T_SPEC, reg_command, run_reg_command};
+use airspy_tools::reg_cli::{R820T_SPEC, RegAction, reg_command, run_reg_command};
 use libairspy_rs::Device;
 use std::io::{self, Write};
 
@@ -25,8 +25,7 @@ const CONF_R820T: [u8; 27] = [
 ];
 
 /// The C tool's `usage()`.
-fn usage() -> io::Result<()> {
-    let mut out = io::stdout().lock();
+fn usage(out: &mut impl Write) -> io::Result<()> {
     writeln!(out, "Usage:")?;
     writeln!(
         out,
@@ -60,34 +59,38 @@ fn usage() -> io::Result<()> {
 }
 
 /// `dump_register` in `airspy_r820t.c` (uppercase hex).
-fn dump_register(device: &Device, register: u8) -> Result<(), OperationError> {
-    let value = output::device_result(
-        io::stdout(),
-        "airspy_r820t_read()",
-        device.r820t_read(register),
-    )?;
-    writeln!(io::stdout(), "[{register:3}] -> 0x{value:02X}")?;
+fn dump_register(
+    out: &mut impl Write,
+    register: u8,
+    result: libairspy_rs::Result<u8>,
+) -> Result<(), OperationError> {
+    let value = output::device_result(&mut *out, "airspy_r820t_read()", result)?;
+    writeln!(out, "[{register:3}] -> 0x{value:02X}")?;
     Ok(())
 }
 
 /// `write_register` in `airspy_r820t.c` (zero-padded uppercase hex).
-fn write_register(device: &Device, register: u8, value: u8) -> Result<(), OperationError> {
-    output::device_result(
-        io::stdout(),
-        "airspy_r820t_write()",
-        device.r820t_write(register, value),
-    )?;
-    writeln!(io::stdout(), "0x{value:02X} -> [{register:3}]")?;
+fn write_register(
+    out: &mut impl Write,
+    register: u8,
+    value: u8,
+    result: libairspy_rs::Result<()>,
+) -> Result<(), OperationError> {
+    output::device_result(&mut *out, "airspy_r820t_write()", result)?;
+    writeln!(out, "0x{value:02X} -> [{register:3}]")?;
     Ok(())
 }
 
 /// `configure_registers` in `airspy_r820t.c`: write the default
 /// table to registers 5..=31, printing each, stopping on failure.
-fn configure_registers(device: &Device) -> Result<(), OperationError> {
+fn configure_registers(
+    out: &mut impl Write,
+    write: impl Fn(u8, u8) -> libairspy_rs::Result<()>,
+) -> Result<(), OperationError> {
     for (i, value) in CONF_R820T.iter().enumerate() {
         #[allow(clippy::cast_possible_truncation)]
         let register = CONF_R820T_START_REG + i as u8;
-        write_register(device, register, *value)?;
+        write_register(out, register, *value, write(register, *value))?;
     }
     Ok(())
 }
@@ -101,66 +104,177 @@ fn command() -> clap::Command {
 }
 
 fn main() -> std::process::ExitCode {
-    let matches = command().get_matches();
-    output::finish(run_reg_command(
-        R820T_SPEC,
-        &matches,
-        || open_from_matches(&matches),
-        dump_register,
-        write_register,
-        configure_registers,
-        usage,
+    output::finish(run(
+        &command().get_matches(),
+        airspy_tools::open_device,
+        Device::r820t_read,
+        Device::r820t_write,
+        &mut io::stdout(),
     ))
 }
+
+fn run<D>(
+    matches: &clap::ArgMatches,
+    open: impl FnOnce(Option<u64>) -> libairspy_rs::Result<D>,
+    read: impl Fn(&D, u8) -> libairspy_rs::Result<u8>,
+    write: impl Fn(&D, u8, u8) -> libairspy_rs::Result<()>,
+    out: &mut impl Write,
+) -> io::Result<std::process::ExitCode> {
+    run_reg_command(
+        R820T_SPEC,
+        matches,
+        |out| open_from_matches(matches, open, out),
+        |device, action, out| match action {
+            RegAction::Read(register) => dump_register(out, register, read(device, register)),
+            RegAction::Write(register, value) => {
+                write_register(out, register, value, write(device, register, value))
+            }
+            RegAction::Config => {
+                configure_registers(out, |register, value| write(device, register, value))
+            }
+        },
+        out,
+    )?
+    .finish(|| usage(out))
+}
+
+#[cfg(test)]
+#[path = "tests/usage.rs"]
+mod usage_tests;
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use libairspy_rs::Error;
+    use std::cell::{Cell, RefCell};
     use std::process::ExitCode;
 
-    #[test]
-    fn register_dump_failure_stops_before_configuration() {
+    struct Radio<'a>(&'a Cell<usize>);
+
+    impl Drop for Radio<'_> {
+        fn drop(&mut self) {
+            self.0.set(self.0.get() + 1);
+        }
+    }
+
+    struct Trace {
+        code: ExitCode,
+        reads: Vec<u8>,
+        writes: Vec<(u8, u8)>,
+        text: String,
+    }
+
+    fn dump_then_configure(failure: Option<u8>) -> Trace {
         let matches = command()
             .try_get_matches_from(["t", "-r", "-n", "5", "-w", "42", "-c"])
             .expect("parse");
-        for failure in [Some(5), None] {
-            let mut reads = Vec::new();
-            let mut writes = Vec::new();
-            let mut configured = false;
-            let code = run_reg_command(
-                R820T_SPEC,
+        let reads = RefCell::new(Vec::new());
+        let writes = RefCell::new(Vec::new());
+        let mut out = Vec::new();
+        let code = run(
+            &matches,
+            |serial| {
+                assert_eq!(serial, None);
+                Ok(())
+            },
+            |(), register| {
+                reads.borrow_mut().push(register);
+                if Some(register) == failure {
+                    Err(Error::NotFound)
+                } else {
+                    Ok(0xab)
+                }
+            },
+            |(), register, value| {
+                writes.borrow_mut().push((register, value));
+                Ok(())
+            },
+            &mut out,
+        )
+        .expect("output");
+        Trace {
+            code,
+            reads: reads.into_inner(),
+            writes: writes.into_inner(),
+            text: String::from_utf8(out).expect("register dump"),
+        }
+    }
+
+    #[test]
+    fn register_dump_failure_stops_before_configuration() {
+        let trace = dump_then_configure(Some(5));
+        assert_eq!(trace.code, ExitCode::FAILURE);
+        assert_eq!(trace.reads, (0..=5).collect::<Vec<_>>());
+        assert_eq!(trace.writes, []);
+        assert!(trace.text.starts_with("[  0] -> 0xAB\n"));
+        assert!(
+            trace
+                .text
+                .contains("airspy_r820t_read() failed: AIRSPY_ERROR_NOT_FOUND (-5)\nUsage:")
+        );
+    }
+
+    #[test]
+    fn complete_dump_precedes_the_write_and_configuration() {
+        let trace = dump_then_configure(None);
+        assert_eq!(trace.code, ExitCode::SUCCESS);
+        assert_eq!(
+            trace.reads,
+            (0..=R820T_SPEC.register_max).collect::<Vec<_>>()
+        );
+        assert!(trace.text.starts_with("[  0] -> 0xAB\n"));
+        // Independent fixture from conf_r820t in airspy_r820t.c, registers 5–31.
+        let defaults = [
+            0x12, 0x32, 0x75, 0xc0, 0x40, 0xd6, 0x6c, 0x40, 0x63, 0x75, 0x68, 0x6c, 0x83, 0x80,
+            0x00, 0x0f, 0x00, 0xc0, 0x30, 0x48, 0xcc, 0x60, 0x00, 0x54, 0xae, 0x4a, 0xc0,
+        ];
+        let mut expected = vec![(5, 42)];
+        expected.extend((5..=31).zip(defaults));
+        assert_eq!(trace.writes, expected);
+        assert!(trace.text.contains("0x2A -> [  5]\n0x12 -> [  5]\n"));
+        assert!(trace.text.ends_with("0xC0 -> [ 31]\n"));
+    }
+
+    #[test]
+    fn failed_configuration_stops_before_the_next_request_and_releases_the_radio() {
+        let matches = command()
+            .try_get_matches_from(["t", "-s", "0x2a", "-c", "-r"])
+            .expect("parse");
+        for failed in CONF_R820T_START_REG..=R820T_SPEC.register_max {
+            let releases = Cell::new(0);
+            let writes = RefCell::new(Vec::new());
+            let mut out = Vec::new();
+            let code = run(
                 &matches,
-                || Ok(Some(())),
-                |(), register| {
-                    reads.push(register);
-                    if Some(register) == failure {
-                        Err(libairspy_rs::Error::NotFound.into())
+                |serial| {
+                    assert_eq!(serial, Some(42));
+                    Ok(Radio(&releases))
+                },
+                |_, _| unreachable!("read after failed configuration"),
+                |_, register, _| {
+                    writes.borrow_mut().push(register);
+                    if register == failed {
+                        Err(Error::NotFound)
                     } else {
                         Ok(())
                     }
                 },
-                |(), register, value| {
-                    writes.push((register, value));
-                    Ok(())
-                },
-                |()| {
-                    configured = true;
-                    Ok(())
-                },
-                usage,
+                &mut out,
             )
-            .expect("output");
-            if let Some(register) = failure {
-                assert_eq!(code, ExitCode::FAILURE);
-                assert_eq!(reads, (0..=register).collect::<Vec<_>>());
-                assert_eq!(writes, []);
-                assert!(!configured);
-            } else {
-                assert_eq!(code, ExitCode::SUCCESS);
-                assert_eq!(reads, (0..=R820T_SPEC.register_max).collect::<Vec<_>>());
-                assert_eq!(writes, [(5, 42)]);
-                assert!(configured);
-            }
+            .expect("diagnostic");
+            assert_eq!(code, ExitCode::FAILURE);
+            assert_eq!(releases.get(), 1);
+            assert_eq!(
+                writes.into_inner(),
+                (CONF_R820T_START_REG..=failed).collect::<Vec<_>>()
+            );
+            let text = String::from_utf8(out).expect("diagnostic");
+            assert!(text.starts_with("Board serial number to open: 0x000000000000002A\n"));
+            assert_eq!(
+                text.matches("airspy_r820t_write() failed: AIRSPY_ERROR_NOT_FOUND (-5)")
+                    .count(),
+                1
+            );
         }
     }
 }
