@@ -1,7 +1,7 @@
 //! Device-gated integration tests — the M6 hardware-validation suite.
 //!
-//! Every test here talks to a real Airspy over USB and is therefore
-//! `#[ignore]`d so CI (and any hardware-free machine) stays green.
+//! The measurement tests use synthetic transfers and run in CI.
+//! Only tests that talk to a real Airspy over USB are `#[ignore]`d.
 //! With an Airspy connected, run them single-threaded — the tests
 //! share one physical device and each opens it exclusively:
 //!
@@ -18,6 +18,9 @@ use std::time::{Duration, Instant};
 use libairspy_rs::commands::{BoardId, SampleType};
 use libairspy_rs::reader::SampleBlock;
 use libairspy_rs::{Device, list_devices};
+
+#[path = "device/sustained.rs"]
+mod sustained;
 
 /// A tuning target for the streaming tests. The content of the
 /// spectrum does not matter (no antenna may be attached); 100 MHz is
@@ -393,51 +396,29 @@ mod tests {
 
     #[test]
     #[ignore = "requires Airspy hardware"]
-    fn sustained_capture_has_no_drops() {
-        const CAPTURE_SECONDS: u64 = 3;
-
+    fn sustained_capture_has_no_drops() -> Result<(), String> {
         let mut device = Device::open().expect("open");
-        device.set_samplerate(0).expect("rate (index 0 = fastest)");
-        device.set_freq(TEST_FREQ_HZ).expect("freq");
         device
             .set_sample_type(SampleType::Int16Iq)
             .expect("int16 iq");
+        let nominal = device.select_samplerate(0).expect("rate at index 0");
+        device.set_freq(TEST_FREQ_HZ).expect("freq");
 
-        let rates = device.samplerates();
-        let nominal = rates.first().copied().expect("a rate");
-
-        let started = Instant::now();
-        let (device, (dropped, frames)) = with_stall_guard(device, move |device| {
-            let mut dropped = 0u64;
-            let mut frames = 0u64;
+        let (device, result) = with_stall_guard(device, move |device| {
             let iter = device.rx_blocks().expect("rx_blocks");
-            for transfer in iter {
-                dropped += transfer.dropped_samples;
-                if let SampleBlock::Int16(samples) = &transfer.samples {
-                    frames += samples.len() as u64 / 2;
-                }
-                if started.elapsed() >= Duration::from_secs(CAPTURE_SECONDS) {
-                    break;
-                }
-            }
-            (dropped, frames)
+            sustained::measure(iter, nominal, Instant::now)
         });
-        drop(device);
-        let elapsed = started.elapsed().as_secs_f64();
-        // Frame counts over a few seconds sit far below 2^52.
-        #[allow(clippy::cast_precision_loss)]
-        let rate = frames as f64 / elapsed;
+        let capture = result
+            .map_err(|error| format!("{error}, RX termination: {:?}", device.rx_termination()))?;
         println!(
-            "sustained: {frames} IQ frames in {elapsed:.2}s = {:.3} MSPS (nominal {:.1}), dropped {dropped}",
-            rate / 1e6,
-            f64::from(nominal) / 1e6
+            "sustained: {} IQ frames in {:.3}s = {:.3} MSPS (nominal {:.1}), dropped {}",
+            capture.frames,
+            capture.elapsed.as_secs_f64(),
+            capture.rate_hz() / 1e6,
+            f64::from(nominal) / 1e6,
+            capture.dropped
         );
-        assert_eq!(dropped, 0, "dropped samples during sustained capture");
-        // Within 10% of nominal proves the pipeline keeps up.
-        assert!(
-            rate > f64::from(nominal) * 0.9,
-            "throughput {rate} too far below nominal {nominal}"
-        );
+        Ok(())
     }
 
     #[test]
