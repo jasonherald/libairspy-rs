@@ -265,6 +265,55 @@ rates. It checks the IQ and real rates at each index and verifies the
 For legacy rc3, add `--skip samplerate_table_is_populated` after the
 device suite's `--`. Its fixed rates are inferred and tested offline.
 
+### Windows RX scheduling
+
+On Windows, upstream requests `THREAD_PRIORITY_HIGHEST` for its
+[consumer](https://github.com/airspy/airspyone_host/blob/bd15be38e91ebaa3e0bebb1e320255bde4ccf059/libairspy/src/airspy.c#L340-L352)
+and [transfer worker](https://github.com/airspy/airspyone_host/blob/bd15be38e91ebaa3e0bebb1e320255bde4ccf059/libairspy/src/airspy.c#L493-L503).
+Rust leaves both threads at the platform defaults. The callback runs on
+the consumer thread. Blocking it can fill the eight-block ring even if
+the reader keeps up.
+
+For a hardware measurement, close other radio applications and connect
+one idle Airspy that advertises 10 MSPS IQ. Run this in PowerShell from
+the repository root. It tunes to 100 MHz and leaves bias power alone.
+
+```powershell
+git rev-parse HEAD
+rustc -Vv
+foreach ($trial in 1..3) {
+    Write-Output "Trial $trial"
+    cargo test --locked -p libairspy-rs --release --test rx_scheduling -- --ignored --exact tests::hardware_rx --nocapture
+    if ($LASTEXITCODE -ne 0) { throw "RX trial $trial failed" }
+}
+```
+
+Each trial uses unpacked Int16 IQ and starts timing at the first callback.
+It reports elapsed seconds, delivered IQ frames, MSPS and the sum of
+`dropped_samples` in each interval.
+
+| Interval | Workload | Hardware check |
+| --- | --- | --- |
+| Baseline | 256 blocks with a fast callback | Above 9 MSPS, zero reported drops |
+| Pressure | Pause the callback once for 500 ms, then collect 64 blocks | At least one reported drop |
+| Recovery | 256 more blocks with a fast callback | Above 9 MSPS, zero reported drops |
+
+The pressure interval includes the pause and time to drain queued blocks.
+The driver reports full-ring losses on later deliveries. These counters
+cannot detect every loss on the radio or USB bus. Keep all three results
+with the Windows build, CPU, power plan, USB controller, firmware and
+background workload. Repeat under the same conditions before attributing
+a baseline or recovery failure to scheduling.
+
+Windows CI also runs the same callback with paced mock transfers through
+the Rust workers. It checks backpressure and reports timings in the job
+summary. Only a connected radio exercises the Windows USB path. To repeat
+the simulation without a radio, run
+
+```sh
+cargo test --locked -p libairspy-rs --lib --release --all-features -- --ignored --exact stream::scheduling::tests::paced_rx --nocapture
+```
+
 ### CLI test coverage
 
 `cargo test -p airspy-tools --test cli_smoke` checks the help text, error
