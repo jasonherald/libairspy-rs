@@ -574,6 +574,13 @@ clippy (`-D warnings`), tests, cargo-deny, cargo-audit, and CodeQL.
 - `libairspy-rs` crate: [BSD-3-Clause AND MIT](crates/libairspy/LICENSE)
 - `airspy-tools` crate: [GPL-2.0-or-later](crates/airspy-tools/LICENSE)
 
+Run `cargo deny --locked check all` from the workspace root to check
+dependencies with both optional runtime adapters enabled. Each dependency
+must offer a permissive license option listed in [deny.toml](deny.toml).
+Only the unpublished `airspy-tools` package has a GPL exception. CI also
+checks that its name resolves uniquely to the local CLI. Review the
+exception when changing the CLI package version.
+
 [`nusb`]: https://crates.io/crates/nusb
 [`libairspy-rs`]: https://crates.io/crates/libairspy-rs
 [`librtlsdr-rs`]: https://github.com/jasonherald/librtlsdr-rs

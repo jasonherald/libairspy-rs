@@ -2,6 +2,8 @@
 # https://embarkstudios.github.io/cargo-deny/
 
 [graph]
+# Include the driver's optional Tokio and smol adapters in local checks too.
+all-features = true
 targets = [
     "x86_64-unknown-linux-gnu",
     "aarch64-unknown-linux-gnu",
@@ -20,38 +22,26 @@ feature-depth = 1
 ignore = []
 
 # =============================================================================
-# Licenses — only allow known-good open source licenses
+# Licenses — require a permissive license option for every dependency
 # =============================================================================
-# License policy for this workspace: `libairspy-rs` is BSD-3-Clause (faithful
-# port of the BSD-3-Clause libairspy C source) and must stay redistributable
-# under permissive terms — its dependency tree must contain NO copyleft.
-# `airspy-tools` is GPL-2.0-or-later (port of the GPL airspy-tools), which is
-# why GPL/LGPL appear in the allowlist at all: they cover the tools crate
-# itself. cargo-deny can't express a per-crate policy, so any copyleft
-# license appearing in a NEW third-party dependency must be caught in review
-# — it is only acceptable underneath airspy-tools, never libairspy-rs.
+# libairspy-rs is BSD-3-Clause AND MIT. The GPL exception belongs only to
+# the unpublished CLI package. Its dependencies follow the same policy as
+# the driver's, including dependencies shared by both crates.
 [licenses]
 allow = [
     "MIT",
     "Apache-2.0",
     "Apache-2.0 WITH LLVM-exception",
-    "ISC",
-    "CC0-1.0",
-    "MPL-2.0",
     "Unicode-3.0",
     "Unlicense",
     "BSD-2-Clause",
     "BSD-3-Clause",
     "Zlib",
-    "0BSD",
-    "BSL-1.0",
-    "GPL-2.0",
-    "GPL-2.0-or-later",
-    "LGPL-2.0-or-later",
-    "LGPL-2.1-or-later",
 ]
 confidence-threshold = 0.8
-exceptions = []
+exceptions = [
+    { crate = "airspy-tools@0.1.0", allow = ["GPL-2.0-or-later"] },
+]
 
 [licenses.private]
 ignore = false
