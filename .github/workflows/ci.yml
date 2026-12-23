@@ -54,12 +54,28 @@ jobs:
           # Follow subprocesses too. Discovery is a regression even if the
           # runner has no Airspy attached and enumeration returns nothing.
           trace="$RUNNER_TEMP/airspy-tests.trace"
-          strace -qq -f -s 256 -e trace=%file,ioctl -o "$trace" \
-            cargo test --workspace --all-features --locked
-          test -s "$trace"
-          if grep -qE '/sys/(bus/usb|class/usb|devices/[^"]*/usb[0-9])|/dev/(bus/usb|usb|hidraw)|USBDEVFS_' "$trace"; then
+          usb='/sys/(bus/usb|class/usb|devices/[^"]*/usb[0-9])|/dev/(bus/usb|usb|hidraw)|USBDEVFS_'
+          trace_files() {
+            strace -qq -f -s 256 -e trace=%file,ioctl -o "$trace" "$@"
+            test -s "$trace"
+          }
+
+          # Only the child gets the complete fixture path in its arguments.
+          fixture=$(mktemp -d)
+          mkdir -p "$fixture/dev/bus/usb"
+          trace_files sh -s -- "$fixture" <<'PROBE'
+          stat "$1/dev/bus/usb" >/dev/null &
+          wait "$!"
+          PROBE
+          grep -qE "$usb" "$trace"
+
+          trace_files cargo test --workspace --all-features --locked
+          if grep -qE "$usb" "$trace"; then
             echo "::error::Ordinary tests attempted USB access"
             exit 1
+          else
+            # A grep error must fail the check too. Only 1 means no match.
+            test "$?" -eq 1
           fi
 
   feature-matrix:
@@ -242,15 +258,30 @@ jobs:
         run: cargo install --locked cargo-llvm-cov --version 0.9.4
       - name: Workspace coverage (LCOV)
         run: cargo llvm-cov --locked --workspace --all-features --lcov --output-path lcov.info
-      - name: CLI production coverage
-        run: |
-          python3 -B scripts/test_cli_coverage.py
-          python3 scripts/cli_coverage.py lcov.info >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: lcov
           path: lcov.info
           retention-days: 7
+
+  # Report CLI coverage independently so a summary failure cannot prevent
+  # upload of the full workspace report. No Codacy credentials are needed.
+  cli-coverage:
+    name: CLI production coverage
+    needs: codacy-coverage
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: lcov
+      - name: Summarize production lines by tool
+        run: |
+          python3 -B scripts/test_cli_coverage.py
+          python3 scripts/cli_coverage.py lcov.info >> "$GITHUB_STEP_SUMMARY"
 
   # Upload-only job: no checkout, no workspace code — just the LCOV
   # artifact and a pinned, checksum-verified reporter binary. Skips

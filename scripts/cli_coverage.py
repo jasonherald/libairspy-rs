@@ -4,15 +4,20 @@ import sys
 from pathlib import Path
 
 
-def test_lines(source):
-    """Exclude top-level inline test modules in rustfmt-formatted binaries."""
+def inline_test_lines(source):
+    """Locate #[cfg(test)] mod tests blocks at any rustfmt indentation."""
     excluded = set()
     lines = source.splitlines()
     for index, line in enumerate(lines):
-        if line == "mod tests {" and index and lines[index - 1] == "#[cfg(test)]":
-            # Rustfmt leaves the closing brace of a top-level module in column 1.
-            end = lines.index("}", index + 1)
-            excluded.update(range(index + 1, end + 2))
+        if not index or line.lstrip() != "mod tests {":
+            continue
+        indent = line.removesuffix("mod tests {")
+        if lines[index - 1] != indent + "#[cfg(test)]":
+            continue
+        # Rustfmt aligns the module's closing brace with its declaration.
+        # Inner functions and modules close at a greater indentation.
+        end = lines.index(indent + "}", index + 1)
+        excluded.update(range(index, end + 2))
     return excluded
 
 
@@ -47,7 +52,7 @@ def count_lines(report, directory):
         if "tests" in relative.parts or path.name == "tests.rs":
             continue
         tool = Path(relative.parts[0]).stem
-        excluded = test_lines(path.read_text(encoding="utf-8"))
+        excluded = inline_test_lines(path.read_text(encoding="utf-8"))
         counts[tool].extend(count > 0 for n, count in lines.items() if n not in excluded)
     return {tool: (sum(lines), len(lines)) for tool, lines in counts.items()}
 

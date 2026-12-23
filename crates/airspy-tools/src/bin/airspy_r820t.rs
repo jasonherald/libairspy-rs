@@ -5,7 +5,7 @@
 
 use airspy_tools::gpio_cli::open_from_matches;
 use airspy_tools::output::{self, OperationError};
-use airspy_tools::reg_cli::{R820T_SPEC, reg_command, run_reg_command};
+use airspy_tools::reg_cli::{R820T_SPEC, RegAction, reg_command, run_reg_command};
 use libairspy_rs::Device;
 use std::io::{self, Write};
 
@@ -124,11 +124,15 @@ fn run<D>(
         R820T_SPEC,
         matches,
         |out| open_from_matches(matches, open, out),
-        |device, register, out| dump_register(out, register, read(device, register)),
-        |device, register, value, out| {
-            write_register(out, register, value, write(device, register, value))
+        |device, action, out| match action {
+            RegAction::Read(register) => dump_register(out, register, read(device, register)),
+            RegAction::Write(register, value) => {
+                write_register(out, register, value, write(device, register, value))
+            }
+            RegAction::Config => {
+                configure_registers(out, |register, value| write(device, register, value))
+            }
         },
-        |device, out| configure_registers(out, |register, value| write(device, register, value)),
         out,
     )?
     .finish(|| usage(out))
@@ -153,66 +157,82 @@ mod tests {
         }
     }
 
-    #[test]
-    fn register_dump_failure_stops_before_configuration() {
+    struct Trace {
+        code: ExitCode,
+        reads: Vec<u8>,
+        writes: Vec<(u8, u8)>,
+        text: String,
+    }
+
+    fn dump_then_configure(failure: Option<u8>) -> Trace {
         let matches = command()
             .try_get_matches_from(["t", "-r", "-n", "5", "-w", "42", "-c"])
             .expect("parse");
-        for failure in [Some(5), None] {
-            let reads = RefCell::new(Vec::new());
-            let writes = RefCell::new(Vec::new());
-            let mut out = Vec::new();
-            let code = run(
-                &matches,
-                |serial| {
-                    assert_eq!(serial, None);
-                    Ok(())
-                },
-                |(), register| {
-                    reads.borrow_mut().push(register);
-                    if Some(register) == failure {
-                        Err(Error::NotFound)
-                    } else {
-                        Ok(0xab)
-                    }
-                },
-                |(), register, value| {
-                    writes.borrow_mut().push((register, value));
-                    Ok(())
-                },
-                &mut out,
-            )
-            .expect("output");
-            let text = String::from_utf8(out).expect("register dump");
-            assert!(text.starts_with("[  0] -> 0xAB\n"), "{text}");
-            if let Some(register) = failure {
-                assert_eq!(code, ExitCode::FAILURE);
-                assert_eq!(reads.into_inner(), (0..=register).collect::<Vec<_>>());
-                assert_eq!(writes.into_inner(), []);
-                assert!(
-                    text.contains(
-                        "airspy_r820t_read() failed: AIRSPY_ERROR_NOT_FOUND (-5)\nUsage:"
-                    )
-                );
-            } else {
-                assert_eq!(code, ExitCode::SUCCESS);
-                assert_eq!(
-                    reads.into_inner(),
-                    (0..=R820T_SPEC.register_max).collect::<Vec<_>>()
-                );
-                // Independent fixture from conf_r820t in airspy_r820t.c, registers 5–31.
-                let defaults = [
-                    0x12, 0x32, 0x75, 0xc0, 0x40, 0xd6, 0x6c, 0x40, 0x63, 0x75, 0x68, 0x6c, 0x83,
-                    0x80, 0x00, 0x0f, 0x00, 0xc0, 0x30, 0x48, 0xcc, 0x60, 0x00, 0x54, 0xae, 0x4a,
-                    0xc0,
-                ];
-                let mut expected = vec![(5, 42)];
-                expected.extend((5..=31).zip(defaults));
-                assert_eq!(writes.into_inner(), expected);
-                assert!(text.contains("0x2A -> [  5]\n0x12 -> [  5]\n"));
-                assert!(text.ends_with("0xC0 -> [ 31]\n"));
-            }
+        let reads = RefCell::new(Vec::new());
+        let writes = RefCell::new(Vec::new());
+        let mut out = Vec::new();
+        let code = run(
+            &matches,
+            |serial| {
+                assert_eq!(serial, None);
+                Ok(())
+            },
+            |(), register| {
+                reads.borrow_mut().push(register);
+                if Some(register) == failure {
+                    Err(Error::NotFound)
+                } else {
+                    Ok(0xab)
+                }
+            },
+            |(), register, value| {
+                writes.borrow_mut().push((register, value));
+                Ok(())
+            },
+            &mut out,
+        )
+        .expect("output");
+        Trace {
+            code,
+            reads: reads.into_inner(),
+            writes: writes.into_inner(),
+            text: String::from_utf8(out).expect("register dump"),
         }
+    }
+
+    #[test]
+    fn register_dump_failure_stops_before_configuration() {
+        let trace = dump_then_configure(Some(5));
+        assert_eq!(trace.code, ExitCode::FAILURE);
+        assert_eq!(trace.reads, (0..=5).collect::<Vec<_>>());
+        assert_eq!(trace.writes, []);
+        assert!(trace.text.starts_with("[  0] -> 0xAB\n"));
+        assert!(
+            trace
+                .text
+                .contains("airspy_r820t_read() failed: AIRSPY_ERROR_NOT_FOUND (-5)\nUsage:")
+        );
+    }
+
+    #[test]
+    fn complete_dump_precedes_the_write_and_configuration() {
+        let trace = dump_then_configure(None);
+        assert_eq!(trace.code, ExitCode::SUCCESS);
+        assert_eq!(
+            trace.reads,
+            (0..=R820T_SPEC.register_max).collect::<Vec<_>>()
+        );
+        assert!(trace.text.starts_with("[  0] -> 0xAB\n"));
+        // Independent fixture from conf_r820t in airspy_r820t.c, registers 5–31.
+        let defaults = [
+            0x12, 0x32, 0x75, 0xc0, 0x40, 0xd6, 0x6c, 0x40, 0x63, 0x75, 0x68, 0x6c, 0x83, 0x80,
+            0x00, 0x0f, 0x00, 0xc0, 0x30, 0x48, 0xcc, 0x60, 0x00, 0x54, 0xae, 0x4a, 0xc0,
+        ];
+        let mut expected = vec![(5, 42)];
+        expected.extend((5..=31).zip(defaults));
+        assert_eq!(trace.writes, expected);
+        assert!(trace.text.contains("0x2A -> [  5]\n0x12 -> [  5]\n"));
+        assert!(trace.text.ends_with("0xC0 -> [ 31]\n"));
     }
 
     #[test]

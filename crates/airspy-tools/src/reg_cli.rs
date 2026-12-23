@@ -78,15 +78,23 @@ pub fn dump_all_registers(
     Ok(())
 }
 
-enum RegAction {
-    Read(RegReadScope),
+/// A validated register request. Replay keeps the requested read scope,
+/// while [`run_reg_command`] expands it into single-register reads.
+pub enum RegAction<R> {
+    /// Dump a scope or one register.
+    Read(R),
+    /// Write a value to a register.
     Write(u8, u8),
+    /// Perform this tool's configuration operation.
     Config,
 }
 
 // The Si5351C tool shows usage alone for a bad number. Both tools
 // diagnose an attempt to write without a register.
-fn plan_registers(spec: RegToolSpec, ops: &[RegOp]) -> Result<Vec<RegAction>, Option<String>> {
+fn plan_registers(
+    spec: RegToolSpec,
+    ops: &[RegOp],
+) -> Result<Vec<RegAction<RegReadScope>>, Option<String>> {
     let parse = |raw: &str, flag: &str, max| {
         parse_u8(raw).filter(|v| *v <= max).ok_or_else(|| {
             spec.print_messages
@@ -121,9 +129,7 @@ pub fn replay_reg_ops<D, W: Write>(
     spec: RegToolSpec,
     ops: &[RegOp],
     open: impl FnOnce(&mut W) -> io::Result<Option<D>>,
-    mut read: impl FnMut(&D, RegReadScope, &mut W) -> Result<(), OperationError>,
-    mut write: impl FnMut(&D, u8, u8, &mut W) -> Result<(), OperationError>,
-    mut config: impl FnMut(&D, &mut W) -> Result<(), OperationError>,
+    execute: impl FnMut(&D, RegAction<RegReadScope>, &mut W) -> Result<(), OperationError>,
     out: &mut W,
 ) -> io::Result<ReplayOutcome> {
     if ops.is_empty() {
@@ -138,16 +144,7 @@ pub fn replay_reg_ops<D, W: Write>(
             return Ok(ReplayOutcome::Invalid);
         }
     };
-    execute_plan(
-        actions,
-        open,
-        |device, action, out| match action {
-            RegAction::Read(scope) => read(device, scope, out),
-            RegAction::Write(register, value) => write(device, register, value, out),
-            RegAction::Config => config(device, out),
-        },
-        out,
-    )
+    execute_plan(actions, open, execute, out)
 }
 
 /// Run either register tool with its single-register handlers. A read
@@ -156,23 +153,27 @@ pub fn run_reg_command<D, W: Write>(
     spec: RegToolSpec,
     matches: &clap::ArgMatches,
     open: impl FnOnce(&mut W) -> io::Result<Option<D>>,
-    mut dump: impl FnMut(&D, u8, &mut W) -> Result<(), OperationError>,
-    write: impl FnMut(&D, u8, u8, &mut W) -> Result<(), OperationError>,
-    config: impl FnMut(&D, &mut W) -> Result<(), OperationError>,
+    mut execute: impl FnMut(&D, RegAction<u8>, &mut W) -> Result<(), OperationError>,
     out: &mut W,
 ) -> io::Result<ReplayOutcome> {
     replay_reg_ops(
         spec,
         &reg_ops_from_matches(matches),
         open,
-        |device, scope, out| match scope {
-            RegReadScope::All => dump_all_registers(spec.register_max, &mut |register| {
-                dump(device, register, out)
-            }),
-            RegReadScope::Single(register) => dump(device, register, out),
+        |device, action, out| match action {
+            RegAction::Read(RegReadScope::All) => {
+                dump_all_registers(spec.register_max, &mut |register| {
+                    execute(device, RegAction::Read(register), out)
+                })
+            }
+            RegAction::Read(RegReadScope::Single(register)) => {
+                execute(device, RegAction::Read(register), out)
+            }
+            RegAction::Write(register, value) => {
+                execute(device, RegAction::Write(register, value), out)
+            }
+            RegAction::Config => execute(device, RegAction::Config, out),
         },
-        write,
-        config,
         out,
     )
 }
@@ -273,16 +274,12 @@ mod tests {
                 opened = true;
                 Ok(Some(&log))
             },
-            |log, scope, _| {
-                log.borrow_mut().push(format!("read {scope:?}"));
-                Ok(())
-            },
-            |log, register, value, _| {
-                log.borrow_mut().push(format!("write {register} {value}"));
-                Ok(())
-            },
-            |log, _| {
-                log.borrow_mut().push("config".into());
+            |log, action, _| {
+                log.borrow_mut().push(match action {
+                    RegAction::Read(scope) => format!("read {scope:?}"),
+                    RegAction::Write(register, value) => format!("write {register} {value}"),
+                    RegAction::Config => "config".into(),
+                });
                 Ok(())
             },
             &mut out,
@@ -539,12 +536,14 @@ mod tests {
                 RegOp::Write("0".into()),
             ],
             |_| Ok(Some(())),
-            |(), _, _| Ok(()),
-            |(), register, value, _| {
-                writes.push((register, value));
-                Ok(())
+            |(), action, _| match action {
+                RegAction::Read(_) => unreachable!("no reads requested"),
+                RegAction::Write(register, value) => {
+                    writes.push((register, value));
+                    Ok(())
+                }
+                RegAction::Config => Err(Error::NotFound.into()),
             },
-            |(), _| Err(Error::NotFound.into()),
             &mut out,
         )
         .expect("output");

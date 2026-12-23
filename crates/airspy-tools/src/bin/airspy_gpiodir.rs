@@ -3,8 +3,8 @@
 //! tool's format. Read failures include the port and pin.
 
 use airspy_tools::gpio_cli::{
-    GpioMode, PIN_NUM_MAX, PIN_NUM_MIN, PORT_NUM_MAX, PORT_NUM_MIN, dump_directions, gpio_command,
-    open_from_matches, ops_from_matches, replay_ops,
+    GpioAction, GpioMode, PIN_NUM_MAX, PIN_NUM_MIN, PORT_NUM_MAX, PORT_NUM_MIN, dump_directions,
+    gpio_command, open_from_matches, ops_from_matches, replay_ops,
 };
 use airspy_tools::output::{self, OperationError};
 use libairspy_rs::Device;
@@ -84,39 +84,53 @@ fn command() -> clap::Command {
     )
 }
 
+struct Directions<Direction, Set> {
+    direction: Direction,
+    write: Set,
+}
+
 fn main() -> std::process::ExitCode {
     let matches = command().get_matches();
     output::finish(run(
         &matches,
         airspy_tools::open_device,
-        Device::gpiodir_read,
-        Device::gpiodir_write,
+        Directions {
+            direction: Device::gpiodir_read,
+            write: Device::gpiodir_write,
+        },
         &mut io::stdout(),
     ))
 }
 
-fn run<D>(
+fn run<D, Direction, Set>(
     matches: &clap::ArgMatches,
     open: impl FnOnce(Option<u64>) -> libairspy_rs::Result<D>,
-    mut direction: impl FnMut(&D, GpioPort, GpioPin) -> libairspy_rs::Result<u8>,
-    mut write: impl FnMut(&D, GpioPort, GpioPin, u8) -> libairspy_rs::Result<()>,
+    mut pins: Directions<Direction, Set>,
     out: &mut impl Write,
-) -> io::Result<std::process::ExitCode> {
+) -> io::Result<std::process::ExitCode>
+where
+    Direction: FnMut(&D, GpioPort, GpioPin) -> libairspy_rs::Result<u8>,
+    Set: FnMut(&D, GpioPort, GpioPin, u8) -> libairspy_rs::Result<()>,
+{
     replay_ops(
         &ops_from_matches(matches),
         GpioMode::Directions {
             force: matches.get_flag("force"),
         },
         |out| open_from_matches(matches, open, out),
-        |device, scope, out| {
-            dump_directions(
+        |device, action, out| match action {
+            GpioAction::Read(scope) => dump_directions(
                 scope,
-                |port, pin| direction(device, port, pin),
+                |port, pin| (pins.direction)(device, port, pin),
                 |line| writeln!(out, "{line}"),
-            )
-        },
-        |device, port, pin, value, out| {
-            write_port_pin(out, write(device, port, pin, value), port, pin, value)
+            ),
+            GpioAction::Write(port, pin, value) => write_port_pin(
+                out,
+                (pins.write)(device, port, pin, value),
+                port,
+                pin,
+                value,
+            ),
         },
         out,
     )?
@@ -147,11 +161,13 @@ mod tests {
             let code = run(
                 &matches,
                 |_| Ok(()),
-                |(), port, pin| {
-                    reads.push((port, pin));
-                    Ok(1)
+                Directions {
+                    direction: |(): &(), port, pin| {
+                        reads.push((port, pin));
+                        Ok(1)
+                    },
+                    write: |(): &(), _, _, _| result.clone(),
                 },
-                |(), _, _, _| result.clone(),
                 &mut out,
             )
             .expect("output");
@@ -180,8 +196,10 @@ mod tests {
         let status = run(
             &matches,
             |_| -> libairspy_rs::Result<()> { unreachable!("unconfirmed write opened a device") },
-            |(), _, _| unreachable!(),
-            |(), _, _, _| unreachable!(),
+            Directions {
+                direction: |(): &(), _, _| unreachable!(),
+                write: |(): &(), _, _, _| unreachable!(),
+            },
             &mut out,
         )
         .expect("diagnostic");

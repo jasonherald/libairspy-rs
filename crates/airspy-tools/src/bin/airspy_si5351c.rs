@@ -6,8 +6,8 @@
 use airspy_tools::gpio_cli::open_from_matches;
 use airspy_tools::output::{self, OperationError};
 use airspy_tools::reg_cli::{
-    MS_COUNT, Multisynth, SI5351C_SPEC, ms_int_output_mhz, ms_output_mhz, output_divider,
-    read_multisynth, reg_command, run_reg_command,
+    MS_COUNT, Multisynth, RegAction, SI5351C_SPEC, ms_int_output_mhz, ms_output_mhz,
+    output_divider, read_multisynth, reg_command, run_reg_command,
 };
 use libairspy_rs::{Device, Error};
 use std::io::{self, Write};
@@ -153,11 +153,13 @@ fn run<D>(
         SI5351C_SPEC,
         matches,
         |out| open_from_matches(matches, open, out),
-        |device, register, out| dump_register(out, register, read(device, register)),
-        |device, register, value, out| {
-            write_register(out, register, value, write(device, register, value))
+        |device, action, out| match action {
+            RegAction::Read(register) => dump_register(out, register, read(device, register)),
+            RegAction::Write(register, value) => {
+                write_register(out, register, value, write(device, register, value))
+            }
+            RegAction::Config => dump_configuration(|register| read(device, register), out),
         },
-        |device, out| dump_configuration(|register| read(device, register), out),
         out,
     )?
     .finish(|| usage(out))

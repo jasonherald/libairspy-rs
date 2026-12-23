@@ -131,7 +131,9 @@ fn setup_failures_do_not_start_rx_or_advance_past_the_failure() {
         &[Format],
         &[Rate],
         &[Identity],
+        &[Setup(BiasOff)],
         &[Setup(PrepareRx)],
+        &[Setup(Linearity(3))],
         &[Open],
     ] {
         let script = Script {
@@ -152,7 +154,7 @@ fn setup_failures_do_not_start_rx_or_advance_past_the_failure() {
 
 #[test]
 fn output_failure_and_device_loss_power_down_before_returning_failure() {
-    for failures in [&[Stream], &[Data], &[Stop]] {
+    for failures in [&[Stream], &[Data], &[Stop], &[Flush]] {
         let script = Script {
             failures,
             ..Script::default()
@@ -161,4 +163,18 @@ fn output_failure_and_device_loss_power_down_before_returning_failure() {
         assert!(script.steps().ends_with(&[Off, Stop, Flush]));
         assert_eq!(script.releases.load(Ordering::SeqCst), 1);
     }
+}
+
+#[test]
+fn interrupted_command_retries_failed_power_down_even_after_stop() {
+    let script = Script {
+        interrupt_at: Some(On),
+        failures: &[Off, Off],
+        ..Script::default()
+    };
+    assert_eq!(command(&script), 1);
+    let steps = script.steps();
+    assert!(!steps.contains(&Data));
+    assert!(steps.ends_with(&[Off, Off, Stop, Off, Flush]), "{steps:?}");
+    assert_eq!(script.releases.load(Ordering::SeqCst), 1);
 }

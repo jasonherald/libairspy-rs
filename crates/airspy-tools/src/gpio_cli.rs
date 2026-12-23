@@ -201,8 +201,11 @@ pub(crate) fn execute_plan<D, A, W: Write>(
     Ok(ReplayOutcome::Completed)
 }
 
-enum GpioAction {
+/// One validated GPIO request with selectors resolved in command-line order.
+pub enum GpioAction {
+    /// Dump the selected pins.
     Read(ReadScope),
+    /// Set the selected level or direction.
     Write(GpioPort, GpioPin, u8),
 }
 
@@ -258,8 +261,7 @@ pub fn replay_ops<D, W: Write>(
     ops: &[GpioOp],
     mode: GpioMode,
     open: impl FnOnce(&mut W) -> io::Result<Option<D>>,
-    mut read: impl FnMut(&D, ReadScope, &mut W) -> Result<(), OperationError>,
-    mut write: impl FnMut(&D, GpioPort, GpioPin, u8, &mut W) -> Result<(), OperationError>,
+    mut execute: impl FnMut(&D, GpioAction, &mut W) -> Result<(), OperationError>,
     out: &mut W,
 ) -> io::Result<ReplayOutcome> {
     if ops.is_empty() {
@@ -276,10 +278,7 @@ pub fn replay_ops<D, W: Write>(
         actions,
         open,
         |device, action, out| {
-            let result = match action {
-                GpioAction::Read(scope) => read(device, scope, out),
-                GpioAction::Write(port, pin, value) => write(device, port, pin, value, out),
-            };
+            let result = execute(device, action, out);
             if let Err(OperationError::Device(err)) = &result {
                 writeln!(out, "argument error: {} ({})", err.name(), err.code())?;
             }
@@ -465,13 +464,13 @@ mod tests {
                 opened = true;
                 Ok(Some(&log))
             },
-            |log, scope, _| {
-                log.borrow_mut().push(format!("read {scope:?}"));
-                Ok(())
-            },
-            |log, port, pin, value, _| {
-                log.borrow_mut()
-                    .push(format!("write {port:?} {pin:?} {value}"));
+            |log, action, _| {
+                log.borrow_mut().push(match action {
+                    GpioAction::Read(scope) => format!("read {scope:?}"),
+                    GpioAction::Write(port, pin, value) => {
+                        format!("write {port:?} {pin:?} {value}")
+                    }
+                });
                 Ok(())
             },
             &mut out,
@@ -721,8 +720,10 @@ mod tests {
             ],
             GpioMode::Levels,
             |_| Ok(Some(())),
-            |(), _, _| Ok(()),
-            |(), _, _, value, _| {
+            |(), action, _| {
+                let GpioAction::Write(_, _, value) = action else {
+                    unreachable!("only writes requested")
+                };
                 writes.push(value);
                 Err(io::Error::from(io::ErrorKind::WriteZero).into())
             },
@@ -750,10 +751,12 @@ mod tests {
             ],
             GpioMode::Levels,
             |_| Ok(Some(())),
-            |(), _, _| Err(Error::NotFound.into()),
-            |(), port, pin, value, _| {
-                writes.push((port, pin, value));
-                Ok(())
+            |(), action, _| match action {
+                GpioAction::Read(_) => Err(Error::NotFound.into()),
+                GpioAction::Write(port, pin, value) => {
+                    writes.push((port, pin, value));
+                    Ok(())
+                }
             },
             &mut out,
         )

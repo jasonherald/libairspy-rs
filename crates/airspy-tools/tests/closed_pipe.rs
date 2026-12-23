@@ -8,9 +8,9 @@ mod tests {
     use std::os::unix::process::ExitStatusExt;
     use std::process::{Command, ExitCode};
 
-    use airspy_tools::gpio_cli::{GpioMode, GpioOp, dump_directions, replay_ops};
+    use airspy_tools::gpio_cli::{GpioAction, GpioMode, GpioOp, dump_directions, replay_ops};
     use airspy_tools::output;
-    use airspy_tools::reg_cli::{R820T_SPEC, reg_command, run_reg_command};
+    use airspy_tools::reg_cli::{R820T_SPEC, RegAction, reg_command, run_reg_command};
     use libairspy_rs::Error;
 
     const CASE: &str = "AIRSPY_TEST_READ_PIPE";
@@ -31,19 +31,19 @@ mod tests {
             &ops,
             GpioMode::Directions { force: true },
             |_| Ok(Some(Radio)),
-            |_, scope, pipe| {
-                dump_directions(
+            |_, action, pipe| match action {
+                GpioAction::Read(scope) => dump_directions(
                     scope,
                     |_, _| {
                         eprintln!("read");
                         if fail_read { Err(Error::Busy) } else { Ok(1) }
                     },
                     |line| writeln!(pipe, "{line}"),
-                )
-            },
-            |_, _, _, _, _| {
-                eprintln!("write");
-                Ok(())
+                ),
+                GpioAction::Write(..) => {
+                    eprintln!("write");
+                    Ok(())
+                }
             },
             pipe,
         )?
@@ -58,16 +58,18 @@ mod tests {
             R820T_SPEC,
             &args,
             |_| Ok(Some(Radio)),
-            |_, register, pipe| {
-                eprintln!("read");
-                writeln!(pipe, "{register}")?;
-                Ok(())
+            |_, action, pipe| match action {
+                RegAction::Read(register) => {
+                    eprintln!("read");
+                    writeln!(pipe, "{register}")?;
+                    Ok(())
+                }
+                RegAction::Write(..) => {
+                    eprintln!("write");
+                    Ok(())
+                }
+                RegAction::Config => unreachable!(),
             },
-            |_, _, _, _| {
-                eprintln!("write");
-                Ok(())
-            },
-            |_, _| Ok(()),
             pipe,
         )?
         .finish(usage)

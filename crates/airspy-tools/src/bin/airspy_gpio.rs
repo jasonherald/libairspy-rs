@@ -3,8 +3,8 @@
 //! tool's format. Read failures include the port and pin.
 
 use airspy_tools::gpio_cli::{
-    GpioMode, PIN_NUM_MAX, PIN_NUM_MIN, PORT_NUM_MAX, PORT_NUM_MIN, dump_levels, gpio_command,
-    open_from_matches, ops_from_matches, replay_ops,
+    GpioAction, GpioMode, PIN_NUM_MAX, PIN_NUM_MIN, PORT_NUM_MAX, PORT_NUM_MIN, dump_levels,
+    gpio_command, open_from_matches, ops_from_matches, replay_ops,
 };
 use airspy_tools::output::{self, OperationError};
 use libairspy_rs::Device;
@@ -72,40 +72,55 @@ fn command() -> clap::Command {
     gpio_command("airspy_gpio", "Read and write Airspy GPIO pins")
 }
 
+struct Levels<Level, Direction, Set> {
+    level: Level,
+    direction: Direction,
+    write: Set,
+}
+
 fn main() -> std::process::ExitCode {
     let matches = command().get_matches();
     output::finish(run(
         &matches,
         airspy_tools::open_device,
-        Device::gpio_read,
-        Device::gpiodir_read,
-        Device::gpio_write,
+        Levels {
+            level: Device::gpio_read,
+            direction: Device::gpiodir_read,
+            write: Device::gpio_write,
+        },
         &mut io::stdout(),
     ))
 }
 
-fn run<D>(
+fn run<D, Level, Direction, Set>(
     matches: &clap::ArgMatches,
     open: impl FnOnce(Option<u64>) -> libairspy_rs::Result<D>,
-    mut level: impl FnMut(&D, GpioPort, GpioPin) -> libairspy_rs::Result<u8>,
-    mut direction: impl FnMut(&D, GpioPort, GpioPin) -> libairspy_rs::Result<u8>,
-    mut write: impl FnMut(&D, GpioPort, GpioPin, u8) -> libairspy_rs::Result<()>,
+    mut pins: Levels<Level, Direction, Set>,
     out: &mut impl Write,
-) -> io::Result<std::process::ExitCode> {
+) -> io::Result<std::process::ExitCode>
+where
+    Level: FnMut(&D, GpioPort, GpioPin) -> libairspy_rs::Result<u8>,
+    Direction: FnMut(&D, GpioPort, GpioPin) -> libairspy_rs::Result<u8>,
+    Set: FnMut(&D, GpioPort, GpioPin, u8) -> libairspy_rs::Result<()>,
+{
     replay_ops(
         &ops_from_matches(matches),
         GpioMode::Levels,
         |out| open_from_matches(matches, open, out),
-        |device, scope, out| {
-            dump_levels(
+        |device, action, out| match action {
+            GpioAction::Read(scope) => dump_levels(
                 scope,
-                |port, pin| level(device, port, pin),
-                |port, pin| direction(device, port, pin),
+                |port, pin| (pins.level)(device, port, pin),
+                |port, pin| (pins.direction)(device, port, pin),
                 |line| writeln!(out, "{line}"),
-            )
-        },
-        |device, port, pin, value, out| {
-            write_port_pin(out, write(device, port, pin, value), port, pin, value)
+            ),
+            GpioAction::Write(port, pin, value) => write_port_pin(
+                out,
+                (pins.write)(device, port, pin, value),
+                port,
+                pin,
+                value,
+            ),
         },
         out,
     )?
@@ -136,11 +151,13 @@ mod tests {
             let code = run(
                 &matches,
                 |_| Ok(()),
-                |(), _, _| result.clone(),
-                |(), _, _| Ok(1),
-                |(), port, pin, value| {
-                    writes.push((port, pin, value));
-                    Ok(())
+                Levels {
+                    level: |(): &(), _, _| result.clone(),
+                    direction: |(): &(), _, _| Ok(1),
+                    write: |(): &(), port, pin, value| {
+                        writes.push((port, pin, value));
+                        Ok(())
+                    },
                 },
                 &mut out,
             )
@@ -185,9 +202,11 @@ mod tests {
                 assert_eq!(requested, Some(0x1234_5678_9abc_def0));
                 Err::<(), _>(Error::Busy)
             },
-            |(), _, _| unreachable!(),
-            |(), _, _| unreachable!(),
-            |(), _, _, _| unreachable!(),
+            Levels {
+                level: |(): &(), _, _| unreachable!(),
+                direction: |(): &(), _, _| unreachable!(),
+                write: |(): &(), _, _, _| unreachable!(),
+            },
             &mut out,
         )
         .expect("diagnostic");
@@ -197,9 +216,11 @@ mod tests {
         let error = run(
             &matches,
             |_| -> libairspy_rs::Result<()> { unreachable!("open after failed serial output") },
-            |(), _, _| unreachable!(),
-            |(), _, _| unreachable!(),
-            |(), _, _, _| unreachable!(),
+            Levels {
+                level: |(): &(), _, _| unreachable!(),
+                direction: |(): &(), _, _| unreachable!(),
+                write: |(): &(), _, _, _| unreachable!(),
+            },
             &mut io::Cursor::new([]),
         )
         .expect_err("serial output");

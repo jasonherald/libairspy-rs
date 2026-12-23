@@ -4,7 +4,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from cli_coverage import count_lines
+from cli_coverage import count_lines, inline_test_lines
 
 
 class CoverageTests(unittest.TestCase):
@@ -27,6 +27,20 @@ class CoverageTests(unittest.TestCase):
                 f"SF:{binary}", "DA:1,2",
             ]
             self.assertEqual(count_lines(records, root), {"airspy_example": (2, 3)})
+
+    def test_nested_test_module_does_not_hide_production_lines_after_it(self):
+        source = """mod receiver {
+    #[cfg(test)]
+    mod tests {
+        mod fixtures {
+            fn setup() {}
+        }
+        fn after_inner_module() {}
+    }
+    fn open() {}
+}
+"""
+        self.assertEqual(inline_test_lines(source), set(range(2, 9)))
 
     def test_missing_binary_is_an_error(self):
         with tempfile.TemporaryDirectory() as temp:
