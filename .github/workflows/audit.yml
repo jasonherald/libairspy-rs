@@ -32,9 +32,6 @@ jobs:
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@631a55b12751854ce901bb631d5902ceb48146f7 # stable
-      # No system deps needed: `cargo audit` only reads `Cargo.lock` against
-      # the rustsec advisory database — it doesn't compile the crate, so
-      # libusb-1.0-0-dev / pkg-config aren't required.
       - uses: rustsec/audit-check@69366f33c96575abad1ee0dba8212993eecbe998 # v2
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
