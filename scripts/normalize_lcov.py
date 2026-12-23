@@ -40,9 +40,9 @@ def normalize(report, root, names):
             if source is None or not LINE_DATA.fullmatch(record):
                 raise ValueError(f"Invalid LCOV line data at line {index + 1}")
             has_data = True
-        elif record == "end_of_record":
-            if source is None:
-                raise ValueError(f"Missing LCOV source at line {index + 1}")
+        elif record.startswith("end_of_record"):
+            if source is None or record != "end_of_record":
+                raise ValueError(f"Invalid LCOV terminator at line {index + 1}")
             source = None
     if source is not None:
         raise ValueError(f"Missing end_of_record for {source}")

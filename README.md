@@ -331,14 +331,17 @@ a radio use injected device operations and writers in the test process.
 Linux CI traces the all-feature tests and their children for USB access.
 
 To reproduce the workspace report and per-tool coverage table from CI,
-run these commands from the Git checkout root with `cargo-llvm-cov`,
-`llvm-tools-preview` and Python 3.9 or later installed.
+run this block from the Git checkout root with Bash, `cargo-llvm-cov`,
+`llvm-tools-preview` and Python 3.9 or later installed. It prints the
+table only if report generation and validation both succeed.
 
 ```sh
+bash -eo pipefail <<'BASH'
 cargo llvm-cov --locked --workspace --all-features --lcov --output-path lcov.info
 env -u GIT_DIR -u GIT_WORK_TREE -u GIT_COMMON_DIR -u GIT_INDEX_FILE \
   git ls-files -z | python3 scripts/normalize_lcov.py lcov.info
 python3 scripts/cli_coverage.py lcov.info
+BASH
 ```
 
 The normalization step rewrites source paths in place relative to the

@@ -45,6 +45,13 @@ class NormalizeTests(unittest.TestCase):
             normalize(record(self.name), self.root, self.names), record(self.name)
         )
 
+    def test_final_terminator_must_not_swallow_the_next_source(self):
+        # cargo-llvm-cov may omit the last newline.
+        report = record(self.name).rstrip("\n")
+        self.assertEqual(normalize(report, self.root, self.names), report)
+        with self.assertRaisesRegex(ValueError, "terminator"):
+            normalize(report + record("outside.rs"), self.root, self.names)
+
     def test_unmapped_source_after_valid_record_leaves_input_intact(self):
         path = self.root / "lcov.info"
         untracked = self.root / "untracked.rs"
