@@ -259,6 +259,12 @@ cargo test -p airspy-tools --bin airspy_rx --release -- --ignored --test-threads
 cargo test -p airspy-tools --test rx_settling --release -- --ignored --test-threads=1
 ```
 
+The `samplerate_table_is_populated` test requires firmware-reported
+rates. It checks the IQ and real rates at each index and verifies the
+10 and 2.5 MSPS IQ entries on the reference NOS builds tested with the R2.
+For legacy rc3, add `--skip samplerate_table_is_populated` after the
+device suite's `--`. Its fixed rates are inferred and tested offline.
+
 ### CLI test coverage
 
 `cargo test -p airspy-tools --test cli_smoke` checks the help text, error

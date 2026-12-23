@@ -227,14 +227,25 @@ fn rc3_indices_are_inferred_only_after_a_stalled_count_and_release_probe() {
 
 #[test]
 fn complete_tables_keep_firmware_order_and_provenance() {
-    for iq in [vec![6_000_000, 3_000_000], wire::R2_SAMPLERATES.to_vec()] {
-        let (transport, device) = device_with_rates(&iq);
+    for iq in [
+        wire::R2_SAMPLERATES.as_slice(),
+        &[6_000_000, 3_000_000],
+        &[10_000_000, 6_000_000, 3_000_000],
+    ] {
+        let (transport, device) = device_with_rates(iq);
         assert!(!device.samplerates_inferred());
+        assert_eq!(device.try_samplerates().expect("reported IQ rates"), iq);
         assert_eq!(device.samplerates(), iq);
         let calls = transport.take_recorded();
         assert_eq!(calls.len(), 3);
         assert_read(&calls[0], wire::GET_SAMPLERATES, 0, 4);
-        assert_read(&calls[1], wire::GET_SAMPLERATES, 2, 8);
+        let count = u16::try_from(iq.len()).expect("test table size");
+        assert_read(
+            &calls[1],
+            wire::GET_SAMPLERATES,
+            count,
+            std::mem::size_of_val(iq),
+        );
         assert_in_setter(&calls[2], wire::SET_PACKING, 0);
     }
 }
