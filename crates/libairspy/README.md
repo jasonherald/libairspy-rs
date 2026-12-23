@@ -3,13 +3,10 @@
 Pure-Rust port of [libairspy] — USB driver for the Airspy R2 / Mini
 software-defined radio receivers, with no C library dependency.
 
-A faithful port: USB wire behavior, sample-pipeline semantics, and DSP
-output match the original C library (the IQ converters are bit-exact
-against golden vectors from the C implementation), behind an idiomatic
-Rust surface — RAII device handles, `Result`-based errors, typed enums,
-and callback/`Iterator`/`Stream` sample delivery. Async integrations
-for tokio and smol are opt-in via feature flags; the sync path needs no
-features and no `unsafe`.
+The driver delivers samples through callbacks, a blocking iterator or
+optional Tokio and smol streams. Both stock IQ converters match the C
+test vectors bit for bit. See [differences from the C API](#differences-from-the-c-api)
+before migrating an application.
 
 The original 10 device tests passed on an Airspy R2 with both rc10-0 and rc10-6
 firmware. Three-second captures sustained 9.970–9.975 MSPS with zero
@@ -44,6 +41,46 @@ requirements stay on the previous series.
   `device.try_samplerates()?` and the RX constructor.
 - If your app uses the Tokio runtime, enable the appropriate runtime
   feature on your own Tokio dependency. The driver only needs `sync`.
+
+## Receiving samples
+
+The [crate documentation][guide] includes a complete capture of up to
+eight IQ blocks. The examples compile as Rust doctests without opening
+USB. Running the capture yourself requires an accessible radio.
+
+1. Choose the receiver. `Device::open()` and `Device::open_serial(0)`
+   select the first available device. For a specific radio, pass a
+   nonzero serial. [`Device::open_verified`][verified] also checks the
+   board identity and rejects ambiguous or unreadable candidates.
+2. Set the sample type, [select a rate][rate], tune in Hz and set the
+   gain and bias power explicitly. A radio can retain settings across
+   applications. Stopping RX or dropping the device does **not** switch
+   off the bias tee. After any attempt to enable it, request OFF with
+   `device.set_rf_bias(false)` and check the result on every exit path.
+3. Pick a delivery method. [`rx_blocks`][blocks] yields owned blocks.
+   `.take(8)` bounds the number of blocks but each read can wait.
+   [`start_rx`][callback] lends samples to a callback on the consumer
+   thread. Keep it short. Copy any samples you need to retain and avoid
+   blocking sends or disk I/O. See [callback shutdown](#stopping-callback-streams).
+4. Check [`rx_termination`][termination] after dropping the iterator or
+   stream, or after calling [`stop_rx`][stop] for a callback. A successful
+   stop alone cannot tell you whether RX ended early.
+
+For asynchronous delivery, enable the [`tokio`][tokio] or [`smol`][smol]
+feature on `libairspy-rs`. The examples use `futures-core = "0.3"` for
+the `Stream` trait. Your application supplies the executor. Constructing
+and dropping a stream can block even when polling is asynchronous.
+
+### Counting lost samples
+
+The iterator and async streams copy blocks into bounded channels. A
+full channel stalls the consumer, just like a slow callback. When the
+reader runs out of buffers or queue slots, it discards full blocks and
+reports the loss on the next block it queues. Sum
+[`dropped_samples`][drops] across deliveries. For IQ, count one sample
+per I/Q pair. For real or RAW, count ADC samples, even with 12-bit
+packing. Short USB reads, transfer errors and gaps without a later
+delivery are outside this counter.
 
 ### Manual gain
 
@@ -127,24 +164,8 @@ Tokio stream and smol stream. After a successful start, the method
 returns `None` until a stop cause is recorded. It works even if the sample
 channel is full or the iterator or stream has already returned `None`.
 
-For example, a radio app can check for a USB disconnect after the
-blocking iterator ends.
-
-```rust
-use libairspy_rs::{Device, Result, RxStopReason, TransferError};
-
-fn was_disconnected(device: &mut Device) -> Result<bool> {
-    let mut blocks = device.rx_blocks()?;
-    for block in &mut blocks {
-        // Process the owned samples here.
-        drop(block);
-    }
-    Ok(matches!(
-        blocks.rx_termination().map(|end| end.reason),
-        Some(RxStopReason::Transfer(TransferError::Disconnected))
-    ))
-}
-```
+See the [USB disconnect example][termination] for how to distinguish
+a disconnect from an application stop.
 
 `Requested` means the application stopped RX or dropped an adapter.
 `Callback` means the callback returned `false`. `ReaderPanicked` and
@@ -201,6 +222,23 @@ The driver returns `Error::Busy` for overlapping flash requests or
 attempts to modify flash before the driver confirms RX shutdown.
 See [range validation and a chunked read example](https://docs.rs/libairspy-rs/0.4.2/libairspy_rs/spiflash/index.html).
 
+## Differences from the C API
+
+- Only the stock IQ filters are supported. There are no equivalents of
+  `airspy_set_conversion_filter_float32` or `airspy_set_conversion_filter_int16`.
+  For custom filtering and conversion, request real samples.
+- The driver opens devices itself and has no `airspy_open_fd`. The
+  [reference header][header] declares `airspy_config_read` and
+  `airspy_config_write` without an upstream implementation.
+  The Rust API omits both.
+- No global `airspy_init` or `airspy_exit` is needed. Dropping the
+  device releases the handle. Rust callbacks return `true` to continue
+  and `false` to stop. C callbacks return zero to continue.
+- Literal Hz use the active sample type's table. The C library uses the
+  IQ table even for real and RAW output. Rust also starts each capture
+  with fully initialized converter state, handles partial buffers safely
+  and checks [flash ranges and receiver shutdown](#spi-flash).
+
 ## License
 
 `BSD-3-Clause AND MIT` — BSD-3-Clause matching upstream
@@ -210,3 +248,14 @@ upstream revision. See the repository
 for upstream attribution.
 
 [libairspy]: https://github.com/airspy/airspyone_host
+[header]: https://github.com/airspy/airspyone_host/blob/bd15be38e91ebaa3e0bebb1e320255bde4ccf059/libairspy/src/airspy.h
+[guide]: https://docs.rs/libairspy-rs/latest/libairspy_rs/
+[verified]: https://docs.rs/libairspy-rs/latest/libairspy_rs/device/struct.Device.html#method.open_verified
+[rate]: https://docs.rs/libairspy-rs/latest/libairspy_rs/device/struct.Device.html#method.select_samplerate
+[blocks]: https://docs.rs/libairspy-rs/latest/libairspy_rs/device/struct.Device.html#method.rx_blocks
+[callback]: https://docs.rs/libairspy-rs/latest/libairspy_rs/device/struct.Device.html#method.start_rx
+[tokio]: https://docs.rs/libairspy-rs/latest/libairspy_rs/device/struct.Device.html#method.rx_stream_tokio
+[smol]: https://docs.rs/libairspy-rs/latest/libairspy_rs/device/struct.Device.html#method.rx_stream_smol
+[termination]: https://docs.rs/libairspy-rs/latest/libairspy_rs/device/struct.Device.html#method.rx_termination
+[stop]: https://docs.rs/libairspy-rs/latest/libairspy_rs/device/struct.Device.html#method.stop_rx
+[drops]: https://docs.rs/libairspy-rs/latest/libairspy_rs/stream/struct.Transfer.html#structfield.dropped_samples

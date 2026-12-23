@@ -1,15 +1,104 @@
-//! Pure-Rust port of [libairspy] — USB driver for the Airspy R2 / Mini
-//! software-defined radio receivers, with no C library dependency.
+//! Pure Rust USB driver for Airspy R2 and Mini receivers, built on
+//! `nusb` with no C dependency. Blocking and callback reception work
+//! with the default features.
 //!
-//! This is a faithful port: USB wire behavior, sample-pipeline
-//! semantics, and DSP output match the original C library, behind an
-//! idiomatic Rust surface (RAII device handles, `Result`-based errors,
-//! typed enums, and `Iterator`/`Stream`-based sample delivery).
+//! ## Capture up to eight IQ blocks
 //!
-//! The crate is under active construction; the conversion is tracked in
-//! [milestones on GitHub](https://github.com/jasonherald/libairspy-rs/milestones).
+//! This example expects one radio and a passive antenna. It switches bias
+//! power off, selects the first advertised IQ rate and tunes to 100 MHz.
+//! Each block holds interleaved I and Q values. The limit counts blocks,
+//! so waiting for the next block can still take time. For a timed wait,
+//! see the callback example on [`Device::start_rx`].
 //!
-//! [libairspy]: https://github.com/airspy/airspyone_host
+//! ```no_run
+//! use libairspy_rs::{Device, commands::SampleType, reader::SampleBlock};
+//!
+//! fn main() -> Result<(), Box<dyn std::error::Error>> {
+//!     let (mut radio, serial) = Device::open_verified(None)?;
+//!     radio.set_rf_bias(false)?;
+//!     radio.set_sample_type(SampleType::Int16Iq)?;
+//!     let rate_hz = radio.select_samplerate(0)?;
+//!     radio.set_freq(100_000_000)?;
+//!     radio.set_linearity_gain(10)?;
+//!
+//!     const BLOCKS: usize = 8;
+//!     let mut count = 0;
+//!     let mut received = 0;
+//!     let mut dropped = 0;
+//!     for block in radio.rx_blocks()?.take(BLOCKS) {
+//!         let SampleBlock::Int16(iq) = block.samples else {
+//!             return Err("unexpected sample format".into());
+//!         };
+//!         count += 1;
+//!         received += iq.len() / 2;
+//!         dropped += block.dropped_samples;
+//!     }
+//!
+//!     // Iterator drop joins the workers. Check OFF explicitly as well.
+//!     let stopped = radio.stop_rx();
+//!     println!("{serial:016X} at {rate_hz} Hz: {received} IQ pairs, {dropped} reported lost");
+//!     println!("RX termination: {:?}", radio.rx_termination());
+//!     stopped?;
+//!     if count != BLOCKS {
+//!         return Err("RX ended before the requested block count".into());
+//!     }
+//!     Ok(())
+//! }
+//! ```
+//!
+//! ## Selecting and configuring the radio
+//!
+//! - [`Device::open`] selects the first available radio. [`list_devices`]
+//!   skips unreadable serials. Pass a nonzero serial to [`Device::open_serial`]
+//!   to target a particular radio. Zero is a wildcard. For an identity
+//!   check, [`Device::open_verified`] requires readable, nonzero serials
+//!   on all candidates and verifies the selected board. Use `Some(serial)`
+//!   for a unique match or `None` for exactly one radio.
+//! - Set the sample type before reading [`Device::try_samplerates`].
+//!   [`Device::select_samplerate`] accepts a zero-based table index (0–63,
+//!   subject to the table length) or literal output Hz from 1,000,000
+//!   upward. It returns the selected Hz. At the same index, real and RAW
+//!   rates in ADC samples per second are twice the IQ rate in pairs per second.
+//! - Gain control and bias power can persist across applications.
+//!   [`Device::set_manual_gain`] disables both AGCs. Opening, stopping RX
+//!   and dropping the handle leave bias power under application control.
+//!   After any attempt to enable it, call [`Device::set_rf_bias`] with
+//!   `false` and check the result, including on error paths.
+//!
+//! ## Delivery and shutdown
+//!
+//! [`Device::start_rx`] lends samples to a callback on the consumer thread.
+//! [`Device::rx_blocks`] and the optional `tokio` and `smol` streams deliver
+//! owned copies over bounded channels. A slow consumer can fill the ring.
+//! Sum [`stream::Transfer::dropped_samples`] across deliveries to count
+//! reported gaps. A zero count cannot rule out USB errors or loss at shutdown.
+//!
+//! Dropping a pull adapter stops RX and waits for the workers. After a
+//! callback stream, call [`Device::stop_rx`] from the owner. Check
+//! [`Device::rx_termination`] after teardown for the first stop reason
+//! and cleanup failures, even if stopping succeeded. A new successful
+//! start replaces that report.
+//!
+//! ## Differences from the C API
+//!
+//! - Both stock 47-tap IQ converters match test vectors generated with
+//!   the [reference C implementation][reference] bit for bit.
+//!   There are no `airspy_set_conversion_filter_float32` or
+//!   `airspy_set_conversion_filter_int16` setters. For custom conversion,
+//!   request real samples and apply your own DSP.
+//! - The driver opens USB devices itself. It has no `airspy_open_fd`.
+//!   The reference declares `airspy_config_read` and `airspy_config_write`
+//!   without implementing them, so both are omitted.
+//! - [`Device`] owns the USB handle and releases it on drop. The deprecated
+//!   `airspy_init` and `airspy_exit` calls are unnecessary. Rust callbacks
+//!   return `true` to continue and `false` to stop. C uses zero to continue.
+//! - Literal rates use the active format's table. The C library looks up
+//!   IQ rates even for real and RAW output. See [`Device::set_samplerate`].
+//! - Each stream starts with zeroed filter history. The converters
+//!   handle incomplete groups without reading past the buffer.
+//!   Flash operations enforce [range and shutdown checks](spiflash).
+//!
+//! [reference]: https://github.com/airspy/airspyone_host/tree/bd15be38e91ebaa3e0bebb1e320255bde4ccf059/libairspy/src
 #![warn(missing_docs)]
 
 pub mod board;

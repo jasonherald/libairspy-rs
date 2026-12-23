@@ -177,6 +177,13 @@ jobs:
       - name: Build (all features, MSRV pin)
         run: cargo +1.95.0 build --workspace --all-features --locked
 
+      - name: Check driver examples (MSRV pin)
+        run: |
+          cargo +1.95.0 test --locked -p libairspy-rs --doc
+          cargo +1.95.0 test --locked -p libairspy-rs --doc --no-default-features --features tokio
+          cargo +1.95.0 test --locked -p libairspy-rs --doc --no-default-features --features smol
+          cargo +1.95.0 test --locked -p libairspy-rs --doc --all-features
+
   cross-platform:
     name: Cross-platform build (${{ matrix.os }})
     runs-on: ${{ matrix.os }}

@@ -103,8 +103,14 @@ pub struct Transfer<'a> {
     pub samples: Samples<'a>,
     /// The latched sample type for this stream.
     pub sample_type: SampleType,
-    /// `dropped_buffers * sample_count` — samples lost to a full ring
-    /// since the previous delivery (`airspy_transfer.dropped_samples`).
+    /// Samples lost when the reader ran out of free buffers or ring
+    /// slots before this block was queued. Each discarded full buffer
+    /// contributes one block's sample count, in IQ pairs for IQ formats
+    /// or ADC samples for real and RAW, even with packing enabled.
+    ///
+    /// Sum this field across blocks. The pending buffer count saturates
+    /// at `u32::MAX`. Short USB reads, transfer errors and losses without
+    /// a subsequent delivery are outside this count.
     pub dropped_samples: u64,
 }
 
@@ -549,6 +555,31 @@ impl Device {
     /// stop RX immediately. The reader switches the receiver off on
     /// automatic stops, including a callback returning `false`.
     /// See [`Device::rx_termination`] for the cause and cleanup errors.
+    ///
+    /// ## Wait up to two seconds for one block
+    ///
+    /// Configure the radio first. The callback borrows its samples only for
+    /// the call. Copy the first block into an owned transfer and use a
+    /// nonblocking send so the consumer never waits on the owner. The wait
+    /// limit excludes synchronous startup and shutdown.
+    ///
+    /// ```no_run
+    /// use libairspy_rs::{Device, reader::OwnedTransfer};
+    /// use std::{sync::mpsc, time::Duration};
+    ///
+    /// fn capture_one(device: &mut Device) -> Result<OwnedTransfer, Box<dyn std::error::Error>> {
+    ///     let (tx, rx) = mpsc::sync_channel(1);
+    ///     device.start_rx(move |transfer| {
+    ///         let _ = tx.try_send(OwnedTransfer::from(transfer));
+    ///         false
+    ///     })?;
+    ///
+    ///     let received = rx.recv_timeout(Duration::from_secs(2));
+    ///     // Join the workers even on timeout or early disconnection.
+    ///     device.stop_rx()?;
+    ///     Ok(received?)
+    /// }
+    /// ```
     pub fn start_rx(
         &mut self,
         callback: impl FnMut(Transfer<'_>) -> bool + Send + 'static,
