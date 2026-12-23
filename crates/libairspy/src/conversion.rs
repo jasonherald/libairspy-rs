@@ -1,108 +1,17 @@
-//! Sample-format conversion, starting with the 12-bit packed-mode
-//! unpacker (`unpack_samples` in airspy.c). The IQ converters land
-//! here with the DSP milestone.
-
-/// Bytes per packed 32-bit word (`uint32_t *input` in
-/// `unpack_samples`, airspy.c).
-const WORD_BYTES: usize = 4;
-/// Bytes consumed per unpacked group — three 32-bit words (`i += 3`
-/// in `unpack_samples`, airspy.c).
-const BYTES_PER_GROUP: usize = 3 * WORD_BYTES;
-/// Samples produced per group (`j += 8` in `unpack_samples`,
-/// airspy.c).
-const SAMPLES_PER_GROUP: usize = 8;
-
-/// Unpack 12-bit packed samples from the raw USB byte stream: each
-/// 12-byte group (three little-endian 32-bit words) yields eight
-/// 12-bit samples, bit layout transcribed from `unpack_samples`
-/// (airspy.c). C casts the byte buffer to `uint32_t*` and relies on a
-/// little-endian host; loading through `u32::from_le_bytes` gives the
-/// identical values portably and without alignment requirements.
-///
-/// Returns the number of samples written. A full 147456-byte packed
-/// transfer yields 98304 samples, matching C's `input_bytes * 2 / 3`.
-/// For partial groups, decode only samples contained in complete input
-/// words and stop when the output is full.
-// Every assembled value is at most 12 bits ((0xFF << 4) | 0xF =
-// 0xFFF), but clippy cannot prove it through the shift-or pairs.
-#[allow(clippy::cast_possible_truncation)]
-pub(crate) fn unpack_samples(input: &[u8], output: &mut [u16]) -> usize {
-    let (byte_groups, _) = input.as_chunks::<BYTES_PER_GROUP>();
-    let (sample_groups, _) = output.as_chunks_mut::<SAMPLES_PER_GROUP>();
-    let groups = byte_groups.len().min(sample_groups.len());
-    let word = |chunk: &[u8], i: usize| -> u32 {
-        // Full groups have three words. Tail reads are length-checked below.
-        chunk
-            .get(i * 4..i * 4 + 4)
-            .and_then(|b| b.try_into().ok())
-            .map_or(0, u32::from_le_bytes)
-    };
-    for (bytes, samples) in byte_groups.iter().zip(sample_groups) {
-        let (w0, w1, w2) = (word(bytes, 0), word(bytes, 1), word(bytes, 2));
-        // Bit expressions transcribed 1:1 from the C loop body; the
-        // literal masks/shifts keep the side-by-side parity audit
-        // against airspy.c trivial.
-        samples[0] = ((w0 >> 20) & 0xFFF) as u16;
-        samples[1] = ((w0 >> 8) & 0xFFF) as u16;
-        samples[2] = (((w0 & 0xFF) << 4) | ((w1 >> 28) & 0xF)) as u16;
-        samples[3] = ((w1 & 0x0FFF_0000) >> 16) as u16;
-        samples[4] = ((w1 & 0xFFF0) >> 4) as u16;
-        samples[5] = (((w1 & 0xF) << 8) | ((w2 & 0xFF00_0000) >> 24)) as u16;
-        samples[6] = ((w2 >> 12) & 0xFFF) as u16;
-        samples[7] = (w2 & 0xFFF) as u16;
-    }
-
-    // Partial tail: decode the samples fully contained in the
-    // remaining in-bounds words (a 4-byte tail carries s0/s1, an
-    // 8-byte tail s0..s4 of the C layout above). This is how the port
-    // reaches C's bytes*2/3 count without C's overrun.
-    let mut written = groups * SAMPLES_PER_GROUP;
-    // Same bit expressions as the group loop above (s0..s4 of the C
-    // layout), applied to however many complete tail words exist.
-    let tail = &input[groups * BYTES_PER_GROUP..];
-    if tail.len() >= WORD_BYTES {
-        let w0 = word(tail, 0);
-        let mut push = |v: u32| {
-            if let Some(slot) = output.get_mut(written) {
-                *slot = v as u16;
-                written += 1;
-            }
-        };
-        push((w0 >> 20) & 0xFFF);
-        push((w0 >> 8) & 0xFFF);
-        if tail.len() >= 2 * WORD_BYTES {
-            let w1 = word(tail, 1);
-            push(((w0 & 0xFF) << 4) | ((w1 >> 28) & 0xF));
-            push((w1 & 0x0FFF_0000) >> 16);
-            push((w1 & 0xFFF0) >> 4);
-            if tail.len() >= BYTES_PER_GROUP {
-                // A full group landed in the tail because the output
-                // bound (not the input) limited the group loop.
-                let w2 = word(tail, 2);
-                push(((w1 & 0xF) << 8) | ((w2 & 0xFF00_0000) >> 24));
-                push((w2 >> 12) & 0xFFF);
-                push(w2 & 0xFFF);
-            }
-        }
-    }
-    written
-}
-
-/// The sample count [`unpack_samples`] yields for `len` packed bytes —
-/// C's `((buffer_size / 2) * 4) / 3` generalized: `len * 2 / 3`.
-pub(crate) const fn unpacked_sample_count(len: usize) -> usize {
-    len * 2 / 3
-}
+//! Packed 12-bit ADC decoding and conversion to real or IQ samples.
 
 use crate::commands::SampleType;
 use crate::filters::{HB_KERNEL_FLOAT, HB_KERNEL_INT16};
+use crate::iqconverter_float::IqConverterFloat;
+use crate::iqconverter_int16::IqConverterInt16;
+
+mod packed;
+pub(crate) use packed::{unpack_samples, unpacked_sample_count};
 
 /// Values per complex sample — IQ slices interleave I and Q, and C
 /// halves `sample_count` for the IQ types (`consumer_threadproc`,
 /// airspy.c).
 const IQ_COMPONENTS: usize = 2;
-use crate::iqconverter_float::IqConverterFloat;
-use crate::iqconverter_int16::IqConverterInt16;
 
 /// `SAMPLE_SHIFT` (airspy.c): `SAMPLE_ENCAPSULATION (16) -
 /// SAMPLE_RESOLUTION (12)`.
@@ -217,9 +126,8 @@ pub(crate) fn convert_block<'a>(
 ) -> (Samples<'a>, usize) {
     // RAW bypasses all preparation.
     if matches!(sample_type, SampleType::Raw) {
-        // C sets the packed sample_count before the RAW branch skips
-        // unpacking, so a packed RAW stream reports the unpacked
-        // count (98304 per 147456-byte packed buffer), not bytes/2.
+        // Preserve every RAW byte, including any incomplete final word.
+        // Report the decodable count (98,304 per 147,456-byte packed block).
         let count = if packing_enabled {
             unpacked_sample_count(bytes.len())
         } else {
@@ -303,118 +211,30 @@ fn prepare_words(packing_enabled: bool, bytes: &[u8], scratch: &mut Scratch) -> 
 
 #[cfg(test)]
 mod tests {
+    use super::packed::pack_group;
     use super::*;
-    use crate::commands::SampleType;
-
-    /// Test-only inverse of the unpacker: pack eight 12-bit samples
-    /// into three words exactly as the firmware lays them out
-    /// (derived by inverting the C bit expressions).
-    fn pack_group(s: [u16; 8]) -> Vec<u8> {
-        let s: Vec<u32> = s.iter().map(|&v| u32::from(v & 0x0FFF)).collect();
-        let words = [
-            (s[0] << 20) | (s[1] << 8) | (s[2] >> 4),
-            ((s[2] & 0xF) << 28) | (s[3] << 16) | (s[4] << 4) | (s[5] >> 8),
-            ((s[5] & 0xFF) << 24) | (s[6] << 12) | s[7],
-        ];
-        words.iter().flat_map(|w| w.to_le_bytes()).collect()
-    }
+    use crate::stream::PACKED_BUFFER_SIZE;
+    use crate::test_vectors::load_scenario;
 
     #[test]
-    fn unpacks_one_group_matching_c_bit_layout() {
-        let samples = [0x123, 0x456, 0x789, 0xABC, 0xDEF, 0x135, 0x790, 0x246];
-        let input = pack_group(samples);
-        let mut output = [0u16; 8];
-        assert_eq!(unpack_samples(&input, &mut output), 8);
-        assert_eq!(output, samples);
-    }
-
-    #[test]
-    fn unpacks_hardcoded_fixture_derived_from_c() {
-        // Independent of pack_group: words 0x12345678, 0x9ABCDEF0,
-        // 0x13579BDF pushed through the C expressions by hand —
-        //   s0=(w0>>20)&FFF=0x123      s1=(w0>>8)&FFF=0x456
-        //   s2=((w0&FF)<<4)|(w1>>28)=0x789
-        //   s3=(w1&0FFF0000)>>16=0xABC s4=(w1&FFF0)>>4=0xDEF
-        //   s5=((w1&F)<<8)|(w2>>24)=0x013
-        //   s6=(w2>>12)&FFF=0x579      s7=w2&FFF=0xBDF
-        let input: [u8; 12] = [
-            0x78, 0x56, 0x34, 0x12, // w0 LE
-            0xF0, 0xDE, 0xBC, 0x9A, // w1 LE
-            0xDF, 0x9B, 0x57, 0x13, // w2 LE
-        ];
-        let mut output = [0u16; 8];
-        assert_eq!(unpack_samples(&input, &mut output), 8);
-        assert_eq!(
-            output,
-            [0x123, 0x456, 0x789, 0xABC, 0xDEF, 0x013, 0x579, 0xBDF]
-        );
-    }
-
-    #[test]
-    fn unpacks_multiple_groups_in_order() {
-        let a = [1, 2, 3, 4, 5, 6, 7, 8];
-        let b = [0xFFF, 0, 0xAAA, 0x555, 0x0F0, 0xF0F, 0x800, 0x7FF];
-        let mut input = Vec::new();
-        input.extend_from_slice(&pack_group(a));
-        input.extend_from_slice(&pack_group(b));
-        let mut output = [0u16; 16];
-        assert_eq!(unpack_samples(&input, &mut output), 16);
-        assert_eq!(&output[..8], &a);
-        assert_eq!(&output[8..], &b);
-    }
-
-    /// A partial group can still hold complete samples in its final words.
-    #[test]
-    fn decodes_partial_tail_without_overrun() {
-        // A 4-byte tail yields s0/s1 and an 8-byte tail yields s0..s4.
-        // C's full-group loop would read past the end of either tail.
-        let mut input = pack_group([9, 8, 7, 6, 5, 4, 3, 2]);
-        // 4-byte tail: w0 = 0x12345678 → s0=0x123, s1=0x456.
-        input.extend_from_slice(&[0x78, 0x56, 0x34, 0x12]);
-        let mut output = [0u16; 16];
-        assert_eq!(unpack_samples(&input, &mut output), 10);
-        assert_eq!(&output[..8], &[9, 8, 7, 6, 5, 4, 3, 2]);
-        assert_eq!(&output[8..10], &[0x123, 0x456]);
-
-        // 8-byte tail: w0=0x12345678, w1=0x9ABCDEF0 → s0..s4.
-        let mut input8 = pack_group([9, 8, 7, 6, 5, 4, 3, 2]);
-        input8.extend_from_slice(&[0x78, 0x56, 0x34, 0x12, 0xF0, 0xDE, 0xBC, 0x9A]);
-        let mut output = [0u16; 16];
-        assert_eq!(unpack_samples(&input8, &mut output), 13);
-        assert_eq!(&output[8..13], &[0x123, 0x456, 0x789, 0xABC, 0xDEF]);
-
-        // Output shorter than available samples: tail fills what fits.
-        let mut short_out = [0u16; 11];
-        assert_eq!(unpack_samples(&input8, &mut short_out), 11);
-        assert_eq!(&short_out[8..], &[0x123, 0x456, 0x789]);
-    }
-
-    #[test]
-    fn output_bounded_decoding_fills_every_slot() {
-        // With ample input, an output of 7 gets 7 samples (s0..s6 of
-        // the first group), and an output of 15 gets a full group plus
-        // s0..s6 of the next — the output bound, not the group shape,
-        // limits what is written.
-        let g1 = [0x111, 0x222, 0x333, 0x444, 0x555, 0x666, 0x777, 0x888];
-        let g2 = [0x999, 0xAAA, 0xBBB, 0xCCC, 0xDDD, 0xEEE, 0xFFF, 0x123];
-        let mut input = pack_group(g1);
-        input.extend_from_slice(&pack_group(g2));
-
-        let mut out7 = [0u16; 7];
-        assert_eq!(unpack_samples(&input, &mut out7), 7);
-        assert_eq!(out7, g1[..7]);
-
-        let mut out15 = [0u16; 15];
-        assert_eq!(unpack_samples(&input, &mut out15), 15);
-        assert_eq!(&out15[..8], &g1);
-        assert_eq!(&out15[8..], &g2[..7]);
+    fn packed_raw_keeps_every_byte_and_reports_only_decodable_samples() {
+        let input = [0xa5; 63];
+        let mut scratch = Scratch::for_stream(SampleType::Uint16Real, true, input.len());
+        for len in 0..=input.len() {
+            let bytes = &input[..len];
+            let (raw, count) = convert_block(SampleType::Raw, true, bytes, &mut scratch);
+            assert!(matches!(raw, Samples::Raw(data) if data == bytes));
+            let (samples, decoded) =
+                convert_block(SampleType::Uint16Real, true, bytes, &mut scratch);
+            assert_eq!(count, decoded, "{len} bytes");
+            assert!(matches!(samples, Samples::Uint16(words) if words.len() == count));
+            assert_eq!(scratch.unpacked.len(), decoded);
+        }
     }
 
     /// The packed count used for RAW delivery must agree with the unpacker.
     #[test]
     fn full_stream_buffer_matches_c_sample_count() {
-        use crate::stream::PACKED_BUFFER_SIZE;
-
         // airspy.c: airspy_set_packing sets 6144 * 24 bytes, then
         // consumer_threadproc computes ((buffer_size / 2) * 4) / 3.
         const C_PACKED_SAMPLE_COUNT: usize = 98_304;
@@ -426,27 +246,10 @@ mod tests {
         let input = vec![0u8; PACKED_BUFFER_SIZE];
         let mut output = vec![0u16; C_PACKED_SAMPLE_COUNT];
         assert_eq!(unpack_samples(&input, &mut output), C_PACKED_SAMPLE_COUNT);
-    }
 
-    #[test]
-    fn empty_input_or_output_writes_nothing() {
-        let mut output = [0u16; 8];
-        assert_eq!(unpack_samples(&[], &mut output), 0);
-        assert_eq!(unpack_samples(&[1u8; 12], &mut []), 0);
-    }
-
-    #[test]
-    fn all_ones_and_all_zeros_survive() {
-        let ones = [0xFFF_u16; 8];
-        let input = pack_group(ones);
-        assert_eq!(input, vec![0xFF; 12]); // fully-set bytes
-        let mut output = [0u16; 8];
-        unpack_samples(&input, &mut output);
-        assert_eq!(output, ones);
-
-        let mut output = [0xBEEF_u16; 8];
-        unpack_samples(&[0u8; 12], &mut output);
-        assert_eq!(output, [0u16; 8]);
+        let mut scratch = Scratch::default();
+        let (_, count) = convert_block(SampleType::Raw, true, &input, &mut scratch);
+        assert_eq!(count, C_PACKED_SAMPLE_COUNT);
     }
 
     #[test]
@@ -525,7 +328,6 @@ mod tests {
         // consumer_threadproc INT16_IQ: convert_samples_int16 →
         // iqconverter_int16_process → sample_count/2 (the buffer keeps
         // len interleaved I/Q values).
-        use crate::test_vectors::load_scenario;
         let v = load_scenario("noise");
         let bytes: Vec<u8> = v.input[..2048]
             .iter()
@@ -542,7 +344,6 @@ mod tests {
 
     #[test]
     fn dispatch_int16_iq_state_persists_across_blocks() {
-        use crate::test_vectors::load_scenario;
         let v = load_scenario("tone");
         let mut scratch = Scratch::default();
         for block in 0..3 {
@@ -576,7 +377,6 @@ mod tests {
 
     #[test]
     fn dispatch_float32_iq_matches_golden_vectors() {
-        use crate::test_vectors::load_scenario;
         let v = load_scenario("noise");
         let mut scratch = Scratch::default();
         for block in 0..3 {
