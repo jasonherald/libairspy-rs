@@ -52,11 +52,12 @@ all-MIT upstream revision, hence `AND MIT`), airspy-tools are GPL. See
 
 ```toml
 [dependencies]
-libairspy-rs = "0.4.1"
+libairspy-rs = "0.4.2"
 ```
 
-If your application already uses `libairspy-rs = "0.4.0"`, run
-`cargo update -p libairspy-rs --precise 0.4.1` to update the lockfile.
+If your application already uses `libairspy-rs = "0.4.0"` or
+`libairspy-rs = "0.4.1"`, run
+`cargo update -p libairspy-rs --precise 0.4.2` to update the lockfile.
 
 **Upgrading from 0.3.x** requires changing the dependency in
 `Cargo.toml`. Before writing or erasing flash, call `device.stop_rx()?`
@@ -109,7 +110,7 @@ report endpoint setup errors and immediately visible transfer failures
 to the caller. Startup returns once the reader has queued and checked
 the initial batch, without waiting for the first samples.
 
-In 0.4.1, call [`rx_termination()`](crates/libairspy/README.md#why-rx-ended)
+Since 0.4.1, you can call [`rx_termination()`](crates/libairspy/README.md#why-rx-ended)
 on the device, iterator or async stream to distinguish a requested stop
 from a disconnect or exhausted retries. A successful `stop_rx()` alone
 cannot tell you why the stream ended.
@@ -366,7 +367,7 @@ radio. Use 0 for low and 1 for high with `airspy_gpio`. With
 writes also require `--force`. Any other value is an argument error
 (exit status 2), even if an earlier write has a valid value.
 
-`Device::gpio_write` and `Device::gpiodir_write` return
+Since 0.4.2, `Device::gpio_write` and `Device::gpiodir_write` return
 `Error::InvalidParam` for values above 1 without issuing a USB request.
 The R820T and Si5351C register tools still accept values from 0 to 255.
 
