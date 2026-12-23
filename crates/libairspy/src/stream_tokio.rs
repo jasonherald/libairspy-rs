@@ -73,18 +73,22 @@ impl Device {
     ///
     /// Enable the `tokio` feature and add `futures-core = "0.3"` to import
     /// the `Stream` trait. This example awaits one block on a configured
-    /// radio. The application supplies its own runtime. Startup and drop
-    /// can block the calling thread, so plan for both when choosing a task.
+    /// radio. The first tuple field is `None` if RX ended before a block
+    /// arrived. Check the final report even with a buffered block. The application
+    /// supplies its own runtime. Startup and drop can block the calling thread.
     ///
     /// ```no_run
     /// use futures_core::Stream;
-    /// use libairspy_rs::{Device, Result, reader::OwnedTransfer};
+    /// use libairspy_rs::{Device, Result, RxTermination, reader::OwnedTransfer};
     /// use std::{future::poll_fn, pin::Pin};
     ///
-    /// async fn first_block(device: &mut Device) -> Result<Option<OwnedTransfer>> {
+    /// async fn first_block(
+    ///     device: &mut Device,
+    /// ) -> Result<(Option<OwnedTransfer>, Option<RxTermination>)> {
     ///     let mut blocks = device.rx_stream_tokio()?;
     ///     let block = poll_fn(|cx| Pin::new(&mut blocks).poll_next(cx)).await;
-    ///     Ok(block) // Dropping the stream stops RX.
+    ///     drop(blocks);
+    ///     Ok((block, device.rx_termination()))
     /// }
     /// ```
     pub fn rx_stream_tokio(&mut self) -> Result<TokioTransferStream<'_>> {

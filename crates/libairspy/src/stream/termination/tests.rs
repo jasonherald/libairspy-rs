@@ -288,21 +288,27 @@ fn iterator_reports_disconnect_before_draining_and_after_eof() {
 }
 
 #[cfg(any(feature = "smol", feature = "tokio"))]
-fn drain_stream<S: futures_core::Stream + Unpin>(stream: &mut S) {
+fn drain_stream(
+    stream: &mut (impl futures_core::Stream<Item = crate::reader::OwnedTransfer> + Unpin),
+) -> (usize, u64) {
     use std::pin::Pin;
     use std::task::{Context, Poll, Waker};
     let mut cx = Context::from_waker(Waker::noop());
     let deadline = Instant::now() + WAIT;
     let mut count = 0;
+    let mut dropped = 0;
     loop {
         assert!(Instant::now() < deadline, "stream failed to close");
         match Pin::new(&mut *stream).poll_next(&mut cx) {
-            Poll::Ready(Some(_)) => count += 1,
+            Poll::Ready(Some(block)) => {
+                count += 1;
+                dropped += block.dropped_samples;
+            }
             Poll::Ready(None) => break,
             Poll::Pending => std::thread::yield_now(),
         }
     }
-    assert_eq!(count, RAW_BUFFER_COUNT);
+    (count, dropped)
 }
 
 #[cfg(feature = "tokio")]
@@ -313,7 +319,7 @@ fn tokio_reports_disconnect_before_draining_and_after_eof() {
         fill_adapter(&transport, &mut device);
         let mut stream = device.rx_stream_tokio().expect("tokio");
         wait_for_disconnect(|| stream.rx_termination());
-        drain_stream(&mut stream);
+        assert_eq!(drain_stream(&mut stream), (RAW_BUFFER_COUNT, 0));
         assert_eq!(stream.rx_termination().expect("EOF").reason, DISCONNECT);
         drop(stream);
         assert_eq!(report(&device).reason, DISCONNECT);
@@ -328,10 +334,34 @@ fn smol_reports_disconnect_before_draining_and_after_eof() {
         fill_adapter(&transport, &mut device);
         let mut stream = device.rx_stream_smol().expect("smol");
         wait_for_disconnect(|| stream.rx_termination());
-        drain_stream(&mut stream);
+        assert_eq!(drain_stream(&mut stream), (RAW_BUFFER_COUNT, 0));
         assert_eq!(stream.rx_termination().expect("EOF").reason, DISCONNECT);
         drop(stream);
         assert_eq!(report(&device).reason, DISCONNECT);
+    });
+}
+
+#[cfg(feature = "smol")]
+#[test]
+fn smol_zero_reported_loss_can_accompany_a_disconnect_and_off_failure() {
+    bounded(|| {
+        let (transport, mut device) = mock_device();
+        transport.script_bulk(vec![
+            BulkRead::Fill(1),
+            BulkRead::FailAfterDelivery(TransferError::Disconnected),
+        ]);
+        // Initial OFF and RX succeed. Fail the first OFF during teardown.
+        transport.script_writes(vec![Ok(vec![]), Ok(vec![]), Err(TransferError::Fault)]);
+        let mut stream = device.rx_stream_smol().expect("smol");
+        assert_eq!(drain_stream(&mut stream), (1, 0));
+        drop(stream);
+
+        let end = report(&device);
+        assert_eq!(end.reason, DISCONNECT);
+        assert!(matches!(
+            end.receiver_off_error,
+            Some(Error::Transfer(TransferError::Fault))
+        ));
     });
 }
 
