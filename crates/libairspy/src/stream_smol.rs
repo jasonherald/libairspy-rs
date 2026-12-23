@@ -64,6 +64,43 @@ impl Device {
     /// [`Device::rx_blocks`], with identical backpressure and
     /// drop accounting. Construction synchronously checks endpoint setup
     /// and propagates [`Device::start_rx`] errors before the first poll.
+    ///
+    /// Enable the `smol` feature and add `futures-core = "0.3"` to import
+    /// the `Stream` trait. This example totals reported losses over four
+    /// blocks on a configured radio. A disconnect can leave the loss
+    /// count at zero, so check the final report after dropping the stream.
+    /// Startup and drop can block the calling thread.
+    ///
+    /// ```no_run
+    /// use futures_core::Stream;
+    /// use libairspy_rs::{Device, RxStopReason};
+    /// use std::{future::poll_fn, pin::Pin};
+    ///
+    /// async fn reported_loss(device: &mut Device) -> Result<u64, Box<dyn std::error::Error>> {
+    ///     const BLOCKS: usize = 4;
+    ///     let mut blocks = device.rx_stream_smol()?;
+    ///     let mut lost = 0;
+    ///     let mut received = 0;
+    ///     while received < BLOCKS {
+    ///         let Some(block) = poll_fn(|cx| Pin::new(&mut blocks).poll_next(cx)).await else {
+    ///             break;
+    ///         };
+    ///         received += 1;
+    ///         lost += block.dropped_samples;
+    ///     }
+    ///     drop(blocks);
+    ///     let end = device.rx_termination().ok_or("missing RX report")?;
+    ///     if received != BLOCKS
+    ///         || end.reason != RxStopReason::Requested
+    ///         || end.worker_panicked
+    ///         || end.receiver_off_error.is_some()
+    ///         || end.drain_timed_out
+    ///     {
+    ///         return Err(format!("RX failed after {received} of {BLOCKS} blocks: {end:?}").into());
+    ///     }
+    ///     Ok(lost)
+    /// }
+    /// ```
     pub fn rx_stream_smol(&mut self) -> Result<SmolTransferStream<'_>> {
         let (tx, rx) = async_channel::bounded(RAW_BUFFER_COUNT);
         self.start_rx(move |transfer| forward_smol(&tx, transfer))?;

@@ -70,6 +70,27 @@ impl Device {
     /// [`Device::rx_blocks`], with identical backpressure and drop
     /// accounting. Construction synchronously checks endpoint setup
     /// and propagates [`Device::start_rx`] errors before the first poll.
+    ///
+    /// Enable the `tokio` feature and add `futures-core = "0.3"` to import
+    /// the `Stream` trait. This example awaits one block on a configured
+    /// radio. The first tuple field is `None` if RX ended before a block
+    /// arrived. Check the final report even with a buffered block. The application
+    /// supplies its own runtime. Startup and drop can block the calling thread.
+    ///
+    /// ```no_run
+    /// use futures_core::Stream;
+    /// use libairspy_rs::{Device, Result, RxTermination, reader::OwnedTransfer};
+    /// use std::{future::poll_fn, pin::Pin};
+    ///
+    /// async fn first_block(
+    ///     device: &mut Device,
+    /// ) -> Result<(Option<OwnedTransfer>, Option<RxTermination>)> {
+    ///     let mut blocks = device.rx_stream_tokio()?;
+    ///     let block = poll_fn(|cx| Pin::new(&mut blocks).poll_next(cx)).await;
+    ///     drop(blocks);
+    ///     Ok((block, device.rx_termination()))
+    /// }
+    /// ```
     pub fn rx_stream_tokio(&mut self) -> Result<TokioTransferStream<'_>> {
         let (tx, rx) = tokio::sync::mpsc::channel(RAW_BUFFER_COUNT);
         self.start_rx(move |transfer| forward_tokio(&tx, transfer))?;

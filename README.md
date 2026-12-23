@@ -9,8 +9,10 @@ Pure-Rust port of [airspyone_host](https://github.com/airspy/airspyone_host) —
 USB driver and CLI tools for the Airspy R2 / Mini software-defined radio
 receivers. The driver uses [`nusb`] for USB access and needs no C library.
 
-The port covers the `libairspy` control and streaming APIs and all eight
-CLI tools. The original 10 device tests passed on an Airspy R2 with both rc10-0
+The workspace includes the Rust driver and all eight CLI tools. See
+[differences from the C API](crates/libairspy/README.md#differences-from-the-c-api)
+for unsupported operations and changes in behavior.
+The original 10 device tests passed on an Airspy R2 with both rc10-0
 and rc10-6 firmware. Three-second captures sustained 9.970–9.975 MSPS
 with zero reported drops.
 See [CHANGELOG.md](CHANGELOG.md) for the release history.
@@ -29,9 +31,9 @@ all-MIT upstream revision, hence `AND MIT`), airspy-tools are GPL. See
 
 ## Design goals
 
-- **Faithful port.** Same USB wire behavior, same sample-pipeline
-  semantics, DSP output validated against golden vectors generated from
-  the C converters (bit-exact for both int16 and float32). Tool output
+- **Reference behavior.** Test USB requests against the C wire format
+  and stock IQ output against golden vectors generated from the C
+  converters (bit-exact for both int16 and float32). Tool output
   is diffable against the C tools.
 - **More correct than upstream where it matters.** Genuine upstream
   bugs (out-of-bounds accesses, silent numeric truncations, option
@@ -49,6 +51,10 @@ all-MIT upstream revision, hence `AND MIT`), airspy-tools are GPL. See
   exception (`signal(SIGPIPE, SIG_DFL)` for C-parity pipe behavior).
 
 ## Using the driver
+
+Start with the [capture guide](crates/libairspy/README.md#receiving-samples).
+Run `cargo doc -p libairspy-rs --no-deps --all-features --open` to see
+the blocking, callback, Tokio and smol examples for this checkout.
 
 ```toml
 [dependencies]
