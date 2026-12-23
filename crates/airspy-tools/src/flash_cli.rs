@@ -209,7 +209,7 @@ mod tests {
             .try_get_matches_from(["t", "-r", "-s", "42"])
             .expect("parse");
         let mut flash = fake::FakeFlash::new();
-        let (reader, mut writer) = io::pipe().expect("serial pipe");
+        let (reader, mut writer) = crate::test_io::pipe();
         drop(reader);
         let result = open_reader_with(
             &args,

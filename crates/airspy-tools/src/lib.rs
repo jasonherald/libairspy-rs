@@ -14,6 +14,8 @@ pub mod output;
 pub mod reg_cli;
 pub mod rx;
 pub mod rx_cli;
+#[cfg(test)]
+mod test_io;
 pub mod wav;
 
 /// Invalid syntax or overflow in an unsigned CLI argument

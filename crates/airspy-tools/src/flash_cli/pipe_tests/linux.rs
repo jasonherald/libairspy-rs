@@ -27,7 +27,8 @@ pub(super) fn run_subprocess_cases() {
 fn run_parent(case: &str) {
     // Use the kernel's reference to this running image, independent of
     // argv, PATH or replacement of the original executable on disk.
-    let mut child = Command::new("/proc/self/exe")
+    let mut command = Command::new("/proc/self/exe");
+    command
         .args([
             "--exact",
             "flash_cli::pipe_tests::writers_handle_closed_pipes_and_interrupts",
@@ -35,9 +36,8 @@ fn run_parent(case: &str) {
         ])
         .env(CASE, case)
         .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .expect("start isolated flash test");
+        .stdout(Stdio::piped());
+    let mut child = crate::test_io::spawn(&mut command).expect("start isolated flash test");
     // Drop the only reader before acknowledging the marker with EOF.
     // No scheduling assumptions or sleeps between writes.
     let output = child.stdout.take().expect("capture stdout");

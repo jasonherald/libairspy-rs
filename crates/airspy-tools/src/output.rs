@@ -97,7 +97,7 @@ mod tests {
             Err(OperationError::Device(Error::NotFound))
         ));
         assert_eq!(out, b"read() failed: AIRSPY_ERROR_NOT_FOUND (-5)\n");
-        let (reader, writer) = io::pipe().expect("diagnostic pipe");
+        let (reader, writer) = crate::test_io::pipe();
         drop(reader);
         assert!(
             matches!(device_result(writer, "read()", read()), Err(OperationError::Output(err)) if err.kind() == io::ErrorKind::BrokenPipe)
