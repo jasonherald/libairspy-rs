@@ -141,6 +141,17 @@ jobs:
       - name: Check private workspace docs (all features)
         run: cargo doc --locked --workspace --all-features --no-deps --document-private-items
 
+      - name: Verify private rustdoc links
+        # With --no-deps, rustdoc can silently render external references as plain text.
+        run: |
+          cd target/doc/libairspy_rs
+          serial=device/discovery/fn.read_serial_descriptor.html
+          transport=transport/index.html
+          grep -Eo 'href="https://docs\.rs/nusb/[^/"]+/nusb/struct\.DeviceInfo\.html#method\.serial_number"' "$serial"
+          grep -Eo 'href="https://docs\.rs/nusb/[^/"]+/nusb/struct\.Endpoint\.html"' "$transport"
+          grep -Fo 'href="../stream/constant.TRANSFER_COUNT.html"' "$transport"
+          test -s stream/constant.TRANSFER_COUNT.html
+
   msrv:
     name: MSRV (1.95.0)
     runs-on: ubuntu-latest
