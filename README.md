@@ -330,14 +330,20 @@ streams and exit codes of all eight executables. Commands that could access
 a radio use injected device operations and writers in the test process.
 Linux CI traces the all-feature tests and their children for USB access.
 
-To reproduce the per-tool coverage table from the CI job summary, run
-these commands from the repository root with `cargo-llvm-cov`,
+To reproduce the workspace report and per-tool coverage table from CI,
+run these commands from the Git checkout root with `cargo-llvm-cov`,
 `llvm-tools-preview` and Python 3.9 or later installed.
 
 ```sh
 cargo llvm-cov --locked --workspace --all-features --lcov --output-path lcov.info
+python3 scripts/normalize_lcov.py lcov.info
 python3 scripts/cli_coverage.py lcov.info
 ```
+
+The normalization step rewrites source paths in place relative to the
+checkout. It rejects reports without line data and sources that do not
+map to tracked files. CI validates the report before passing it to the
+separate Codacy upload job, which has no checkout.
 
 The table groups production lines under `crates/airspy-tools/src/bin` by
 executable. It excludes `tests.rs`, `tests/` and inline `#[cfg(test)] mod tests`

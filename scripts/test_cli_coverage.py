@@ -3,11 +3,23 @@
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
-from cli_coverage import count_lines, inline_test_lines
+from cli_coverage import count_lines, inline_test_lines, source_hits
 
 
 class CoverageTests(unittest.TestCase):
+    def test_relative_and_absolute_sources_share_the_checkout_root(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            binary = root / "bin" / "airspy_example.rs"
+            records = [
+                "SF:bin/airspy_example.rs\n", "DA:1,2", "end_of_record",
+                f"SF:{binary}", "DA:1,1",
+            ]
+            with patch("cli_coverage.ROOT", root):
+                self.assertEqual(source_hits(records, root / "bin"), {binary: {1: 3}})
+
     def test_inline_tests_external_tests_and_repeated_records(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp).resolve()

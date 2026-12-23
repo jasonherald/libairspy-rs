@@ -3,6 +3,8 @@
 import sys
 from pathlib import Path
 
+ROOT = Path(__file__).resolve().parents[1]
+
 
 def inline_test_lines(source):
     """Locate #[cfg(test)] mod tests blocks at any rustfmt indentation."""
@@ -27,7 +29,7 @@ def source_hits(report, directory):
     path = None
     for record in report:
         if record.startswith("SF:"):
-            path = Path(record[3:].strip()).resolve()
+            path = (ROOT / record[3:].rstrip("\r\n")).resolve()
         elif record.startswith("end_of_record"):
             path = None
         elif path and record.startswith("DA:") and path.is_relative_to(directory):
@@ -58,7 +60,7 @@ def count_lines(report, directory):
 
 
 def main():
-    directory = Path(__file__).resolve().parents[1] / "crates/airspy-tools/src/bin"
+    directory = ROOT / "crates/airspy-tools/src/bin"
     with Path(sys.argv[1]).open(encoding="utf-8") as report:
         counts = count_lines(report, directory)
     counts["Total"] = tuple(map(sum, zip(*counts.values())))
