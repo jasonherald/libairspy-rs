@@ -13,6 +13,11 @@ concurrency:
 permissions:
   contents: read
 
+# rust-toolchain.toml takes precedence over the default set by rustup.
+# Select rolling stable for Cargo, its subcommands and the build cache.
+env:
+  RUSTUP_TOOLCHAIN: stable
+
 jobs:
   check:
     name: Check & Lint
@@ -24,7 +29,24 @@ jobs:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@631a55b12751854ce901bb631d5902ceb48146f7 # stable
         with:
+          toolchain: ${{ env.RUSTUP_TOOLCHAIN }}
           components: clippy, rustfmt
+      - &verify-stable
+        name: Verify rolling stable Rust
+        shell: bash
+        run: |
+          rustup show active-toolchain
+          rustc --version
+          cargo --version
+          # The development pin and stable can have identical version strings.
+          for tool in rustc cargo; do
+            expected=$(rustup which --toolchain stable "$tool")
+            actual=$(rustup which "$tool")
+            if [[ "$actual" != "$expected" ]]; then
+              echo "Expected $expected but rustup selected $actual" >&2
+              exit 1
+            fi
+          done
       - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2
       - name: Install system dependencies
         run: |
@@ -96,6 +118,9 @@ jobs:
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@631a55b12751854ce901bb631d5902ceb48146f7 # stable
+        with:
+          toolchain: ${{ env.RUSTUP_TOOLCHAIN }}
+      - *verify-stable
       - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2
         with:
           key: feature-${{ matrix.feature }}
@@ -126,6 +151,9 @@ jobs:
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@631a55b12751854ce901bb631d5902ceb48146f7 # stable
+        with:
+          toolchain: ${{ env.RUSTUP_TOOLCHAIN }}
+      - *verify-stable
       - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2
       - name: Install system dependencies
         run: |
@@ -154,6 +182,8 @@ jobs:
 
   msrv:
     name: MSRV (1.95.0)
+    env:
+      RUSTUP_TOOLCHAIN: 1.95.0
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -166,7 +196,12 @@ jobs:
       # could land green and silently break consumers on 1.95.
       - uses: dtolnay/rust-toolchain@631a55b12751854ce901bb631d5902ceb48146f7 # stable
         with:
-          toolchain: 1.95.0
+          toolchain: ${{ env.RUSTUP_TOOLCHAIN }}
+      - name: Show MSRV toolchain
+        run: |
+          rustup show active-toolchain
+          rustc +1.95.0 --version
+          cargo +1.95.0 --version
       - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2
         with:
           key: msrv-1.95.0
@@ -197,6 +232,9 @@ jobs:
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@631a55b12751854ce901bb631d5902ceb48146f7 # stable
+        with:
+          toolchain: ${{ env.RUSTUP_TOOLCHAIN }}
+      - *verify-stable
       - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2
         with:
           key: cross-${{ matrix.os }}
@@ -285,7 +323,9 @@ jobs:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@631a55b12751854ce901bb631d5902ceb48146f7 # stable
         with:
+          toolchain: ${{ env.RUSTUP_TOOLCHAIN }}
           components: llvm-tools-preview
+      - *verify-stable
       - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2
         with:
           key: coverage

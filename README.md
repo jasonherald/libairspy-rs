@@ -244,7 +244,10 @@ with `Device::set_rf_bias`.
 ## Building
 
 The minimum supported Rust version is 1.95. For development, rustup uses
-the stable release pinned in `rust-toolchain.toml`.
+the release pinned in `rust-toolchain.toml`. CI also checks the current
+stable channel and builds with Rust 1.95.0. To reproduce those builds
+locally, use `cargo +stable build --workspace --all-features --locked`
+or `cargo +1.95.0 build --workspace --all-features --locked`.
 
 ```sh
 cargo build            # default features (sync only)
