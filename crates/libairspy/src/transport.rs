@@ -562,6 +562,8 @@ pub(crate) mod mock {
     pub(crate) enum BulkRead {
         /// Deliver a complete buffer filled with this byte.
         Fill(u8),
+        /// Complete at this offset from the first paced read in the stream.
+        Paced(Duration),
         /// A short transfer of this many bytes, including zero.
         Short(usize),
         /// A completed transfer with this error status.
@@ -725,6 +727,7 @@ pub(crate) mod mock {
         endpoint: u8,
         shared: &'a StreamShared,
         buffers: VecDeque<Buffer>,
+        pacing_start: Option<std::time::Instant>,
         cancelling: bool,
     }
 
@@ -804,6 +807,15 @@ pub(crate) mod mock {
             let status = match next {
                 BulkRead::Fill(byte) => {
                     buffer.extend_fill(buffer.requested_len(), byte);
+                    Ok(())
+                }
+                BulkRead::Paced(offset) => {
+                    // Absolute deadlines avoid accumulating timer overshoot.
+                    let start = self
+                        .pacing_start
+                        .get_or_insert_with(std::time::Instant::now);
+                    std::thread::sleep(offset.saturating_sub(start.elapsed()));
+                    buffer.extend_fill(buffer.requested_len(), 0);
                     Ok(())
                 }
                 BulkRead::Short(n) => {
@@ -931,6 +943,7 @@ pub(crate) mod mock {
                 endpoint,
                 shared,
                 buffers: VecDeque::new(),
+                pacing_start: None,
                 cancelling: false,
             };
             run_bulk_pool(&mut ep, shared, buffer_size, startup)

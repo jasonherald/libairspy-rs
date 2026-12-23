@@ -212,6 +212,24 @@ jobs:
         # CLI integration tests separately so they also exercise the binary.
         run: cargo test --workspace --lib --all-features --locked
 
+      - name: Measure Windows RX workers with paced mock transfers
+        if: runner.os == 'Windows'
+        env:
+          VCPKGRS_DYNAMIC: 0
+        shell: bash
+        run: |
+          # Only the simulated reader runs here. Hardware uses a separate test target.
+          log="$RUNNER_TEMP/rx-scheduling.log"
+          cargo test -p libairspy-rs --lib --release --all-features --locked -- \
+            --ignored --exact stream::scheduling::paced_rx --nocapture | tee "$log"
+          # A stale exact filter can silently run zero tests.
+          grep -q '1 passed; 0 failed' "$log"
+          {
+            echo '### Windows RX with simulated USB at 10 MSPS'
+            echo
+            grep 'RX mock ' "$log" | sed 's/^/    /'
+          } >> "$GITHUB_STEP_SUMMARY"
+
       - name: Test CLI entry points and flash backup (no hardware)
         env:
           VCPKGRS_DYNAMIC: 0

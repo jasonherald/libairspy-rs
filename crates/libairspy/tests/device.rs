@@ -13,7 +13,7 @@
 //! know what is attached to the antenna port, and 4.5 V on the wrong
 //! hardware is destructive.
 
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use libairspy_rs::commands::{BoardId, SampleType};
 use libairspy_rs::reader::SampleBlock;
@@ -21,8 +21,11 @@ use libairspy_rs::{Device, list_devices};
 
 #[path = "device/samplerates.rs"]
 mod samplerates;
+#[path = "support/stall.rs"]
+mod stall;
 #[path = "device/sustained.rs"]
 mod sustained;
+use stall::with_stall_guard;
 
 /// A tuning target for the streaming tests. The content of the
 /// spectrum does not matter (no antenna may be attached); 100 MHz is
@@ -50,45 +53,6 @@ const COMPOSITE_GAIN_MAX: u8 = 21;
 /// below this (top nibble of every 16-bit word zero); the packed
 /// 12-bit stream uses every nibble.
 const ADC_WORD_LIMIT: u16 = 1 << 12;
-
-/// Fail a stalled hardware test independently of the reader's retry
-/// limit, including when a worker is stuck inside a USB call.
-const STALL_TIMEOUT: Duration = Duration::from_secs(30);
-
-/// Run a device-borrowing capture on a worker thread, failing the
-/// test if it does not finish within [`STALL_TIMEOUT`]. The device
-/// moves through the worker and back so a timed-out capture cannot
-/// race a reopened handle.
-fn with_stall_guard<T: Send + 'static>(
-    device: Device,
-    capture: impl FnOnce(&mut Device) -> T + Send + 'static,
-) -> (Device, T) {
-    let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let mut device = device;
-        // A panicking capture must surface as itself, not as a
-        // 30-second "stalled" timeout: catch it and re-raise on the
-        // test thread immediately.
-        let result =
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| capture(&mut device)));
-        // A dropped receiver (timed-out test) makes this send a no-op.
-        let _ = tx.send(result.map(|value| (device, value)));
-    });
-    // On a true stall the worker stays blocked in the USB read and
-    // keeps the exclusive handle — nothing outside the kernel can
-    // cancel that read, so the honest behavior is a prompt, explicit
-    // failure. Later opens in the same run may then fail too; with
-    // hardware that wedged, replug the Airspy before rerunning.
-    let outcome = rx.recv_timeout(STALL_TIMEOUT).expect(
-        "device stalled: capture did not finish within STALL_TIMEOUT \
-         (the worker thread still holds the USB handle; replug the \
-         Airspy before rerunning)",
-    );
-    match outcome {
-        Ok(pair) => pair,
-        Err(payload) => std::panic::resume_unwind(payload),
-    }
-}
 
 /// Pull a handful of transfers in the device's current configuration,
 /// asserting each reports the expected latched sample type.

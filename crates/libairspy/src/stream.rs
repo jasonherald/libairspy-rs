@@ -14,6 +14,15 @@
 //! **non-blocking** (drop-and-count when the consumer is behind) so the
 //! pipe never starves. The ring, drop accounting, and
 //! stop semantics below are shared by the production and mock readers.
+//!
+//! ## Windows scheduling
+//!
+//! Upstream requests `THREAD_PRIORITY_HIGHEST` for both the
+//! [consumer](https://github.com/airspy/airspyone_host/blob/bd15be38e91ebaa3e0bebb1e320255bde4ccf059/libairspy/src/airspy.c#L340-L352)
+//! and [transfer worker](https://github.com/airspy/airspyone_host/blob/bd15be38e91ebaa3e0bebb1e320255bde4ccf059/libairspy/src/airspy.c#L493-L503).
+//! The Rust reader and consumer use the platform's default thread
+//! scheduling. Keep callbacks short. A blocked callback can fill the
+//! ring and cause losses reported in [`Transfer::dropped_samples`].
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -1898,6 +1907,9 @@ mod tests {
         assert!(!device.is_streaming());
     }
 }
+
+#[cfg(test)]
+mod scheduling;
 
 #[cfg(test)]
 mod startup;
