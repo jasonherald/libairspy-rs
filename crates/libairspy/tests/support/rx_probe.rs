@@ -1,6 +1,7 @@
 //! One measurement protocol for the paced unit test and the USB integration test.
 
 use super::{Device, RxStopReason, SampleType, Samples};
+use std::io::{self, Write};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -61,7 +62,7 @@ impl Probe {
     }
 }
 
-pub(super) fn measure(device: &mut Device, source: &str) -> Result<[Window; 3], String> {
+pub(super) fn measure(device: &mut Device) -> Result<[Window; 3], String> {
     let (send, receive) = mpsc::sync_channel(1);
     let mut probe = Probe::default();
     device
@@ -95,17 +96,31 @@ pub(super) fn measure(device: &mut Device, source: &str) -> Result<[Window; 3], 
         return Err(format!("stop {stopped:?}, termination {end:?}"));
     }
     let windows = result.map_err(|error| format!("incomplete measurement: {error}, {end:?}"))?;
+    Ok(windows)
+}
+
+// The measurement is test output, available without a tracing subscriber.
+pub(super) fn write_report(
+    mut out: impl Write,
+    source: &str,
+    firmware: Option<&str>,
+    windows: [Window; 3],
+) -> io::Result<()> {
+    if let Some(version) = firmware {
+        writeln!(out, "RX firmware {version:?}")?;
+    }
     for (name, window) in ["baseline", "pressure", "recovery"]
         .into_iter()
         .zip(windows)
     {
-        println!(
+        writeln!(
+            out,
             "RX {source} {name} frames={} seconds={:.6} MSPS={:.4} dropped_frames={}",
             window.frames,
             window.elapsed.as_secs_f64(),
             window.rate_hz() / 1e6,
             window.dropped
-        );
+        )?;
     }
-    Ok(windows)
+    Ok(())
 }

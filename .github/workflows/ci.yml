@@ -221,7 +221,7 @@ jobs:
           # Only the simulated reader runs here. Hardware uses a separate test target.
           log="$RUNNER_TEMP/rx-scheduling.log"
           cargo test -p libairspy-rs --lib --release --all-features --locked -- \
-            --ignored --exact stream::scheduling::paced_rx --nocapture | tee "$log"
+            --ignored --exact stream::scheduling::tests::paced_rx --nocapture | tee "$log"
           # A stale exact filter can silently run zero tests.
           grep -q '1 passed; 0 failed' "$log"
           {

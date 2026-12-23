@@ -283,7 +283,7 @@ git rev-parse HEAD
 rustc -Vv
 foreach ($trial in 1..3) {
     Write-Output "Trial $trial"
-    cargo test --locked -p libairspy-rs --release --test rx_scheduling -- --ignored --exact hardware_rx --nocapture
+    cargo test --locked -p libairspy-rs --release --test rx_scheduling -- --ignored --exact tests::hardware_rx --nocapture
     if ($LASTEXITCODE -ne 0) { throw "RX trial $trial failed" }
 }
 ```
@@ -311,7 +311,7 @@ summary. Only a connected radio exercises the Windows USB path. To repeat
 the simulation without a radio, run
 
 ```sh
-cargo test --locked -p libairspy-rs --lib --release --all-features -- --ignored --exact stream::scheduling::paced_rx --nocapture
+cargo test --locked -p libairspy-rs --lib --release --all-features -- --ignored --exact stream::scheduling::tests::paced_rx --nocapture
 ```
 
 ### CLI test coverage
