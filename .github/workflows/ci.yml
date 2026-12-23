@@ -290,8 +290,15 @@ jobs:
 
       - name: Install cargo-llvm-cov
         run: cargo install --locked cargo-llvm-cov --version 0.9.4
+      - name: Test LCOV path normalization
+        run: python3 -B scripts/test_normalize_lcov.py
       - name: Workspace coverage (LCOV)
         run: cargo llvm-cov --locked --workspace --all-features --lcov --output-path lcov.info
+      - name: Validate tracked sources and make LCOV paths repository-relative
+        shell: bash
+        run: |
+          env -u GIT_DIR -u GIT_WORK_TREE -u GIT_COMMON_DIR -u GIT_INDEX_FILE \
+            git ls-files -z | python3 scripts/normalize_lcov.py lcov.info
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: lcov
