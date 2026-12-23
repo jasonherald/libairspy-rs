@@ -1,6 +1,6 @@
 //! Device-gated integration tests — the M6 hardware-validation suite.
 //!
-//! The measurement tests use synthetic transfers and run in CI.
+//! Rate-table and capture checks also run in CI with synthetic inputs.
 //! Only tests that talk to a real Airspy over USB are `#[ignore]`d.
 //! With an Airspy connected, run them single-threaded — the tests
 //! share one physical device and each opens it exclusively:
@@ -19,6 +19,8 @@ use libairspy_rs::commands::{BoardId, SampleType};
 use libairspy_rs::reader::SampleBlock;
 use libairspy_rs::{Device, list_devices};
 
+#[path = "device/samplerates.rs"]
+mod samplerates;
 #[path = "device/sustained.rs"]
 mod sustained;
 
@@ -218,15 +220,17 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires Airspy hardware"]
-    fn samplerate_table_is_populated() {
-        let device = Device::open().expect("open");
-        let rates = device.samplerates();
-        println!("supported IQ rates: {rates:?}");
-        assert_ne!(rates, []);
-        // Every known Airspy firmware advertises 10 MSPS; the R2 also
-        // lists 2.5 MSPS.
-        assert!(rates.contains(&10_000_000), "10 MSPS missing: {rates:?}");
+    #[ignore = "requires Airspy hardware with firmware-reported sample rates"]
+    fn samplerate_table_is_populated() -> Result<(), String> {
+        let mut device = Device::open().expect("open");
+        device.set_sample_type(SampleType::Int16Iq).expect("IQ");
+        let iq = device.try_samplerates().expect("IQ rate discovery");
+        let inferred = device.samplerates_inferred();
+        let firmware = device.version_string().expect("firmware version");
+        device.set_sample_type(SampleType::Int16Real).expect("real");
+        let real = device.try_samplerates().expect("real rates");
+        println!("{firmware}, IQ Hz {iq:?}, real Hz {real:?}, inferred {inferred}");
+        samplerates::validate(&firmware, inferred, &iq, &real)
     }
 
     #[test]
