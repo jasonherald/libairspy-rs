@@ -22,8 +22,13 @@ for USB access.
 
 ```toml
 [dependencies]
-libairspy-rs = "0.4.1"
+libairspy-rs = "0.4.2"
 ```
+
+If your application uses `"0.4.0"` or `"0.4.1"`, run
+`cargo update -p libairspy-rs --precise 0.4.2` to update the lockfile.
+Since 0.4.2, `Device::gpio_write` and `Device::gpiodir_write` reject
+values other than 0 or 1 with `Error::InvalidParam` before USB I/O.
 
 ### Migrating from 0.3.x
 
@@ -117,7 +122,7 @@ to confirm shutdown before maintenance.
 
 ### Why RX ended
 
-Version 0.4.1 adds `rx_termination()` to the device, blocking iterator,
+Version 0.4.1 added `rx_termination()` to the device, blocking iterator,
 Tokio stream and smol stream. After a successful start, the method
 returns `None` until a stop cause is recorded. It works even if the sample
 channel is full or the iterator or stream has already returned `None`.
@@ -194,7 +199,7 @@ to the handle throughout programming and verification.
 
 The driver returns `Error::Busy` for overlapping flash requests or
 attempts to modify flash before the driver confirms RX shutdown.
-See [range validation and a chunked read example](https://docs.rs/libairspy-rs/0.4.1/libairspy_rs/spiflash/index.html).
+See [range validation and a chunked read example](https://docs.rs/libairspy-rs/0.4.2/libairspy_rs/spiflash/index.html).
 
 ## License
 

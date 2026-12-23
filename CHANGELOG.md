@@ -9,15 +9,34 @@ by crates.io publishes of `libairspy-rs`.
 
 ## [Unreleased]
 
-### Changed
+## [0.4.2] - 2026-12-22
+
+Applications using `libairspy-rs = "0.4.0"` or `"0.4.1"` can update
+their lockfile with `cargo update -p libairspy-rs --precise 0.4.2`.
+The minimum Rust version remains 1.95.
+
+### Driver
+
+- `Device::gpio_write` and `Device::gpiodir_write` now return
+  `Error::InvalidParam` for values outside 0 or 1 before any USB
+  transfer ([#131](https://github.com/jasonherald/libairspy-rs/issues/131)).
+
+### Workspace tools
+
+The CLI changes ship in the tagged workspace. Scripts that collect
+real-sample WAV recordings should match `*_REAL.wav`. To preserve
+unsigned ADC readings, use `airspy_rx -t 4 -r <filename>` without `-w`.
+
+#### Changed
 
 - The unpublished `airspy-tools` GPIO and register helpers now pass each
   validated `GpioAction` or `RegAction` and the output writer to one handler.
   `run_reg_command` returns a `ReplayOutcome` so callers can print usage to
-  the same writer. CLI behavior and the published driver API are unchanged
+  the same writer. This refactor preserves command behavior and adds
+  hardware-free integration tests for all eight tools
   ([#141](https://github.com/jasonherald/libairspy-rs/issues/141)).
 
-### Fixed
+#### Fixed
 
 - `airspy_rx -w` stops at the last complete sample frame below 4 GiB.
   Finalization checks the actual file size and byte rate before rewriting
@@ -48,9 +67,7 @@ by crates.io publishes of `libairspy-rs`.
   report the port and pin, and exit with status 1. A later successful
   read can no longer hide the failure or allow a queued write to run
   ([#130](https://github.com/jasonherald/libairspy-rs/issues/130)).
-- `Device::gpio_write` and `Device::gpiodir_write` now return
-  `Error::InvalidParam` for values outside 0 or 1 before any USB
-  transfer. Both GPIO tools check all write values before opening the
+- Both GPIO tools check all write values before opening the
   radio and exit with status 2 for an invalid value
   ([#131](https://github.com/jasonherald/libairspy-rs/issues/131)).
 - The GPIO and register tools validate every option before opening the
