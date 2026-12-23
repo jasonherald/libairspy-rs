@@ -36,6 +36,8 @@
 // site is a transcription of the corresponding C expression.
 #![allow(clippy::cast_possible_truncation)]
 
+use crate::filters::{DELAY_LEN, FIR_LEN, HB_KERNEL_INT16};
+
 /// `SIZE_FACTOR` (`iqconverter_int16.c`) — FIR queue length multiplier.
 const SIZE_FACTOR: usize = 16;
 
@@ -51,12 +53,9 @@ const Q15_SHIFT: i32 = 15;
 /// `iqconverter_int16_t` — the converter's persistent state.
 #[derive(Debug)]
 pub(crate) struct IqConverterInt16 {
-    /// Non-zero half-band taps (`hb_kernel[i * 2]`), `len/2 + 1` of them.
-    fir_kernel: Vec<i32>,
-    /// Sliding FIR history, `len * SIZE_FACTOR` entries.
-    fir_queue: Vec<i32>,
-    /// Q-branch compensating delay, `len / 2` entries.
-    delay_line: Vec<i16>,
+    /// Sliding history for the even-indexed taps on I.
+    fir_queue: Box<[i32; FIR_LEN * SIZE_FACTOR]>,
+    delay_line: [i16; DELAY_LEN],
     fir_index: usize,
     delay_index: usize,
     old_x: i16,
@@ -64,17 +63,13 @@ pub(crate) struct IqConverterInt16 {
     old_e: i32,
 }
 
-impl IqConverterInt16 {
-    /// `iqconverter_int16_create`: keep every other kernel tap
-    /// (the half-band zeros drop out).
-    pub(crate) fn new(hb_kernel: &[i16]) -> Self {
-        let len = hb_kernel.len() / 2 + 1;
+impl Default for IqConverterInt16 {
+    fn default() -> Self {
         Self {
-            fir_kernel: hb_kernel.iter().step_by(2).map(|&t| i32::from(t)).collect(),
-            fir_queue: vec![0; len * SIZE_FACTOR],
-            // C allocates len/2 entries and, in practice, gets zeroed
-            // pages; Rust zeroes explicitly (see `reset`).
-            delay_line: vec![0; len / 2],
+            // The C reset clears only part of each buffer. Start every
+            // stream with fully zeroed history, as in the vector harness.
+            fir_queue: Box::new([0; FIR_LEN * SIZE_FACTOR]),
+            delay_line: [0; DELAY_LEN],
             fir_index: 0,
             delay_index: 0,
             old_x: 0,
@@ -82,47 +77,26 @@ impl IqConverterInt16 {
             old_e: 0,
         }
     }
+}
 
-    /// `iqconverter_int16_reset`.
-    // Part of the C surface (airspy_start_rx resets converters); the
-    // streaming engine currently resets by constructing fresh Scratch
-    // state, and the custom-kernel path (M4) calls this directly.
-    #[cfg_attr(not(test), allow(dead_code))]
-    ///
-    /// Deviation: C's memsets use `sizeof(int16_t)` for the
-    /// `int32_t` FIR queue and quarter the delay-line size, clearing
-    /// only half of each buffer — a reset there leaves stale filter
-    /// state behind (masked at create time by fresh-zeroed heap
-    /// pages). This port clears the full state so `reset` genuinely
-    /// restores fresh-converter behavior.
-    pub(crate) fn reset(&mut self) {
-        self.fir_index = 0;
-        self.delay_index = 0;
-        self.old_x = 0;
-        self.old_y = 0;
-        self.old_e = 0;
-        self.delay_line.fill(0);
-        self.fir_queue.fill(0);
-    }
-
+impl IqConverterInt16 {
     /// `fir_interleaved`: half-band FIR over the I (even) samples via
     /// a backward-sliding queue with block copy-back on wrap.
     fn fir_interleaved(&mut self, samples: &mut [i16]) {
-        let fir_len = self.fir_kernel.len();
         let mut fir_index = self.fir_index;
         for i in (0..samples.len()).step_by(2) {
             self.fir_queue[fir_index] = i32::from(samples[i]);
 
             let mut acc: i32 = 0;
-            for j in 0..fir_len {
-                acc = acc
-                    .wrapping_add(self.fir_kernel[j].wrapping_mul(self.fir_queue[fir_index + j]));
+            for j in 0..FIR_LEN {
+                let tap = i32::from(HB_KERNEL_INT16[2 * j]);
+                acc = acc.wrapping_add(tap.wrapping_mul(self.fir_queue[fir_index + j]));
             }
 
             if fir_index == 0 {
-                fir_index = fir_len * (SIZE_FACTOR - 1);
+                fir_index = FIR_LEN * (SIZE_FACTOR - 1);
                 // memcpy(queue + fir_index + 1, queue, (len - 1) * 4)
-                self.fir_queue.copy_within(0..fir_len - 1, fir_index + 1);
+                self.fir_queue.copy_within(0..FIR_LEN - 1, fir_index + 1);
             } else {
                 fir_index -= 1;
             }
@@ -188,11 +162,9 @@ impl IqConverterInt16 {
 }
 
 /// The per-4-sample sign/shift pattern from `translate_fs_4`
-/// (`iqconverter_int16.c`). Deviation from C on a partial tail
-/// (packed-mode counts are ≡ 2 mod 4): C's `i += 4` loop body writes
-/// the two out-of-bounds slots past such a buffer — another upstream
-/// overrun this port does not reproduce; the in-bounds tail samples
-/// get their phase-0/phase-1 treatment exactly as C applies it.
+/// (`iqconverter_int16.c`). For a partial final group, apply only
+/// the phases present in the input. C's loop always accesses all four
+/// slots, which can run past the end of a short transfer.
 fn apply_fs_4_phases(samples: &mut [i16]) {
     let (chunks, tail) = samples.as_chunks_mut::<4>();
     for chunk in chunks {
@@ -213,7 +185,6 @@ fn apply_fs_4_phases(samples: &mut [i16]) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::filters::HB_KERNEL_INT16;
     use crate::test_vectors::{SCENARIOS, load_scenario};
 
     /// `(word - 2048) << SAMPLE_SHIFT` — the consumer's int16 input
@@ -233,7 +204,7 @@ mod tests {
             // sequences must be full and block-aligned before zip.
             assert_eq!(v.input.len(), v.int16.len(), "{name}: fixture lengths");
             assert_eq!(v.input.len() % 2048, 0, "{name}: block alignment");
-            let mut cnv = IqConverterInt16::new(&HB_KERNEL_INT16);
+            let mut cnv = IqConverterInt16::default();
             let mut samples = to_i16(&v.input);
             // Three sequential 2048-sample blocks, exactly like the
             // harness — state must persist across calls.
@@ -246,6 +217,10 @@ mod tests {
 
     #[test]
     fn fs4_phase_pattern_covers_partial_tails() {
+        let mut one = [500i16];
+        apply_fs_4_phases(&mut one);
+        assert_eq!(one, [-500]);
+
         // Full pattern: [-x0, -x1>>1, x2, x3>>1]; a 2-sample tail gets
         // phases 0 and 1 (C applies the same but overruns the buffer).
         let mut six = [1000i16, 1000, 1000, 1000, 500, 600];
@@ -259,33 +234,5 @@ mod tests {
             &[-8, -4, 8],
             "3-tail: phases 0, 1, and unchanged 2"
         );
-    }
-
-    #[test]
-    fn reset_restores_fresh_converter_behavior() {
-        let v = load_scenario("noise");
-        let mut samples_a = to_i16(&v.input[..2048]);
-        let mut samples_b = samples_a.clone();
-
-        let mut cnv = IqConverterInt16::new(&HB_KERNEL_INT16);
-        cnv.process(&mut samples_a);
-
-        // Pollute state with different data, then reset.
-        let mut scratch = to_i16(&v.input[2048..4096]);
-        cnv.process(&mut scratch);
-        cnv.reset();
-        cnv.process(&mut samples_b);
-
-        assert_eq!(samples_a, samples_b);
-    }
-
-    #[test]
-    fn kernel_decimation_keeps_nonzero_taps() {
-        // create() keeps every other tap: 47 → 24, ending at the
-        // center value 16384 in slot 23/… the layout matters only to
-        // the FIR loop, but the derived length is load-bearing.
-        let cnv = IqConverterInt16::new(&HB_KERNEL_INT16);
-        assert_eq!(cnv.fir_kernel.len(), 24);
-        assert_eq!(cnv.delay_line.len(), 12);
     }
 }
