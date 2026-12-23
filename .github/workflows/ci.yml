@@ -48,10 +48,10 @@ jobs:
             fi
           done
       - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2
-      - name: Install system dependencies
+      - name: Install strace for the USB access check
         run: |
           sudo apt-get update
-          sudo apt-get install -y libusb-1.0-0-dev pkg-config strace
+          sudo apt-get install -y strace
 
       - name: Format check
         run: cargo fmt --all -- --check
@@ -124,10 +124,6 @@ jobs:
       - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2
         with:
           key: feature-${{ matrix.feature }}
-      - name: Install system dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libusb-1.0-0-dev pkg-config
 
       - name: Build (single feature)
         run: cargo build -p libairspy-rs --locked --no-default-features --features "$FEATURE"
@@ -155,10 +151,7 @@ jobs:
           toolchain: ${{ env.RUSTUP_TOOLCHAIN }}
       - *verify-stable
       - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2
-      - name: Install system dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libusb-1.0-0-dev pkg-config
+
       - name: Build docs (default features)
         run: cargo doc -p libairspy-rs --no-deps --locked
 
@@ -205,10 +198,7 @@ jobs:
       - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2
         with:
           key: msrv-1.95.0
-      - name: Install system dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libusb-1.0-0-dev pkg-config
+
       - name: Build (all features, MSRV pin)
         run: cargo +1.95.0 build --workspace --all-features --locked
 
@@ -239,42 +229,16 @@ jobs:
         with:
           key: cross-${{ matrix.os }}
 
-      # libusb install is platform-specific. Linux is covered by the
-      # primary `check` job above; here we add the two other tier-1
-      # rustc targets so the "no C build dep, works everywhere" claim
-      # is actually validated.
-      - name: Install libusb (macOS)
-        if: runner.os == 'macOS'
-        run: brew install libusb pkg-config
-
-      - name: Install libusb (Windows)
-        if: runner.os == 'Windows'
-        # vcpkg is preinstalled on `windows-latest`. Build the static
-        # x64-windows triplet so `libusb1-sys`'s build script picks it
-        # up via VCPKG_ROOT (also preset by the runner). The
-        # VCPKGRS_DYNAMIC=0 env on the cargo invocations below selects
-        # the static link path.
-        run: vcpkg install libusb:x64-windows-static-md
-        shell: bash
-
       - name: Build (all features)
-        env:
-          # Set on every step so consumers reproducing locally see the
-          # invocation pattern; ignored by non-Windows builds.
-          VCPKGRS_DYNAMIC: 0
         run: cargo build --workspace --all-features --locked
 
       - name: Test (lib only — no hardware)
-        env:
-          VCPKGRS_DYNAMIC: 0
         # Exclude the driver's opt-in hardware suite. Run the offline
         # CLI integration tests separately so they also exercise the binary.
         run: cargo test --workspace --lib --all-features --locked
 
       - name: Measure Windows RX workers with paced mock transfers
         if: runner.os == 'Windows'
-        env:
-          VCPKGRS_DYNAMIC: 0
         shell: bash
         run: |
           # Only the simulated reader runs here. Hardware uses a separate test target.
@@ -290,18 +254,12 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Test CLI entry points and flash backup (no hardware)
-        env:
-          VCPKGRS_DYNAMIC: 0
         run: cargo test -p airspy-tools --test cli_smoke --test flash_backup --all-features --locked
 
       - name: Test named recording output (no hardware)
-        env:
-          VCPKGRS_DYNAMIC: 0
         run: cargo test -p airspy-tools --bin airspy_rx --all-features --locked -- capture::tests::named output::tests
 
       - name: Doctests (all features)
-        env:
-          VCPKGRS_DYNAMIC: 0
         run: cargo test --workspace --doc --all-features --locked
 
   # `cargo-deny` runs in its own dedicated workflow (`.github/workflows/deny.yml`)
@@ -329,10 +287,7 @@ jobs:
       - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2
         with:
           key: coverage
-      - name: Install system dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libusb-1.0-0-dev pkg-config
+
       - name: Install cargo-llvm-cov
         run: cargo install --locked cargo-llvm-cov --version 0.9.4
       - name: Workspace coverage (LCOV)
