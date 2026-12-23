@@ -6,19 +6,11 @@
 use airspy_tools::gpio_cli::open_from_matches;
 use airspy_tools::output::{self, OperationError};
 use airspy_tools::reg_cli::{
-    DIV_LUT, SI5351C_SPEC, ms_int_output_mhz, ms_output_mhz, ms_params, reg_command,
-    run_reg_command,
+    MS_COUNT, Multisynth, SI5351C_SPEC, ms_int_output_mhz, ms_output_mhz, output_divider,
+    read_multisynth, reg_command, run_reg_command,
 };
 use libairspy_rs::{Device, Error};
 use std::io::{self, Write};
-
-/// `reg_base = 42 + (ms_number * 8)` in `dump_multisynth_config`.
-const MS_FRACTIONAL_REG_BASE: u8 = 42;
-/// The MS6/MS7 register base (`reg_base = 90`).
-const MS_INTEGER_REG_BASE: u8 = 90;
-/// MS6 and MS7 each use the `i < 3` loop in `dump_multisynth_config`
-/// in `airspy_si5351c.c`.
-const MS_INTEGER_REG_COUNT: u8 = 3;
 
 /// The C tool's `usage()` (note its leading blank line).
 fn usage() -> io::Result<()> {
@@ -77,67 +69,6 @@ fn write_register(device: &Device, register: u8, value: u8) -> Result<(), Operat
     Ok(())
 }
 
-fn fractional_multisynth(
-    read: &mut impl FnMut(u8) -> Result<u8, Error>,
-    ms_number: u8,
-    out: &mut impl Write,
-) -> Result<u32, OperationError> {
-    let reg_base = MS_FRACTIONAL_REG_BASE + ms_number * 8;
-    let mut parameters = [0u8; 8];
-    for (i, slot) in parameters.iter_mut().enumerate() {
-        #[allow(clippy::cast_possible_truncation)]
-        let register = reg_base + i as u8;
-        *slot = read(register)?;
-    }
-    let params = ms_params(&parameters);
-    writeln!(out, "\tp1 = {}", params.p1)?;
-    writeln!(out, "\tp2 = {}", params.p2)?;
-    writeln!(out, "\tp3 = {}", params.p3)?;
-    if params.p3 != 0 {
-        writeln!(
-            out,
-            "\tOutput (800Mhz PLL): {:.10} Mhz",
-            ms_output_mhz(&params)
-        )?;
-    }
-
-    Ok(params.r_div)
-}
-
-fn integer_multisynth(
-    read: &mut impl FnMut(u8) -> Result<u8, Error>,
-    ms_number: u8,
-    out: &mut impl Write,
-) -> Result<u32, OperationError> {
-    // MS6 and 7 are integer only.
-    let mut parameters = [0u8; MS_INTEGER_REG_COUNT as usize];
-    for (i, slot) in parameters.iter_mut().enumerate() {
-        #[allow(clippy::cast_possible_truncation)]
-        let register = MS_INTEGER_REG_BASE + i as u8;
-        *slot = read(register)?;
-    }
-    let r_div = if ms_number == 6 {
-        u32::from(parameters[2] & 0x7)
-    } else {
-        u32::from((parameters[2] & 0x70) >> 4)
-    };
-    let parms = if ms_number == 6 {
-        parameters[0]
-    } else {
-        parameters[1]
-    };
-    writeln!(out, "\tp1_int = {parms}")?;
-    if parms != 0 {
-        writeln!(
-            out,
-            "\tOutput (800Mhz PLL): {:.10} Mhz",
-            f64::from(ms_int_output_mhz(parms, r_div))
-        )?;
-    }
-
-    Ok(r_div)
-}
-
 /// `dump_multisynth_config` in `airspy_si5351c.c`. The caller finishes
 /// the pending `MS%d:` line if a register read fails.
 fn dump_multisynth_config(
@@ -147,12 +78,33 @@ fn dump_multisynth_config(
 ) -> Result<(), OperationError> {
     write!(out, "MS{ms_number}:")?;
     out.flush()?;
-    let r_div = if ms_number < 6 {
-        fractional_multisynth(read, ms_number, out)?
-    } else {
-        integer_multisynth(read, ms_number, out)?
+    let r_div = match read_multisynth(ms_number, read)? {
+        Multisynth::Fractional(params) => {
+            writeln!(out, "\tp1 = {}", params.p1)?;
+            writeln!(out, "\tp2 = {}", params.p2)?;
+            writeln!(out, "\tp3 = {}", params.p3)?;
+            if params.p3 != 0 {
+                writeln!(
+                    out,
+                    "\tOutput (800Mhz PLL): {:.10} Mhz",
+                    ms_output_mhz(&params)?
+                )?;
+            }
+            params.r_div
+        }
+        Multisynth::Integer { p1_int, r_div } => {
+            writeln!(out, "\tp1_int = {p1_int}")?;
+            if p1_int != 0 {
+                writeln!(
+                    out,
+                    "\tOutput (800Mhz PLL): {:.10} Mhz",
+                    f64::from(ms_int_output_mhz(p1_int, r_div)?)
+                )?;
+            }
+            r_div
+        }
     };
-    writeln!(out, "\toutput divider = {}", DIV_LUT[r_div as usize])?;
+    writeln!(out, "\toutput divider = {}", output_divider(r_div)?)?;
     Ok(())
 }
 
@@ -162,7 +114,7 @@ fn dump_configuration(
     mut read: impl FnMut(u8) -> Result<u8, Error>,
     out: &mut impl Write,
 ) -> Result<(), OperationError> {
-    for ms_number in 0..8 {
+    for ms_number in 0..MS_COUNT {
         let result = dump_multisynth_config(&mut read, ms_number, out);
         if let Err(OperationError::Device(err)) = &result {
             output::device_error(&mut *out, " airspy_si5351c_read()", err)?;
@@ -198,22 +150,28 @@ mod tests {
     use super::*;
     use std::process::ExitCode;
 
+    // airspy_si5351c.c, dump_multisynth_config (lines 147 and 182–195).
+    const LAST_FRACTIONAL: u8 = 5;
+    const FIRST_INTEGER: u8 = 6;
+    const LAST_INTEGER: u8 = 7;
+
     #[derive(Default)]
     struct Trace {
         configuration: Vec<u8>,
         reads: Vec<u8>,
         writes: Vec<(u8, u8)>,
         output: Vec<u8>,
+        usage_shown: bool,
     }
 
-    fn run_configuration(failure: Option<u8>) -> (ExitCode, Trace) {
+    fn run_configuration(failure_at: Option<usize>) -> (ExitCode, Trace) {
         let matches = command()
             .try_get_matches_from(["t", "-n", "5", "-c", "-r", "-w", "42"])
             .expect("parse");
         let mut trace = Trace::default();
         let mut read = |register| {
             trace.configuration.push(register);
-            if Some(register) == failure {
+            if Some(trace.configuration.len()) == failure_at {
                 Err(Error::NotFound)
             } else {
                 Ok(1)
@@ -232,16 +190,57 @@ mod tests {
                 Ok(())
             },
             |()| dump_configuration(&mut read, &mut trace.output),
-            usage,
+            || {
+                trace.usage_shown = true;
+                Ok(())
+            },
         )
         .expect("output");
         (code, trace)
     }
 
     #[test]
+    fn ms5_through_ms7_match_the_c_register_trace_and_output() {
+        // From dump_multisynth_config in airspy_si5351c.c. Set unused
+        // bits in registers 84 and 92 and use different MS6/MS7 dividers.
+        let mut registers = [0u8; 256];
+        registers[82..=89].copy_from_slice(&[0, 3, 0xfc, 0x12, 0, 0, 0, 1]);
+        registers[90..=92].copy_from_slice(&[40, 3, 0xaf]);
+        let mut reads = Vec::new();
+        let mut out = Vec::new();
+        for number in [LAST_FRACTIONAL, FIRST_INTEGER, LAST_INTEGER] {
+            dump_multisynth_config(
+                &mut |register| {
+                    reads.push(register);
+                    Ok(registers[usize::from(register)])
+                },
+                number,
+                &mut out,
+            )
+            .expect("configuration");
+        }
+        assert_eq!(
+            reads,
+            [82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 90, 91, 92]
+        );
+        assert_eq!(
+            out,
+            concat!(
+                "MS5:\tp1 = 4608\n\tp2 = 1\n\tp3 = 3\n",
+                "\tOutput (800Mhz PLL): 0.1562398281 Mhz\n\toutput divider = 128\n",
+                "MS6:\tp1_int = 40\n",
+                "\tOutput (800Mhz PLL): 0.1562500000 Mhz\n\toutput divider = 128\n",
+                "MS7:\tp1_int = 3\n",
+                "\tOutput (800Mhz PLL): 66.6666641235 Mhz\n\toutput divider = 4\n"
+            )
+            .as_bytes()
+        );
+    }
+
+    #[test]
     fn zero_divisors_keep_the_parameters_and_skip_the_frequency() {
         let mut out = Vec::new();
-        for number in [0, 6, 7] {
+        for number in [0, FIRST_INTEGER, LAST_INTEGER] {
             dump_multisynth_config(&mut |_| Ok(0), number, &mut out).expect("display parameters");
         }
         assert_eq!(
@@ -253,6 +252,24 @@ mod tests {
             )
             .as_bytes()
         );
+    }
+
+    #[test]
+    fn partial_output_errors_propagate_in_both_register_layouts() {
+        for number in [LAST_FRACTIONAL, FIRST_INTEGER] {
+            let mut expected = Vec::new();
+            dump_multisynth_config(&mut |_| Ok(1), number, &mut expected).expect("complete output");
+            for limit in 0..expected.len() {
+                let mut bytes = vec![0; limit];
+                let result =
+                    dump_multisynth_config(&mut |_| Ok(1), number, &mut bytes.as_mut_slice());
+                assert!(
+                    matches!(result, Err(OperationError::Output(error)) if error.kind() == io::ErrorKind::WriteZero),
+                    "MS{number} stopped at byte {limit}"
+                );
+                assert_eq!(bytes, expected[..limit]);
+            }
+        }
     }
 
     #[test]
@@ -274,15 +291,27 @@ mod tests {
         assert_eq!(reads, []);
     }
 
+    // Independent trace from dump_multisynth_config in airspy_si5351c.c.
+    // MS0–5 each read eight registers. MS6 and MS7 repeat the same three.
+    fn expected_registers() -> Vec<u8> {
+        const FRACTIONAL_REGISTERS: std::ops::Range<u8> = 42..90;
+        const INTEGER_REGISTERS: [u8; 3] = [90, 91, 92];
+        FRACTIONAL_REGISTERS
+            .chain(INTEGER_REGISTERS)
+            .chain(INTEGER_REGISTERS)
+            .collect()
+    }
+
     #[test]
     fn configuration_failure_reports_the_read_and_skips_later_operations() {
-        for register in [MS_FRACTIONAL_REG_BASE, MS_INTEGER_REG_BASE] {
-            let (code, trace) = run_configuration(Some(register));
+        // Use positions so both reads of the same MS6/MS7 registers
+        // can fail independently. Exercise all 54 requests in C order.
+        let expected = expected_registers();
+        for count in 1..=expected.len() {
+            let (code, trace) = run_configuration(Some(count));
             assert_eq!(code, ExitCode::FAILURE);
-            assert_eq!(
-                trace.configuration,
-                (MS_FRACTIONAL_REG_BASE..=register).collect::<Vec<_>>()
-            );
+            assert!(trace.usage_shown);
+            assert_eq!(trace.configuration, expected[..count]);
             let text = String::from_utf8(trace.output).expect("configuration");
             assert!(text.ends_with(" airspy_si5351c_read() failed: AIRSPY_ERROR_NOT_FOUND (-5)\n"));
             assert_eq!(text.matches("failed").count(), 1);
@@ -293,16 +322,10 @@ mod tests {
 
     #[test]
     fn complete_configuration_preserves_the_register_for_later_reads_and_writes() {
-        // Independent trace from dump_multisynth_config in airspy_si5351c.c.
-        // MS0–5 each read eight registers. MS6 and MS7 repeat the same three.
-        const FRACTIONAL_REGISTERS: std::ops::Range<u8> = 42..90;
-        const INTEGER_REGISTERS: [u8; 3] = [90, 91, 92];
         let (code, trace) = run_configuration(None);
-        let expected = FRACTIONAL_REGISTERS
-            .chain(INTEGER_REGISTERS)
-            .chain(INTEGER_REGISTERS);
         assert_eq!(code, ExitCode::SUCCESS);
-        assert_eq!(trace.configuration, expected.collect::<Vec<_>>());
+        assert!(!trace.usage_shown);
+        assert_eq!(trace.configuration, expected_registers());
         assert_eq!(trace.reads, [5]);
         assert_eq!(trace.writes, [(5, 42)]);
         let text = String::from_utf8(trace.output).expect("configuration");

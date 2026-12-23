@@ -11,6 +11,13 @@ use std::io::{self, Write};
 
 use crate::gpio_cli::{ReplayOutcome, execute_plan, parse_u8};
 
+mod multisynth;
+
+pub use multisynth::{
+    DIV_LUT, MS_COUNT, MsParams, Multisynth, ms_int_output_mhz, ms_output_mhz, ms_params,
+    output_divider, read_multisynth,
+};
+
 /// Per-tool differences between the two C register tools.
 #[derive(Debug, Clone, Copy)]
 pub struct RegToolSpec {
@@ -164,63 +171,6 @@ pub fn run_reg_command<D>(
         |line| writeln!(io::stdout(), "{line}"),
     )?
     .finish(usage)
-}
-
-/// `div_lut` in `dump_multisynth_config` (`airspy_si5351c.c`) — the
-/// output-divider power-of-two table.
-pub const DIV_LUT: [u32; 8] = [1, 2, 4, 8, 16, 32, 64, 128];
-
-/// The `(double)800` PLL frequency literal in the MS0–MS5 output
-/// formula (`dump_multisynth_config`, `airspy_si5351c.c`).
-const PLL_FREQ_MHZ: f64 = 800.0;
-/// The `800.0f` literal in the MS6/MS7 float formula — C keeps this
-/// path in single precision, so the constant stays f32.
-const PLL_FREQ_MHZ_F32: f32 = 800.0;
-
-/// The decoded multisynth parameters from `dump_multisynth_config`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct MsParams {
-    /// The 18-bit `p1` field.
-    pub p1: u32,
-    /// The 20-bit `p2` field.
-    pub p2: u32,
-    /// The 20-bit `p3` field.
-    pub p3: u32,
-    /// The 3-bit output-divider index into [`DIV_LUT`].
-    pub r_div: u32,
-}
-
-/// The MS0–MS5 bit unpacking in `dump_multisynth_config`
-/// (`airspy_si5351c.c`): `p1` spans registers 2..5, `p2` the low
-/// nibble of 5 plus 6..8, `p3` the high nibble of 5 plus 0..2, and
-/// `r_div` bits 4..6 of register 2.
-pub fn ms_params(parameters: &[u8; 8]) -> MsParams {
-    let p = parameters.map(u32::from);
-    MsParams {
-        p1: ((p[2] & 0x03) << 16) | (p[3] << 8) | p[4],
-        p2: ((p[5] & 0x0F) << 16) | (p[6] << 8) | p[7],
-        p3: ((p[5] & 0xF0) << 12) | (p[0] << 8) | p[1],
-        r_div: (p[2] >> 4) & 0x7,
-    }
-}
-
-/// The fractional output frequency print in `dump_multisynth_config`:
-/// `((double)800 / (((double)p1*p3 + p2 + 512*p3) / (double)(128*p3)))
-/// / div_lut[r_div]`, with `512*p3` computed in integer arithmetic
-/// first exactly as C does.
-pub fn ms_output_mhz(params: &MsParams) -> f64 {
-    let divider = (f64::from(params.p1) * f64::from(params.p3)
-        + f64::from(params.p2)
-        + f64::from(512 * params.p3))
-        / f64::from(128 * params.p3);
-    (PLL_FREQ_MHZ / divider) / f64::from(DIV_LUT[params.r_div as usize])
-}
-
-/// The MS6/MS7 integer output print: `(800.0f / parms) /
-/// div_lut[r_div]` — float math in C, kept in f32.
-#[allow(clippy::cast_precision_loss)]
-pub fn ms_int_output_mhz(parms: u8, r_div: u32) -> f32 {
-    (PLL_FREQ_MHZ_F32 / f32::from(parms)) / DIV_LUT[r_div as usize] as f32
 }
 
 /// The shared clap command for both register tools — the C
@@ -622,38 +572,5 @@ mod tests {
         });
         assert!(result.is_ok());
         assert_eq!(count, 256);
-    }
-
-    #[test]
-    fn multisynth_params_decode_c_bit_packing() {
-        // dump_multisynth_config in airspy_si5351c.c: an 800/20 MHz
-        // divider (40) encodes as p1 = 128*40 - 512 = 4608, p2 = 0,
-        // p3 = 1, r_div = 0.
-        let params = ms_params(&[0x00, 0x01, 0x00, 0x12, 0x00, 0x00, 0x00, 0x00]);
-        assert_eq!(
-            (params.p1, params.p2, params.p3, params.r_div),
-            (4608, 0, 1, 0)
-        );
-        let mhz = ms_output_mhz(&params);
-        assert!((mhz - 20.0).abs() < 1e-9);
-
-        // Bit packing across fields: p1 spans params[2..5], p2 low
-        // nibble of [5] plus [6..8], p3 high nibble of [5] plus
-        // [0..2], r_div bits 4..7 of [2].
-        let params = ms_params(&[0x00, 0x01, 0x32, 0x03, 0x04, 0x15, 0x06, 0x07]);
-        assert_eq!(params.p1, (0x02 << 16) | (0x03 << 8) | 0x04);
-        assert_eq!(params.p2, (0x05 << 16) | (0x06 << 8) | 0x07);
-        assert_eq!(params.p3, (0x1 << 16) | 0x01);
-        assert_eq!(params.r_div, 3);
-    }
-
-    #[test]
-    fn integer_multisynth_matches_c_float_math() {
-        // MS6/MS7 use float (not double) math in C:
-        // (800.0f / parms) / div_lut[r_div].
-        assert!((ms_int_output_mhz(40, 0) - 20.0).abs() < 1e-6);
-        assert!((ms_int_output_mhz(40, 1) - 10.0).abs() < 1e-6);
-        // div_lut is the power-of-two table {1,2,4,...,128}.
-        assert_eq!(DIV_LUT, [1, 2, 4, 8, 16, 32, 64, 128]);
     }
 }
