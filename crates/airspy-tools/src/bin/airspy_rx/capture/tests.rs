@@ -1,5 +1,5 @@
 use std::io::{self, Write};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -11,6 +11,8 @@ use crate::Destination;
 use crate::tests::capture_config;
 use Step::{Data, Flush, Handler, Header, Off, On, Open, Ready, Start, Stop, Stream, Tune, Worker};
 
+#[path = "tests/command.rs"]
+mod command;
 #[path = "tests/named.rs"]
 mod named;
 #[path = "tests/packed.rs"]
@@ -28,6 +30,11 @@ const FIRST_IQ_BIT_OVERFLOW: &str = "576460752303423488";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Step {
+    Select,
+    Format,
+    Rate,
+    Identity,
+    Setup(crate::CaptureStep),
     Open,
     Header,
     Flush,
@@ -49,6 +56,7 @@ struct Script {
     failures: &'static [Step],
     interrupt_at: Option<Step>,
     interrupted: Arc<AtomicBool>,
+    releases: Arc<AtomicUsize>,
 }
 
 impl Script {
@@ -145,6 +153,12 @@ impl<'a> FakeRadio<'a> {
             powered: false,
             checked_ready: false,
         }
+    }
+}
+
+impl Drop for FakeRadio<'_> {
+    fn drop(&mut self) {
+        self.script.releases.fetch_add(1, Ordering::SeqCst);
     }
 }
 

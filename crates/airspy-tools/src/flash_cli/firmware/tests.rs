@@ -27,6 +27,30 @@ fn assert_rejected(address: u32, size: u64, input: impl Read) {
 }
 
 #[test]
+fn unconfirmed_firmware_never_opens_the_device_even_without_clap_validation() {
+    let matches = crate::flash_cli::fake::unconfirmed_write(
+        crate::flash_args::flash_command(),
+        "firmware.bin",
+    );
+    let mut flash = FakeFlash::new();
+    let mut out = Vec::new();
+    let result = write_from_args(
+        &matches,
+        |_| Ok((flash.open(), SERIAL)),
+        &mut out,
+        || unreachable!("protected an unconfirmed erase"),
+    );
+    assert_eq!(
+        result.expect_err("unconfirmed write"),
+        "firmware replacement requires --force"
+    );
+    assert_eq!(flash.releases, 0);
+    assert_eq!(flash.erases, 0);
+    assert_eq!(flash.writes, []);
+    assert_eq!(out, []);
+}
+
+#[test]
 fn parsed_write_options_reach_the_plan_before_open() {
     let mut fixture = tempfile::NamedTempFile::new().expect("new fixture");
     let data = image(512);

@@ -7,13 +7,12 @@ use airspy_tools::gpio_cli::{
     open_from_matches, ops_from_matches, replay_ops,
 };
 use airspy_tools::output::{self, OperationError};
+use libairspy_rs::Device;
 use libairspy_rs::commands::{GpioPin, GpioPort};
-use libairspy_rs::{Device, Error};
 use std::io::{self, Write};
 
 /// The C tool's `usage()` (stdout, like every print in this tool).
-fn usage() -> io::Result<()> {
-    let mut out = io::stdout().lock();
+fn usage(out: &mut impl Write) -> io::Result<()> {
     writeln!(out, "Usage:")?;
     writeln!(
         out,
@@ -54,22 +53,17 @@ fn usage() -> io::Result<()> {
 
 /// `write_port_pin` in `airspy_gpio.c`.
 fn write_port_pin(
-    device: &Device,
+    out: &mut impl Write,
+    result: libairspy_rs::Result<()>,
     port: GpioPort,
     pin: GpioPin,
     value: u8,
 ) -> Result<(), OperationError> {
-    output::device_result(
-        io::stdout(),
-        "airspy_gpio_write()",
-        device.gpio_write(port, pin, value),
-    )?;
+    output::device_result(&mut *out, "airspy_gpio_write()", result)?;
     writeln!(
-        io::stdout(),
+        out,
         "0x{:02X} -> gpio[{}][{:2}]",
-        value,
-        port as u8,
-        pin as u8
+        value, port as u8, pin as u8
     )?;
     Ok(())
 }
@@ -82,46 +76,50 @@ fn main() -> std::process::ExitCode {
     let matches = command().get_matches();
     output::finish(run(
         &matches,
-        || open_from_matches(&matches),
+        airspy_tools::open_device,
         Device::gpio_read,
         Device::gpiodir_read,
-        write_port_pin,
+        Device::gpio_write,
+        &mut io::stdout(),
     ))
 }
 
-fn run<D, Level, Direction, Write>(
+fn run<D>(
     matches: &clap::ArgMatches,
-    open: impl FnOnce() -> io::Result<Option<D>>,
-    mut level: Level,
-    mut direction: Direction,
-    write: Write,
-) -> io::Result<std::process::ExitCode>
-where
-    Level: FnMut(&D, GpioPort, GpioPin) -> Result<u8, Error>,
-    Direction: FnMut(&D, GpioPort, GpioPin) -> Result<u8, Error>,
-    Write: FnMut(&D, GpioPort, GpioPin, u8) -> Result<(), OperationError>,
-{
+    open: impl FnOnce(Option<u64>) -> libairspy_rs::Result<D>,
+    mut level: impl FnMut(&D, GpioPort, GpioPin) -> libairspy_rs::Result<u8>,
+    mut direction: impl FnMut(&D, GpioPort, GpioPin) -> libairspy_rs::Result<u8>,
+    mut write: impl FnMut(&D, GpioPort, GpioPin, u8) -> libairspy_rs::Result<()>,
+    out: &mut impl Write,
+) -> io::Result<std::process::ExitCode> {
     replay_ops(
         &ops_from_matches(matches),
         GpioMode::Levels,
-        open,
-        |device, scope| {
+        |out| open_from_matches(matches, open, out),
+        |device, scope, out| {
             dump_levels(
                 scope,
                 |port, pin| level(device, port, pin),
                 |port, pin| direction(device, port, pin),
-                |line| writeln!(io::stdout(), "{line}"),
+                |line| writeln!(out, "{line}"),
             )
         },
-        write,
-        |line| writeln!(io::stdout(), "{line}"),
+        |device, port, pin, value, out| {
+            write_port_pin(out, write(device, port, pin, value), port, pin, value)
+        },
+        out,
     )?
-    .finish(usage)
+    .finish(|| usage(out))
 }
+
+#[cfg(test)]
+#[path = "tests/usage.rs"]
+mod usage_tests;
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use libairspy_rs::Error;
     use std::process::ExitCode;
 
     #[test]
@@ -134,23 +132,77 @@ mod tests {
             (Err(Error::NotFound), ExitCode::FAILURE),
         ] {
             let mut writes = Vec::new();
+            let mut out = Vec::new();
             let code = run(
                 &matches,
-                || Ok(Some(())),
+                |_| Ok(()),
                 |(), _, _| result.clone(),
                 |(), _, _| Ok(1),
                 |(), port, pin, value| {
                     writes.push((port, pin, value));
                     Ok(())
                 },
+                &mut out,
             )
             .expect("output");
             assert_eq!(code, expected);
             if expected == ExitCode::SUCCESS {
+                assert_eq!(out, b"gpio[0][ 1] -> 0x01 out(1)\n0x01 -> gpio[0][ 1]\n");
                 assert_eq!(writes, [(GpioPort::Port0, GpioPin::Pin1, 1)]);
             } else {
+                let text = String::from_utf8(out).expect("diagnostic");
+                assert!(
+                    text.starts_with(
+                        "airspy_gpio_read() failed at port 0 pin 1: AIRSPY_ERROR_NOT_FOUND (-5)"
+                    ),
+                    "{text}"
+                );
+                assert!(text.contains("Usage:"), "{text}");
                 assert_eq!(writes, []);
             }
         }
+    }
+
+    #[test]
+    fn serial_selection_and_output_failure_stop_before_mutating_the_radio() {
+        let matches = command()
+            .try_get_matches_from([
+                "t",
+                "-s",
+                "0x123456789abcdef0",
+                "-p",
+                "2",
+                "-n",
+                "4",
+                "-w",
+                "1",
+            ])
+            .expect("parse");
+        let mut out = Vec::new();
+        let status = run(
+            &matches,
+            |requested| {
+                assert_eq!(requested, Some(0x1234_5678_9abc_def0));
+                Err::<(), _>(Error::Busy)
+            },
+            |(), _, _| unreachable!(),
+            |(), _, _| unreachable!(),
+            |(), _, _, _| unreachable!(),
+            &mut out,
+        )
+        .expect("diagnostic");
+        assert_eq!(status, ExitCode::FAILURE);
+        assert!(out.starts_with(b"Board serial number to open: 0x123456789ABCDEF0\nairspy_open_sn() failed: AIRSPY_ERROR_BUSY (-6)\nUsage:"));
+
+        let error = run(
+            &matches,
+            |_| -> libairspy_rs::Result<()> { unreachable!("open after failed serial output") },
+            |(), _, _| unreachable!(),
+            |(), _, _| unreachable!(),
+            |(), _, _, _| unreachable!(),
+            &mut io::Cursor::new([]),
+        )
+        .expect_err("serial output");
+        assert_eq!(error.kind(), io::ErrorKind::WriteZero);
     }
 }

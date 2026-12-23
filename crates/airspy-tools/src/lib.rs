@@ -18,6 +18,16 @@ pub mod rx_cli;
 mod test_io;
 pub mod wav;
 
+/// Open a receiver for an ordinary CLI command, using the first available
+/// board only when no serial was supplied. Flash writes use the stricter
+/// [`libairspy_rs::Device::open_verified`] instead.
+pub fn open_device(serial: Option<u64>) -> libairspy_rs::Result<libairspy_rs::Device> {
+    match serial {
+        Some(serial) => libairspy_rs::Device::open_serial(serial),
+        None => libairspy_rs::Device::open(),
+    }
+}
+
 /// Invalid syntax or overflow in an unsigned CLI argument
 /// (C returns `AIRSPY_ERROR_INVALID_PARAM`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

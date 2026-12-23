@@ -73,6 +73,28 @@ mod tests {
     }
 
     #[test]
+    fn denied_backup_reports_the_cause_without_trying_firmware() {
+        let matches = flash_command()
+            .try_get_matches_from(["t", "-s", "42", "-r", "backup", "-l", "1"])
+            .expect("parse");
+        let mut errors = Vec::new();
+        let status = run(
+            &matches,
+            |args| {
+                assert_eq!(args.get_one::<u64>("serial"), Some(&42));
+                Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "access denied",
+                ))
+            },
+            |_| unreachable!("backup attempted firmware write"),
+            &mut errors,
+        );
+        assert_eq!(status, ExitCode::FAILURE);
+        assert_eq!(errors, b"Flash backup failed: access denied\n");
+    }
+
+    #[test]
     fn confirmed_write_propagates_the_firmware_result() {
         let matches = flash_command()
             .try_get_matches_from(["t", "-w", "fw.bin", "--force"])

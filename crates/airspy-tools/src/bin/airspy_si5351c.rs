@@ -13,8 +13,7 @@ use libairspy_rs::{Device, Error};
 use std::io::{self, Write};
 
 /// The C tool's `usage()` (note its leading blank line).
-fn usage() -> io::Result<()> {
-    let mut out = io::stdout().lock();
+fn usage(out: &mut impl Write) -> io::Result<()> {
     writeln!(out, "\nUsage:")?;
     writeln!(
         out,
@@ -47,25 +46,26 @@ fn usage() -> io::Result<()> {
 }
 
 /// `dump_register` in `airspy_si5351c.c` (lowercase hex).
-fn dump_register(device: &Device, register: u8) -> Result<(), OperationError> {
-    let value = output::device_result(
-        io::stdout(),
-        "airspy_si5351c_read()",
-        device.si5351c_read(register),
-    )?;
-    writeln!(io::stdout(), "[{register:3}] -> 0x{value:02x}")?;
+fn dump_register(
+    out: &mut impl Write,
+    register: u8,
+    result: libairspy_rs::Result<u8>,
+) -> Result<(), OperationError> {
+    let value = output::device_result(&mut *out, "airspy_si5351c_read()", result)?;
+    writeln!(out, "[{register:3}] -> 0x{value:02x}")?;
     Ok(())
 }
 
 /// `write_register` in `airspy_si5351c.c` — note C's `%2x`
 /// (space-padded, lowercase, no `0` fill).
-fn write_register(device: &Device, register: u8, value: u8) -> Result<(), OperationError> {
-    output::device_result(
-        io::stdout(),
-        "airspy_si5351c_write()",
-        device.si5351c_write(register, value),
-    )?;
-    writeln!(io::stdout(), "0x{value:2x} -> [{register:3}]")?;
+fn write_register(
+    out: &mut impl Write,
+    register: u8,
+    value: u8,
+    result: libairspy_rs::Result<()>,
+) -> Result<(), OperationError> {
+    output::device_result(&mut *out, "airspy_si5351c_write()", result)?;
+    writeln!(out, "0x{value:2x} -> [{register:3}]")?;
     Ok(())
 }
 
@@ -133,21 +133,44 @@ fn command() -> clap::Command {
 }
 
 fn main() -> std::process::ExitCode {
-    let matches = command().get_matches();
-    output::finish(run_reg_command(
-        SI5351C_SPEC,
-        &matches,
-        || open_from_matches(&matches),
-        dump_register,
-        write_register,
-        |device| dump_configuration(|register| device.si5351c_read(register), &mut io::stdout()),
-        usage,
+    output::finish(run(
+        &command().get_matches(),
+        airspy_tools::open_device,
+        Device::si5351c_read,
+        Device::si5351c_write,
+        &mut io::stdout(),
     ))
 }
+
+fn run<D>(
+    matches: &clap::ArgMatches,
+    open: impl FnOnce(Option<u64>) -> libairspy_rs::Result<D>,
+    read: impl Fn(&D, u8) -> libairspy_rs::Result<u8>,
+    write: impl Fn(&D, u8, u8) -> libairspy_rs::Result<()>,
+    out: &mut impl Write,
+) -> io::Result<std::process::ExitCode> {
+    run_reg_command(
+        SI5351C_SPEC,
+        matches,
+        |out| open_from_matches(matches, open, out),
+        |device, register, out| dump_register(out, register, read(device, register)),
+        |device, register, value, out| {
+            write_register(out, register, value, write(device, register, value))
+        },
+        |device, out| dump_configuration(|register| read(device, register), out),
+        out,
+    )?
+    .finish(|| usage(out))
+}
+
+#[cfg(test)]
+#[path = "tests/usage.rs"]
+mod usage_tests;
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::RefCell;
     use std::process::ExitCode;
 
     // airspy_si5351c.c, dump_multisynth_config (lines 147 and 182–195).
@@ -161,42 +184,44 @@ mod tests {
         reads: Vec<u8>,
         writes: Vec<(u8, u8)>,
         output: Vec<u8>,
-        usage_shown: bool,
     }
 
     fn run_configuration(failure_at: Option<usize>) -> (ExitCode, Trace) {
         let matches = command()
             .try_get_matches_from(["t", "-n", "5", "-c", "-r", "-w", "42"])
             .expect("parse");
-        let mut trace = Trace::default();
-        let mut read = |register| {
-            trace.configuration.push(register);
-            if Some(trace.configuration.len()) == failure_at {
-                Err(Error::NotFound)
-            } else {
-                Ok(1)
-            }
-        };
-        let code = run_reg_command(
-            SI5351C_SPEC,
+        let trace = RefCell::new(Trace::default());
+        let mut output = Vec::new();
+        let code = run(
             &matches,
-            || Ok(Some(())),
+            |_| Ok(()),
             |(), register| {
-                trace.reads.push(register);
-                Ok(())
+                let mut trace = trace.borrow_mut();
+                if register == 5 {
+                    trace.reads.push(register);
+                    return Ok(0xab);
+                }
+                trace.configuration.push(register);
+                if Some(trace.configuration.len()) == failure_at {
+                    Err(Error::NotFound)
+                } else {
+                    Ok(1)
+                }
             },
             |(), register, value| {
-                trace.writes.push((register, value));
+                trace.borrow_mut().writes.push((register, value));
                 Ok(())
             },
-            |()| dump_configuration(&mut read, &mut trace.output),
-            || {
-                trace.usage_shown = true;
-                Ok(())
-            },
+            &mut output,
         )
         .expect("output");
-        (code, trace)
+        (
+            code,
+            Trace {
+                output,
+                ..trace.into_inner()
+            },
+        )
     }
 
     #[test]
@@ -310,10 +335,13 @@ mod tests {
         for count in 1..=expected.len() {
             let (code, trace) = run_configuration(Some(count));
             assert_eq!(code, ExitCode::FAILURE);
-            assert!(trace.usage_shown);
             assert_eq!(trace.configuration, expected[..count]);
             let text = String::from_utf8(trace.output).expect("configuration");
-            assert!(text.ends_with(" airspy_si5351c_read() failed: AIRSPY_ERROR_NOT_FOUND (-5)\n"));
+            assert!(
+                text.contains(
+                    " airspy_si5351c_read() failed: AIRSPY_ERROR_NOT_FOUND (-5)\n\nUsage:"
+                )
+            );
             assert_eq!(text.matches("failed").count(), 1);
             assert_eq!(trace.reads, []);
             assert_eq!(trace.writes, []);
@@ -324,12 +352,35 @@ mod tests {
     fn complete_configuration_preserves_the_register_for_later_reads_and_writes() {
         let (code, trace) = run_configuration(None);
         assert_eq!(code, ExitCode::SUCCESS);
-        assert!(!trace.usage_shown);
         assert_eq!(trace.configuration, expected_registers());
         assert_eq!(trace.reads, [5]);
         assert_eq!(trace.writes, [(5, 42)]);
         let text = String::from_utf8(trace.output).expect("configuration");
         assert!(!text.contains("failed"));
+        assert!(text.ends_with("[  5] -> 0xab\n0x2a -> [  5]\n"), "{text}");
         assert_eq!(text.matches("output divider").count(), 8);
+    }
+
+    #[test]
+    fn failed_write_confirmation_stops_the_next_read() {
+        let matches = command()
+            .try_get_matches_from(["t", "-n", "255", "-w", "10", "-r"])
+            .expect("parse");
+        let writes = RefCell::new(Vec::new());
+        let mut bytes = [0; 4];
+        let error = run(
+            &matches,
+            |_| Ok(()),
+            |(), _| unreachable!("read after failed output"),
+            |(), address, value| {
+                writes.borrow_mut().push((address, value));
+                Ok(())
+            },
+            &mut bytes.as_mut_slice(),
+        )
+        .expect_err("short output");
+        assert_eq!(error.kind(), io::ErrorKind::WriteZero);
+        assert_eq!(writes.into_inner(), [(255, 10)]);
+        assert_eq!(&bytes, b"0x a");
     }
 }

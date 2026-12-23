@@ -258,6 +258,27 @@ cargo test -p airspy-tools --bin airspy_rx --release -- --ignored --test-threads
 cargo test -p airspy-tools --test rx_settling --release -- --ignored --test-threads=1
 ```
 
+### CLI test coverage
+
+`cargo test -p airspy-tools --test cli_smoke` checks the help text, error
+streams and exit codes of all eight executables. Commands that could access
+a radio use injected device operations and writers in the test process.
+Linux CI traces the all-feature tests and their children for USB access.
+
+To reproduce the per-tool coverage table from the CI job summary, run
+these commands from the repository root with `cargo-llvm-cov`,
+`llvm-tools-preview` and Python 3.9 or later installed.
+
+```sh
+cargo llvm-cov --locked --workspace --all-features --lcov --output-path lcov.info
+python3 scripts/cli_coverage.py lcov.info
+```
+
+The table groups production lines under `crates/airspy-tools/src/bin` by
+executable. It excludes `tests.rs`, `tests/` and inline `#[cfg(test)] mod tests`
+blocks. The workspace report sent to Codacy also includes shared helpers
+and inline tests.
+
 ## Unsigned command-line values
 
 For board serials, flash addresses and lengths, and integer options in

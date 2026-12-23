@@ -30,8 +30,8 @@ mod tests {
         replay_ops(
             &ops,
             GpioMode::Directions { force: true },
-            || Ok(Some(Radio)),
-            |_, scope| {
+            |_| Ok(Some(Radio)),
+            |_, scope, pipe| {
                 dump_directions(
                     scope,
                     |_, _| {
@@ -41,14 +41,11 @@ mod tests {
                     |line| writeln!(pipe, "{line}"),
                 )
             },
-            |_, _, _, _| {
+            |_, _, _, _, _| {
                 eprintln!("write");
                 Ok(())
             },
-            |message| {
-                eprintln!("{message}");
-                Ok(())
-            },
+            pipe,
         )?
         .finish(usage)
     }
@@ -60,19 +57,20 @@ mod tests {
         run_reg_command(
             R820T_SPEC,
             &args,
-            || Ok(Some(Radio)),
-            |_, register| {
+            |_| Ok(Some(Radio)),
+            |_, register, pipe| {
                 eprintln!("read");
                 writeln!(pipe, "{register}")?;
                 Ok(())
             },
-            |_, _, _| {
+            |_, _, _, _| {
                 eprintln!("write");
                 Ok(())
             },
-            |_| Ok(()),
-            usage,
-        )
+            |_, _| Ok(()),
+            pipe,
+        )?
+        .finish(usage)
     }
 
     fn usage() -> io::Result<()> {

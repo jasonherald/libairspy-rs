@@ -226,19 +226,19 @@ mod tests {
             } else {
                 GpioMode::Directions { force: true }
             },
-            || Ok(Some(())),
-            |(), scope| {
+            |_| Ok(Some(())),
+            |(), scope, _| {
                 if include_level {
                     dump_levels(scope, |_, _| Ok(1), &mut direction, |_| Ok(()))
                 } else {
                     dump_directions(scope, &mut direction, |_| Ok(()))
                 }
             },
-            |(), port, pin, value| {
+            |(), port, pin, value, _| {
                 writes.push((port, pin, value));
                 Ok(())
             },
-            |_| Ok(()),
+            &mut io::sink(),
         )
         .expect("output");
         if let Some((port, pin)) = failure {

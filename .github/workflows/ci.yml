@@ -29,7 +29,7 @@ jobs:
       - name: Install system dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y libusb-1.0-0-dev pkg-config
+          sudo apt-get install -y libusb-1.0-0-dev pkg-config strace
 
       - name: Format check
         run: cargo fmt --all -- --check
@@ -50,7 +50,17 @@ jobs:
         run: cargo test --workspace --locked
 
       - name: Test (all features)
-        run: cargo test --workspace --all-features --locked
+        run: |
+          # Follow subprocesses too. Discovery is a regression even if the
+          # runner has no Airspy attached and enumeration returns nothing.
+          trace="$RUNNER_TEMP/airspy-tests.trace"
+          strace -qq -f -s 256 -e trace=%file,ioctl -o "$trace" \
+            cargo test --workspace --all-features --locked
+          test -s "$trace"
+          if grep -qE '/sys/(bus/usb|class/usb|devices/[^"]*/usb[0-9])|/dev/(bus/usb|usb|hidraw)|USBDEVFS_' "$trace"; then
+            echo "::error::Ordinary tests attempted USB access"
+            exit 1
+          fi
 
   feature-matrix:
     name: Feature combinations
@@ -183,13 +193,13 @@ jobs:
         env:
           VCPKGRS_DYNAMIC: 0
         # Exclude the driver's opt-in hardware suite. Run the offline
-        # backup CLI tests separately so they also exercise the binary.
+        # CLI integration tests separately so they also exercise the binary.
         run: cargo test --workspace --lib --all-features --locked
 
-      - name: Test flash backup CLI (no hardware)
+      - name: Test CLI entry points and flash backup (no hardware)
         env:
           VCPKGRS_DYNAMIC: 0
-        run: cargo test -p airspy-tools --test flash_backup --all-features --locked
+        run: cargo test -p airspy-tools --test cli_smoke --test flash_backup --all-features --locked
 
       - name: Test named recording output (no hardware)
         env:
@@ -232,6 +242,10 @@ jobs:
         run: cargo install --locked cargo-llvm-cov --version 0.9.4
       - name: Workspace coverage (LCOV)
         run: cargo llvm-cov --locked --workspace --all-features --lcov --output-path lcov.info
+      - name: CLI production coverage
+        run: |
+          python3 -B scripts/test_cli_coverage.py
+          python3 scripts/cli_coverage.py lcov.info >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: lcov
