@@ -138,6 +138,9 @@ jobs:
         # Only libairspy-rs is published; airspy-tools never reaches docs.rs.
         run: cargo doc -p libairspy-rs --all-features --no-deps --locked
 
+      - name: Check private workspace docs (all features)
+        run: cargo doc --locked --workspace --all-features --no-deps --document-private-items
+
   msrv:
     name: MSRV (1.95.0)
     runs-on: ubuntu-latest

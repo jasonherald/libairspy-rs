@@ -1,20 +1,19 @@
 //! The USB transport seam: every wire operation the driver performs
 //! goes through [`UsbTransport`], implemented by [`NusbTransport`]
 //! (wrapping a claimed `nusb::Interface`) in production and by
-//! [`mock::MockTransport`] in tests — giving the control surface and
+//! `mock::MockTransport` in tests — giving the control surface and
 //! streaming engine transport-boundary tests without hardware.
 //!
 //! ## Streaming model
 //!
-//! Unlike the previous rusb backend — which exposed only synchronous
-//! bulk reads and so kept a single transfer in flight — nusb's
-//! [`Endpoint`](nusb::Endpoint) lets the reader keep
-//! [`TRANSFER_COUNT`](crate::stream::TRANSFER_COUNT) bulk transfers
-//! queued at once, exactly like `airspy.c`'s `transfer_count = 16`
+//! [`nusb::Endpoint`] lets the reader keep [`TRANSFER_COUNT`] bulk
+//! transfers queued at once, matching `airspy.c`'s `transfer_count = 16`
 //! asynchronous URB pool. The whole streaming loop therefore lives
 //! behind the transport, in [`UsbTransport::run_bulk_stream`], so the
 //! reader thread in `stream.rs` just calls it and the mock can drive a
 //! scripted sequence through the same seam.
+//!
+//! [`nusb::Endpoint`]: https://docs.rs/nusb/0.2.7/nusb/struct.Endpoint.html
 
 use core::time::Duration;
 
