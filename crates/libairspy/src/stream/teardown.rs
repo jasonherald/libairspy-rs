@@ -5,6 +5,7 @@ use super::test_support::{WAIT, bounded, wait_for_reader_exit};
 use super::*;
 use crate::TransferError;
 use crate::control::tests::mock_device;
+use crate::transport::MAX_BULK_RETRIES;
 use crate::transport::mock::{BulkRead, MockTransport, wire};
 
 fn restart(usb: &MockTransport, device: &mut Device) {
@@ -15,6 +16,181 @@ fn restart(usb: &MockTransport, device: &mut Device) {
         .expect("restart");
     rx.recv_timeout(WAIT).expect("samples after restart");
     device.stop_rx().expect("clean shutdown");
+}
+
+#[test]
+fn disconnect_cuts_off_queued_callbacks_before_drain() {
+    bounded(|| {
+        let (usb, mut device) = mock_device();
+        device.set_sample_type(SampleType::Raw).expect("raw");
+        let (gate, next) = mpsc::channel();
+        let (draining, drain) = usb.pause_drain();
+        usb.script_bulk(vec![
+            BulkRead::Fill(1),
+            BulkRead::Gated(gate),
+            BulkRead::Fill(2),
+            BulkRead::Fail(TransferError::Disconnected),
+        ]);
+        let (called, calls) = mpsc::channel();
+        let (finish, resume) = mpsc::channel();
+        device
+            .start_rx(move |transfer| {
+                let Samples::Raw(bytes) = transfer.samples else {
+                    unreachable!("RAW stream");
+                };
+                called.send(bytes[0]).expect("record callback");
+                resume.recv_timeout(WAIT).is_ok()
+            })
+            .expect("start");
+        assert_eq!(calls.recv_timeout(WAIT), Ok(1));
+        next.recv_timeout(WAIT)
+            .expect("next read")
+            .send(())
+            .expect("queue more");
+        draining.recv_timeout(WAIT).expect("cancelled transfers");
+        let end = device.rx_termination().expect("failure during drain");
+        let running = device.is_streaming();
+        let queue = &device.stream_workers().expect("workers").shared.queue;
+        assert_eq!(queue.state.lock().expect("queue").filled.len(), 2);
+        // The first callback can finish normally. Neither queued block may
+        // enter the callback, even though it returned true.
+        finish.send(()).expect("finish callback");
+        drop(finish);
+        let next_call = calls.recv_timeout(WAIT);
+        drain.send(()).expect("release drain");
+        device.stop_rx().expect("join");
+        assert_eq!(next_call, Err(mpsc::RecvTimeoutError::Disconnected));
+        assert!(!running);
+        assert_eq!(
+            end.reason,
+            RxStopReason::Transfer(TransferError::Disconnected)
+        );
+        assert_eq!(device.rx_termination().expect("joined").reason, end.reason);
+        assert_eq!(usb.drained.load(Ordering::SeqCst), TRANSFER_COUNT - 1);
+    });
+}
+
+#[test]
+fn terminal_errors_wake_an_idle_consumer_before_drain() {
+    bounded(|| {
+        for err in [
+            Some(TransferError::Stall),
+            Some(TransferError::InvalidArgument),
+            None,
+        ] {
+            let (usb, mut device) = mock_device();
+            let (script, reason, pending) = match err {
+                Some(err) => (
+                    vec![BulkRead::Fail(err)],
+                    RxStopReason::Transfer(err),
+                    TRANSFER_COUNT - 1,
+                ),
+                None => (
+                    vec![BulkRead::Timeout; MAX_BULK_RETRIES + 1],
+                    RxStopReason::RetryLimit(RxRetryCause::Timeout),
+                    TRANSFER_COUNT,
+                ),
+            };
+            usb.script_bulk_after_consumer_wait(script);
+            let (draining, drain) = usb.pause_drain();
+            let (tx, rx) = mpsc::channel();
+            device
+                .start_rx(move |_| tx.send(()).is_ok())
+                .expect("start");
+            draining.recv_timeout(WAIT).expect("cancelled transfers");
+            assert_eq!(device.rx_termination().expect("stop").reason, reason);
+            assert!(!device.is_streaming(), "{reason:?}");
+            assert_eq!(
+                rx.recv_timeout(WAIT),
+                Err(mpsc::RecvTimeoutError::Disconnected)
+            );
+            assert_eq!(usb.cancelled.load(Ordering::SeqCst), pending);
+            assert_eq!(usb.drained.load(Ordering::SeqCst), 0);
+            drain.send(()).expect("release drain");
+            wait_for_reader_exit(&device);
+            assert_eq!(usb.drained.load(Ordering::SeqCst), pending);
+            device.stop_rx().expect("join");
+            assert_eq!(device.rx_termination().expect("joined").reason, reason);
+        }
+    });
+}
+
+fn assert_controls_during_drain(usb: &MockTransport, device: &Device) {
+    // A rate request is legal even during RX, but it must not claim
+    // the endpoint to clear its halt while the reader still owns it.
+    usb.script_reads(vec![Ok(vec![0])]);
+    device.set_samplerate(0).expect("rate");
+    assert!(matches!(device.spiflash_erase(), Err(Error::Busy)));
+    let calls = usb.take_recorded();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].request, wire::SET_SAMPLERATE);
+}
+
+fn assert_restart_sequence(usb: &MockTransport) {
+    let calls: Vec<_> = usb
+        .take_recorded()
+        .iter()
+        .map(|c| (c.request, c.value))
+        .collect();
+    assert_eq!(
+        calls,
+        [
+            (wire::RECEIVER_MODE, wire::RECEIVER_MODE_OFF), // automatic
+            (wire::RECEIVER_MODE, wire::RECEIVER_MODE_OFF), // confirm
+            (wire::CLEAR_HALT_MARKER, 0),
+            (wire::RECEIVER_MODE, wire::RECEIVER_MODE_RX),
+            (wire::RECEIVER_MODE, wire::RECEIVER_MODE_OFF),
+        ]
+    );
+}
+
+#[test]
+fn restart_waits_for_drain_before_reusing_the_endpoint() {
+    bounded(|| {
+        let (usb, mut device) = mock_device();
+        let (draining, drain) = usb.pause_drain();
+        usb.script_bulk(vec![BulkRead::Fail(TransferError::Stall)]);
+        device.start_rx(|_| true).expect("start");
+        draining.recv_timeout(WAIT).expect("cancelled transfers");
+        assert!(!device.is_streaming());
+        usb.take_recorded();
+        assert_controls_during_drain(&usb, &device);
+
+        // reap_finished_workers retains the previous report across join.
+        // Its extra reference tells us the restart reached the old workers.
+        let status = Arc::clone(device.rx_status.as_ref().expect("previous report"));
+        let before = Arc::strong_count(&status);
+        usb.script_bulk(vec![BulkRead::Fill(1), BulkRead::WaitForStop]);
+        let (sample, received) = mpsc::channel();
+        let owner = std::thread::spawn(move || {
+            device
+                .start_rx(move |_| sample.send(()).is_ok())
+                .expect("restart");
+            device
+        });
+        let deadline = std::time::Instant::now() + WAIT;
+        while Arc::strong_count(&status) == before && !owner.is_finished() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "restart never reached join"
+            );
+            std::thread::yield_now();
+        }
+        assert!(!owner.is_finished());
+        assert_eq!(usb.take_recorded(), []);
+        assert_eq!(usb.submitted.load(Ordering::SeqCst), TRANSFER_COUNT);
+        drain.send(()).expect("release drain");
+        let mut device = owner.join().expect("restart");
+        received.recv_timeout(WAIT).expect("samples after restart");
+        assert_eq!(usb.drained.load(Ordering::SeqCst), TRANSFER_COUNT - 1);
+        assert!(device.rx_termination().is_none());
+        device.stop_rx().expect("stop new stream");
+        assert_eq!(
+            device.rx_termination().expect("new stop").reason,
+            RxStopReason::Requested
+        );
+        assert_restart_sequence(&usb);
+    });
 }
 
 #[test]
