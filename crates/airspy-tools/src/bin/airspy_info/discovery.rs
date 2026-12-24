@@ -10,14 +10,21 @@ use libairspy_rs::Error;
 const MAX_DEVICES: usize = 32;
 
 pub(super) fn open_devices<D>(
-    mut open: impl FnMut() -> libairspy_rs::Result<D>,
+    serial: Option<u64>,
+    mut open: impl FnMut(Option<u64>) -> libairspy_rs::Result<D>,
     errors: &mut impl Write,
 ) -> io::Result<(Vec<D>, ExitCode)> {
+    // A successful exact open has already ruled out a second match.
+    // Reopening it while we own the claim would report our own busy radio.
+    let limit = match serial {
+        None | Some(0) => MAX_DEVICES,
+        Some(_) => 1,
+    };
     // Hold each claim while scanning so the next open finds another board.
     // NotFound is normal exhaustion only after at least one successful open.
     let mut devices = Vec::new();
-    for board in 1..=MAX_DEVICES {
-        match open() {
+    for board in 1..=limit {
+        match open(serial) {
             Ok(device) => devices.push(device),
             Err(Error::NotFound) if !devices.is_empty() => break,
             Err(error) => {
@@ -38,7 +45,8 @@ mod tests {
         let mut replies = std::iter::repeat_n(Ok(()), MAX_DEVICES);
         let mut errors = Vec::new();
         let (devices, status) = open_devices(
-            || replies.next().expect("extra discovery attempt"),
+            None,
+            |_| replies.next().expect("extra discovery attempt"),
             &mut errors,
         )
         .expect("scan");

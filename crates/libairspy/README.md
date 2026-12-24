@@ -50,8 +50,10 @@ USB. Running the capture yourself requires an accessible radio.
 
 1. Choose the receiver. `Device::open()` and `Device::open_serial(0)`
    select the first available device. For a specific radio, pass a
-   nonzero serial. [`Device::open_verified`][verified] also checks the
-   board identity and rejects ambiguous or unreadable candidates.
+   nonzero serial from `list_devices()`. A duplicate match returns
+   `Error::AmbiguousSerial` before any interface is claimed.
+   [`Device::open_verified`][verified] also requires every candidate to
+   be identifiable and compares the selected serial with the board's reply.
 2. Set the sample type, [select a rate][rate], tune in Hz and set the
    gain and bias power explicitly. A radio can retain settings across
    applications. Stopping RX or dropping the device does **not** switch
@@ -224,6 +226,13 @@ See [range validation and a chunked read example](https://docs.rs/libairspy-rs/0
 
 ## Differences from the C API
 
+- Serial selection requires the full [firmware descriptor][serial] with
+  `AIRSPY SN:` followed by exactly 16 ASCII hex digits. Firmware releases
+  rc3 through rc10-6 use uppercase digits. Lowercase digits also work.
+  Signed, partial, truncated and zero identities are rejected.
+  `list_devices()` and nonzero `Device::open_serial` skip inaccessible
+  or unidentifiable candidates. The list omits every copy of a repeated
+  serial. Use `Device::open_verified` before modifying flash.
 - Only the stock IQ filters are supported. There are no equivalents of
   `airspy_set_conversion_filter_float32` or `airspy_set_conversion_filter_int16`.
   For custom filtering and conversion, request real samples.
@@ -248,6 +257,7 @@ upstream revision. See the repository
 for upstream attribution.
 
 [libairspy]: https://github.com/airspy/airspyone_host
+[serial]: https://github.com/airspy/airspyone_firmware/blob/v1.0.0-rc10-6/airspy_m0/usb_descriptor.c#L189-L259
 [header]: https://github.com/airspy/airspyone_host/blob/bd15be38e91ebaa3e0bebb1e320255bde4ccf059/libairspy/src/airspy.h
 [guide]: https://docs.rs/libairspy-rs/latest/libairspy_rs/
 [verified]: https://docs.rs/libairspy-rs/latest/libairspy_rs/device/struct.Device.html#method.open_verified

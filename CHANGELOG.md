@@ -9,6 +9,16 @@ by crates.io publishes of `libairspy-rs`.
 
 ## [Unreleased]
 
+### Changed
+
+- `list_devices()` now omits malformed, zero and duplicate USB serials.
+  Nonzero `Device::open_serial` requests check for duplicate matches
+  before claiming a radio and return `Error::AmbiguousSerial` for a
+  duplicate. A unique match now reports its own claim failure.
+  `Device::open_serial(0)` still opens the first available device.
+  `airspy_info -s` opens a nonzero match only once
+  ([#135](https://github.com/jasonherald/libairspy-rs/issues/135)).
+
 ## [0.4.2] - 2026-12-22
 
 Applications using `libairspy-rs = "0.4.0"` or `"0.4.1"` can update

@@ -41,7 +41,7 @@ static DO_EXIT: AtomicBool = AtomicBool::new(false);
 
 /// `context() failed: name (code)` — the C error-print pattern.
 fn print_error(context: &str, err: &Error) {
-    rx_diagnostic!("{context} failed: {} ({})", err.name(), err.code());
+    let _ = airspy_tools::output::device_error(io::stderr(), context, err);
 }
 
 /// The callback-side state shared with the main loop — C's globals

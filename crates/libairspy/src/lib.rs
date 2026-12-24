@@ -48,10 +48,11 @@
 //!
 //! ## Selecting and configuring the radio
 //!
-//! - [`Device::open`] selects the first available radio. [`list_devices`]
-//!   skips unreadable serials. Pass a nonzero serial to [`Device::open_serial`]
-//!   to target a particular radio. Zero is a wildcard. For an identity
-//!   check, [`Device::open_verified`] requires readable, nonzero serials
+//! - [`Device::open`] and [`Device::open_serial(0)`](Device::open_serial)
+//!   select the first available radio. [`list_devices`] omits unreadable,
+//!   malformed, zero and duplicate USB serials. A nonzero [`Device::open_serial`]
+//!   request requires one readable match. For an identity check,
+//!   [`Device::open_verified`] requires readable, nonzero serials
 //!   on all candidates and verifies the selected board. Use `Some(serial)`
 //!   for a unique match or `None` for exactly one radio.
 //! - Set the sample type before reading [`Device::try_samplerates`].

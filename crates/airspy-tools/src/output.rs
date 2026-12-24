@@ -30,6 +30,10 @@ impl From<io::Error> for OperationError {
 
 /// Report a USB failure on the original tool's diagnostic stream.
 pub fn device_error(mut out: impl Write, context: &str, error: &Error) -> io::Result<()> {
+    if matches!(error, Error::AmbiguousSerial { .. }) {
+        // The C error name alone would suggest a malformed command line.
+        return writeln!(out, "{context} failed: {error}");
+    }
     writeln!(out, "{context} failed: {} ({})", error.name(), error.code())
 }
 

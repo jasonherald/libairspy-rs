@@ -16,6 +16,13 @@ pub enum Error {
     /// `AIRSPY_ERROR_INVALID_PARAM` (-2)
     #[error("AIRSPY_ERROR_INVALID_PARAM (-2): invalid parameter")]
     InvalidParam,
+    /// The requested USB serial identifies multiple radios. The selector
+    /// is invalid until only one matching radio is connected.
+    #[error("AIRSPY_ERROR_INVALID_PARAM (-2): multiple Airspy devices have serial 0x{serial:016X}")]
+    AmbiguousSerial {
+        /// The nonzero serial shared by the matching descriptors.
+        serial: u64,
+    },
     /// `AIRSPY_ERROR_NOT_FOUND` (-5)
     #[error("AIRSPY_ERROR_NOT_FOUND (-5): device not found")]
     NotFound,
@@ -86,7 +93,7 @@ impl Error {
     #[must_use]
     pub const fn code(&self) -> i32 {
         match self {
-            Self::InvalidParam => -2,
+            Self::InvalidParam | Self::AmbiguousSerial { .. } => -2,
             Self::NotFound => -5,
             Self::Busy => -6,
             Self::NoMem => -11,
@@ -107,7 +114,7 @@ impl Error {
     #[must_use]
     pub const fn name(&self) -> &'static str {
         match self {
-            Self::InvalidParam => "AIRSPY_ERROR_INVALID_PARAM",
+            Self::InvalidParam | Self::AmbiguousSerial { .. } => "AIRSPY_ERROR_INVALID_PARAM",
             Self::NotFound => "AIRSPY_ERROR_NOT_FOUND",
             Self::Busy => "AIRSPY_ERROR_BUSY",
             Self::NoMem => "AIRSPY_ERROR_NO_MEM",
@@ -176,6 +183,14 @@ mod tests {
             "AIRSPY_ERROR_STREAMING_STOPPED"
         );
         assert_eq!(Error::Other.name(), "AIRSPY_ERROR_OTHER");
+    }
+
+    #[test]
+    fn ambiguous_serial_reports_the_invalid_selector() {
+        let error = Error::AmbiguousSerial { serial: 42 };
+        assert_eq!(error.code(), -2);
+        assert_eq!(error.name(), "AIRSPY_ERROR_INVALID_PARAM");
+        assert!(error.to_string().contains("0x000000000000002A"));
     }
 
     #[test]
