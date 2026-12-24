@@ -91,7 +91,7 @@ fn terminal_errors_wake_an_idle_consumer_before_drain() {
                     TRANSFER_COUNT,
                 ),
             };
-            usb.script_bulk(script);
+            usb.script_bulk_after_consumer_wait(script);
             let (draining, drain) = usb.pause_drain();
             let (tx, rx) = mpsc::channel();
             device
@@ -115,6 +115,35 @@ fn terminal_errors_wake_an_idle_consumer_before_drain() {
     });
 }
 
+fn assert_controls_during_drain(usb: &MockTransport, device: &Device) {
+    // A rate request is legal even during RX, but it must not claim
+    // the endpoint to clear its halt while the reader still owns it.
+    usb.script_reads(vec![Ok(vec![0])]);
+    device.set_samplerate(0).expect("rate");
+    assert!(matches!(device.spiflash_erase(), Err(Error::Busy)));
+    let calls = usb.take_recorded();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].request, wire::SET_SAMPLERATE);
+}
+
+fn assert_restart_sequence(usb: &MockTransport) {
+    let calls: Vec<_> = usb
+        .take_recorded()
+        .iter()
+        .map(|c| (c.request, c.value))
+        .collect();
+    assert_eq!(
+        calls,
+        [
+            (wire::RECEIVER_MODE, wire::RECEIVER_MODE_OFF), // automatic
+            (wire::RECEIVER_MODE, wire::RECEIVER_MODE_OFF), // confirm
+            (wire::CLEAR_HALT_MARKER, 0),
+            (wire::RECEIVER_MODE, wire::RECEIVER_MODE_RX),
+            (wire::RECEIVER_MODE, wire::RECEIVER_MODE_OFF),
+        ]
+    );
+}
+
 #[test]
 fn restart_waits_for_drain_before_reusing_the_endpoint() {
     bounded(|| {
@@ -125,15 +154,7 @@ fn restart_waits_for_drain_before_reusing_the_endpoint() {
         draining.recv_timeout(WAIT).expect("cancelled transfers");
         assert!(!device.is_streaming());
         usb.take_recorded();
-
-        // A rate request is legal even during RX, but it must not claim
-        // the endpoint to clear its halt while the reader still owns it.
-        usb.script_reads(vec![Ok(vec![0])]);
-        device.set_samplerate(0).expect("rate");
-        let calls = usb.take_recorded();
-        assert_eq!(calls.len(), 1);
-        assert_eq!(calls[0].request, wire::SET_SAMPLERATE);
-        assert!(matches!(device.spiflash_erase(), Err(Error::Busy)));
+        assert_controls_during_drain(&usb, &device);
 
         // reap_finished_workers retains the previous report across join.
         // Its extra reference tells us the restart reached the old workers.
@@ -168,21 +189,7 @@ fn restart_waits_for_drain_before_reusing_the_endpoint() {
             device.rx_termination().expect("new stop").reason,
             RxStopReason::Requested
         );
-        let calls: Vec<_> = usb
-            .take_recorded()
-            .iter()
-            .map(|c| (c.request, c.value))
-            .collect();
-        assert_eq!(
-            calls,
-            [
-                (wire::RECEIVER_MODE, wire::RECEIVER_MODE_OFF), // automatic
-                (wire::RECEIVER_MODE, wire::RECEIVER_MODE_OFF), // confirm
-                (wire::CLEAR_HALT_MARKER, 0),
-                (wire::RECEIVER_MODE, wire::RECEIVER_MODE_RX),
-                (wire::RECEIVER_MODE, wire::RECEIVER_MODE_OFF),
-            ]
-        );
+        assert_restart_sequence(&usb);
     });
 }
 

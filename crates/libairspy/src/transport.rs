@@ -623,6 +623,7 @@ pub(crate) mod mock {
         reject_submission: Mutex<Option<(usize, Error)>>,
         startup_pause: Mutex<Option<Pause>>,
         drain_pause: Mutex<Option<Pause>>,
+        wait_for_consumer: AtomicBool,
         pub(crate) submitted: AtomicUsize,
         pub(crate) cancelled: AtomicUsize,
         pub(crate) drained: AtomicUsize,
@@ -688,6 +689,12 @@ pub(crate) mod mock {
         /// `WaitForStop`. Reading past the script is a test failure.
         pub(crate) fn script_bulk(&self, reads: Vec<BulkRead>) {
             *self.bulk.lock().expect("mock lock") = reads.into();
+        }
+
+        /// Delay the next stream until the consumer is waiting for samples.
+        pub(crate) fn script_bulk_after_consumer_wait(&self, reads: Vec<BulkRead>) {
+            self.script_bulk(reads);
+            self.wait_for_consumer.store(true, Ordering::SeqCst);
         }
 
         /// Drain the recorded calls (e.g. to discard construction-time
@@ -952,6 +959,9 @@ pub(crate) mod mock {
         ) -> Result<()> {
             if let Some(error) = self.bulk_open_error.lock().expect("mock lock").take() {
                 return Err(error);
+            }
+            if self.wait_for_consumer.swap(false, Ordering::SeqCst) {
+                shared.queue.wait_for_idle_consumer();
             }
             let mut ep = ScriptedEndpoint {
                 transport: self,

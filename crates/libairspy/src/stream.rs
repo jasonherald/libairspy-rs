@@ -137,6 +137,8 @@ struct QueueState {
     dropped: u32,
     /// Set by [`SampleQueue::shutdown`]; wakes and finishes waiters.
     shutdown: bool,
+    #[cfg(test)]
+    consumer_waited: bool,
 }
 
 impl SampleQueue {
@@ -149,6 +151,8 @@ impl SampleQueue {
                 free: (0..pool).map(|_| vec![0u8; buffer_size]).collect(),
                 dropped: 0,
                 shutdown: false,
+                #[cfg(test)]
+                consumer_waited: false,
             }),
             cv: Condvar::new(),
             capacity: slots,
@@ -243,6 +247,13 @@ impl SampleQueue {
             }
             if let Some(entry) = s.filled.pop_front() {
                 return Some(entry);
+            }
+            // The mock can acquire the lock only after wait has atomically
+            // released it and blocked the consumer on this empty queue.
+            #[cfg(test)]
+            if !s.consumer_waited {
+                s.consumer_waited = true;
+                self.cv.notify_all();
             }
             s = self.cv.wait(s).ok()?;
         }

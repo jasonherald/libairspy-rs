@@ -4,6 +4,19 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 impl SampleQueue {
+    /// Used before the first transfer, while the queue is still empty.
+    pub(crate) fn wait_for_idle_consumer(&self) {
+        let state = self.state.lock().expect("queue");
+        let (state, _) = self
+            .cv
+            .wait_timeout_while(state, WAIT, |s| !s.consumer_waited && !s.shutdown)
+            .expect("queue");
+        assert!(
+            state.consumer_waited && !state.shutdown,
+            "consumer never blocked"
+        );
+    }
+
     /// Wait until every queued block has crossed the adapter's send.
     /// Only valid with the normal streaming pool and a paused producer.
     pub(crate) fn wait_for_delivery(&self) {
