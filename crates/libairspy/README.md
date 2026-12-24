@@ -19,11 +19,24 @@ for USB access.
 
 ```toml
 [dependencies]
-libairspy-rs = "0.4.2"
+libairspy-rs = "0.4.3"
 ```
 
-If your application uses `"0.4.0"` or `"0.4.1"`, run
-`cargo update -p libairspy-rs --precise 0.4.2` to update the lockfile.
+For an existing compatible 0.4.x requirement, run
+`cargo update -p libairspy-rs --precise 0.4.3` to update the lockfile.
+
+### Updating from an earlier 0.4.x release
+
+- If you restore a [tuner register dump](#tuner-registers), skip the
+  read-only status registers 0–4. Write only registers 5–31.
+- Handle USB errors from `Device::open()` and `Device::open_serial(0)`
+  when all candidates fail. An empty scan returns `Error::NotFound`.
+  For a nonzero serial, `Error::AmbiguousSerial` means multiple radios
+  report that serial. Disconnect the other matches before retrying.
+- Use `Device::open_available()` to inventory available radios in one
+  scan. It opens the first radio immediately and claims others as you
+  advance the iterator.
+
 Since 0.4.2, `Device::gpio_write` and `Device::gpiodir_write` reject
 values other than 0 or 1 with `Error::InvalidParam` before USB I/O.
 
@@ -91,6 +104,10 @@ For manual reception, use `device.set_manual_gain(lna, mixer, vga)?`
 to disable both AGCs and apply the three gains. The linearity and
 sensitivity presets also disable both AGCs. Individual gain setters
 leave the AGC modes unchanged.
+
+Since 0.4.3, gain and AGC calls on the same device wait for each other.
+If a grouped update fails, earlier commands can remain in effect.
+Reapply the complete setting to restore a known configuration.
 
 ### Tuner registers
 
@@ -229,7 +246,7 @@ to the handle throughout programming and verification.
 
 The driver returns `Error::Busy` for overlapping flash requests or
 attempts to modify flash before the driver confirms RX shutdown.
-See [range validation and a chunked read example](https://docs.rs/libairspy-rs/0.4.2/libairspy_rs/spiflash/index.html).
+See [range validation and a chunked read example](https://docs.rs/libairspy-rs/0.4.3/libairspy_rs/spiflash/index.html).
 
 ## Differences from the C API
 
