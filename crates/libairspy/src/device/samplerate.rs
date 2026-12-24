@@ -220,12 +220,10 @@ impl Device {
         let (index, hz) = self.encode_samplerate(request)?;
         // C clears the bulk endpoint halt before the request and ignores
         // the result. nusb's Endpoint::clear_halt claims the endpoint and
-        // must NOT run while transfers are in flight on it, so we skip the
-        // clear while streaming: a running stream is not halted, and
-        // resetting its host data toggle mid-flight would corrupt it
-        // (issue #75, finding #2). The common case — set the rate before
-        // start_rx — is unaffected. Like C, the clear's result is ignored.
-        if !self.is_streaming() {
+        // resets its host data toggle. Skip the clear while the reader
+        // could own the endpoint, including cancellation and drain after
+        // is_streaming() has gone false (#75, #114).
+        if !self.reader_active() {
             let _ = self.usb_handle().clear_halt(BULK_ENDPOINT);
         }
         self.in_setter(Command::SetSamplerate, index)?;

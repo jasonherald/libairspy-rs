@@ -273,8 +273,8 @@ impl SampleQueue {
 pub(crate) struct StreamShared {
     /// `device->streaming`.
     pub(crate) streaming: AtomicBool,
-    /// `device->stop_requested`.
-    pub(crate) stop_requested: AtomicBool,
+    /// The owner has taken responsibility for switching the receiver off.
+    owner_handles_off: AtomicBool,
     /// Serialize automatic OFF with an explicit stop. Only touched
     /// during teardown, never on the sample path.
     receiver_off: Mutex<bool>,
@@ -288,7 +288,7 @@ impl StreamShared {
     pub(crate) fn new(queue: SampleQueue) -> Self {
         Self {
             streaming: AtomicBool::new(false),
-            stop_requested: AtomicBool::new(false),
+            owner_handles_off: AtomicBool::new(false),
             receiver_off: Mutex::new(false),
             status: Arc::default(),
             queue,
@@ -296,13 +296,21 @@ impl StreamShared {
     }
 
     fn request_stop(&self) {
+        // Claim OFF before publishing the reason that lets the reader exit.
+        self.owner_handles_off.store(true, Ordering::SeqCst);
         self.status.record(RxStopReason::Requested);
-        self.stop_requested.store(true, Ordering::SeqCst);
     }
 
     fn shutdown(&self) {
         self.streaming.store(false, Ordering::SeqCst);
         self.queue.shutdown();
+    }
+
+    /// Close delivery at the point of failure, before logging, cancelling
+    /// outstanding transfers or waiting for the endpoint to drain.
+    pub(crate) fn reader_failed(&self, reason: RxStopReason) {
+        self.status.record(reason);
+        self.shutdown();
     }
 
     /// Publish the failure before waking consumers, even if USB cleanup
@@ -327,10 +335,10 @@ impl StreamShared {
         Ok(())
     }
 
-    /// True while the stream is live — `streaming` latched on and no
-    /// stop requested (`airspy_is_streaming`).
+    /// Publishing the first stop reason also closes callback admission,
+    /// even if the worker has yet to wake the queue.
     pub(crate) fn running(&self) -> bool {
-        self.streaming.load(Ordering::SeqCst) && !self.stop_requested.load(Ordering::SeqCst)
+        self.streaming.load(Ordering::SeqCst) && !self.status.stopped()
     }
 }
 
@@ -365,14 +373,15 @@ pub(crate) fn run_consumer(
         let Some((buf, dropped)) = shared.queue.pop_filled() else {
             break;
         };
-        // A stop that raced the pop wins: recycle and exit without a
-        // post-stop callback.
+        let (samples, sample_count) =
+            convert_block(sample_type, packing_enabled, &buf, &mut scratch);
+        // A stop may race the pop or conversion. Once this final check
+        // passes, the callback is in progress and can finish without
+        // holding up the reader.
         if !shared.running() {
             shared.queue.recycle(buf);
             break;
         }
-        let (samples, sample_count) =
-            convert_block(sample_type, packing_enabled, &buf, &mut scratch);
         // C: dropped_samples = dropped_buffers * sample_count, with
         // the block's own converted count.
         let keep_going = callback(Transfer {
@@ -433,7 +442,7 @@ fn run_reader(
             let _ = tx.send(Err(err));
             return;
         }
-    } else if !shared.stop_requested.load(Ordering::SeqCst)
+    } else if !shared.owner_handles_off.load(Ordering::SeqCst)
         && let Err(err) = shared.stop_receiver(handle)
     {
         tracing::warn!(?err, "could not switch receiver off after stream ended");
@@ -552,8 +561,11 @@ impl Device {
     /// The reader retries up to 64 consecutive short reads, transient
     /// transfer errors or 500 ms waits with no completion. A full transfer
     /// resets the count. Disconnects, endpoint stalls and invalid requests
-    /// stop RX immediately. The reader switches the receiver off on
-    /// automatic stops, including a callback returning `false`.
+    /// stop RX immediately. A terminal error ends delivery before USB
+    /// cleanup. Queued blocks are discarded. A callback that passed the
+    /// final stop check after conversion can still run to completion.
+    /// The reader switches the receiver off on automatic stops, including
+    /// a callback returning `false`. Restart waits for both workers.
     /// See [`Device::rx_termination`] for the cause and cleanup errors.
     ///
     /// ## Wait up to two seconds for one block
@@ -742,7 +754,7 @@ impl Device {
         if let Some(workers) = self.stream_workers()
             && workers.is_current()
         {
-            // Leave both handles for the owner. Setting stop_requested
+            // Leave both handles for the owner. Calling request_stop here
             // would suppress automatic OFF when the callback drops Device.
             workers.shared.status.record(RxStopReason::Requested);
             workers.shared.shutdown();
@@ -757,13 +769,20 @@ impl Device {
         workers.join().and(mode_result)
     }
 
-    /// `airspy_is_streaming`: true between a successful
-    /// [`Device::start_rx`] and a stop request.
-    /// A false result can precede worker exit and receiver shutdown.
+    /// `airspy_is_streaming`: true while RX is accepting samples.
+    /// A false result can precede callback completion, USB transfer
+    /// cleanup and receiver shutdown.
     /// Use [`Device::stop_rx`] to complete teardown.
     #[must_use]
     pub fn is_streaming(&self) -> bool {
         self.stream_workers().is_some_and(|w| w.shared.running())
+    }
+
+    /// The reader can still own the bulk endpoint after delivery has ended.
+    pub(crate) fn reader_active(&self) -> bool {
+        self.stream_workers()
+            .and_then(|workers| workers.reader.as_ref())
+            .is_some_and(|reader| !reader.is_finished())
     }
 }
 

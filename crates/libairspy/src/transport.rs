@@ -187,7 +187,8 @@ impl UsbTransport for NusbTransport {
         // the host/device toggles diverge and subsequent bulk transfers
         // fail (issue #75, finding #4). We claim the endpoint transiently
         // and drop it immediately — callers ensure the streaming reader is
-        // NOT holding it: `set_samplerate` runs while stopped, and
+        // NOT holding it: rate changes skip the clear while the reader
+        // is active, including during cancellation and drain, and
         // `start_rx` clears between the receiver-mode OFF/RX commands,
         // before the reader thread is spawned.
         let mut ep = self.interface.endpoint::<Bulk, In>(endpoint)?;
@@ -276,7 +277,6 @@ impl ErrorRun {
         buffer_size: usize,
     ) -> bool {
         let Some(c) = completion else {
-            tracing::debug!("waiting for a bulk transfer timed out");
             return self.retry(shared, RxRetryCause::Timeout);
         };
         let cause = match c.status {
@@ -288,17 +288,14 @@ impl ErrorRun {
                 }
                 return true;
             }
-            Err(TransferError::Disconnected) => {
-                shared
-                    .status
-                    .record(RxStopReason::Transfer(TransferError::Disconnected));
-                tracing::warn!("bulk endpoint disconnected; stopping stream");
-                return false;
-            }
             // A halted endpoint can't be cleared with transfers in flight.
             // Resubmitting the same invalid request would also fail again.
-            Err(err @ (TransferError::Stall | TransferError::InvalidArgument)) => {
-                shared.status.record(RxStopReason::Transfer(err));
+            Err(
+                err @ (TransferError::Disconnected
+                | TransferError::Stall
+                | TransferError::InvalidArgument),
+            ) => {
+                shared.reader_failed(RxStopReason::Transfer(err));
                 tracing::warn!(?err, "unrecoverable bulk transfer error; stopping stream");
                 return false;
             }
@@ -309,7 +306,6 @@ impl ErrorRun {
             },
         };
 
-        tracing::debug!(?cause, "incomplete bulk transfer");
         if !self.retry(shared, cause) {
             return false;
         }
@@ -321,13 +317,15 @@ impl ErrorRun {
 
     fn retry(&mut self, shared: &StreamShared, cause: RxRetryCause) -> bool {
         if self.consecutive >= MAX_BULK_RETRIES {
-            shared.status.record(RxStopReason::RetryLimit(cause));
+            shared.reader_failed(RxStopReason::RetryLimit(cause));
             tracing::warn!(
+                ?cause,
                 retries = self.consecutive,
                 "no full bulk transfer within retry limit; stopping stream"
             );
             return false;
         }
+        tracing::debug!(?cause, "retrying incomplete bulk transfer");
         self.consecutive += 1;
         self.total = self.total.saturating_add(1);
         true
@@ -624,6 +622,7 @@ pub(crate) mod mock {
         initial: Mutex<VecDeque<BulkRead>>,
         reject_submission: Mutex<Option<(usize, Error)>>,
         startup_pause: Mutex<Option<Pause>>,
+        drain_pause: Mutex<Option<Pause>>,
         pub(crate) submitted: AtomicUsize,
         pub(crate) cancelled: AtomicUsize,
         pub(crate) drained: AtomicUsize,
@@ -708,6 +707,11 @@ pub(crate) mod mock {
             Pause::arm(&self.startup_pause)
         }
 
+        /// Hold the first cancelled completion while the reader still owns the endpoint.
+        pub(crate) fn pause_drain(&self) -> (mpsc::Receiver<()>, mpsc::Sender<()>) {
+            Pause::arm(&self.drain_pause)
+        }
+
         fn record_control(&self, call: ControlCall) {
             self.calls.lock().expect("mock lock").push(call);
             Pause::wait(&self.pause);
@@ -735,6 +739,7 @@ pub(crate) mod mock {
     impl ScriptedEndpoint<'_> {
         fn next_outcome(&self, timeout: Duration) -> Option<BulkRead> {
             if self.cancelling {
+                Pause::wait(&self.transport.drain_pause);
                 if self.transport.timeout_on_drain.load(Ordering::SeqCst) {
                     return None;
                 }

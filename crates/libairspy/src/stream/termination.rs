@@ -75,7 +75,11 @@ pub(crate) struct RxStatus {
 }
 
 impl RxStatus {
-    pub(crate) fn record(&self, reason: RxStopReason) {
+    pub(super) fn stopped(&self) -> bool {
+        self.reason.get().is_some()
+    }
+
+    pub(super) fn record(&self, reason: RxStopReason) {
         let _ = self.reason.set(reason);
     }
 

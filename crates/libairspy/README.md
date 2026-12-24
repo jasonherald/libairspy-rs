@@ -199,8 +199,14 @@ a disconnect from an application stop.
 carries the fatal USB error. `RetryLimit` carries the last timeout,
 short transfer or retryable USB error. The first recorded reason wins.
 
-Buffered samples and cleanup can outlast the first report. Drop the
-adapter or call `device.stop_rx()` after callback streaming, then read
+On a fatal transfer error or retry exhaustion, `is_streaming()` becomes
+false before the reader cancels and drains outstanding USB transfers.
+The driver skips blocks still in its sample queue. A callback that passed
+the final stop check after conversion can finish, and a pull adapter can
+still deliver blocks it already received. Starting RX again waits for the
+previous workers to finish.
+
+Drop the adapter or call `device.stop_rx()` after callback streaming, then read
 `device.rx_termination()` again for the final `worker_panicked`,
 `receiver_off_error` and
 `drain_timed_out` fields. The first OFF error remains visible even if a

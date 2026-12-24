@@ -238,7 +238,7 @@ fn stop_before_delivery_discards_early_samples_and_drains_the_pool() {
         let shared = StreamShared::new(SampleQueue::for_streaming(false));
         shared.streaming.store(true, Ordering::SeqCst);
         // Model a stop winning the race between readiness and first delivery.
-        shared.stop_requested.store(true, Ordering::SeqCst);
+        shared.request_stop();
         transport.script_initial(vec![BulkRead::Fill(1)]);
         let (ready, startup) = ReaderStartup::channel();
         run_reader(&transport, &shared, BUFFER_SIZE, ready);
