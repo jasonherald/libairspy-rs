@@ -447,6 +447,14 @@ at that point. A GPIO write needs both `-p` and `-n`, and a register write
 needs `-n`. A device failure stops the command with status 1. Earlier
 writes remain in effect, including any completed part of `airspy_r820t -c`.
 
+`airspy_r820t` and the driver support tuner reads from registers 0–31
+and writes to 5–31. Registers 0–4 are read-only. The default configuration
+still writes registers 5–31 in order. `Device::r820t_read` and
+`Device::r820t_write` return `Error::InvalidParam` for unsupported
+addresses before sending a USB request. Si5351C register addresses
+and write values for both chips still span 0–255. Use decimal numbers
+for `-n` and `-w` in both register tools.
+
 `airspy_si5351c -c` reports MS0 through MS7 in order, assuming an 800 MHz
 PLL. MS0 through MS5 use separate fractional register blocks. MS6 and MS7
 each read the shared integer block. If a denominator is zero, the command
@@ -471,7 +479,6 @@ writes also require `--force`. Any other value is an argument error
 
 Since 0.4.2, `Device::gpio_write` and `Device::gpiodir_write` return
 `Error::InvalidParam` for values above 1 without issuing a USB request.
-The R820T and Si5351C register tools still accept values from 0 to 255.
 
 ## Selecting a radio for firmware or calibration
 

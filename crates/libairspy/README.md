@@ -92,6 +92,13 @@ to disable both AGCs and apply the three gains. The linearity and
 sensitivity presets also disable both AGCs. Individual gain setters
 leave the AGC modes unchanged.
 
+### Tuner registers
+
+Use `Device::r820t_read` for registers 0–31 and `Device::r820t_write`
+for registers 5–31. The driver rejects unsupported addresses with
+`Error::InvalidParam` before USB I/O. Both chips accept byte values
+from 0 to 255, and Si5351C addresses still span the full byte range.
+
 ## Selecting a sample rate
 
 Choose the sample type first, then read `device.samplerates()`. Each

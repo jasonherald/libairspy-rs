@@ -6,7 +6,7 @@
 //! revision** (nothing in `airspy.c` or the tools references them), so
 //! this port omits them rather than inventing wire behavior.
 
-use crate::commands::{Command, GpioPin, GpioPort};
+use crate::commands::{Command, GpioPin, GpioPort, R820T_REGISTER_MAX, R820T_WRITE_MIN};
 use crate::device::Device;
 use crate::error::{Error, Result};
 use crate::transfer::NO_WVALUE;
@@ -58,7 +58,15 @@ impl Device {
     }
 
     /// Write an R820T tuner register (`airspy_r820t_write`).
+    ///
+    /// Registers 5–31 ([`R820T_WRITE_MIN`] through [`R820T_REGISTER_MAX`])
+    /// accept a full byte. Other addresses return [`Error::InvalidParam`]
+    /// without a USB transfer. Coordinate raw writes with gain and AGC
+    /// updates on a shared device.
     pub fn r820t_write(&self, register: u8, value: u8) -> Result<()> {
+        if !(R820T_WRITE_MIN..=R820T_REGISTER_MAX).contains(&register) {
+            return Err(Error::InvalidParam);
+        }
         self.out_setter(
             Command::R820tWrite,
             u16::from(value),
@@ -68,7 +76,13 @@ impl Device {
     }
 
     /// Read an R820T tuner register (`airspy_r820t_read`).
+    ///
+    /// Registers 0–31 are readable. Addresses above [`R820T_REGISTER_MAX`]
+    /// return [`Error::InvalidParam`] without a USB transfer.
     pub fn r820t_read(&self, register: u8) -> Result<u8> {
+        if register > R820T_REGISTER_MAX {
+            return Err(Error::InvalidParam);
+        }
         self.in_byte(Command::R820tRead, u16::from(register))
     }
 
@@ -118,15 +132,41 @@ mod tests {
     use crate::transport::mock::wire;
 
     #[test]
+    fn r820t_rejects_invalid_registers_without_usb() {
+        let (transport, device) = mock_device();
+        for register in 32..=u8::MAX {
+            let result = device.r820t_read(register);
+            assert!(
+                matches!(result, Err(crate::Error::InvalidParam)),
+                "read {register} returned {result:?}"
+            );
+        }
+        for register in (0..=4).chain(32..=u8::MAX) {
+            let result = device.r820t_write(register, 0xff);
+            assert!(
+                matches!(result, Err(crate::Error::InvalidParam)),
+                "write {register} returned {result:?}"
+            );
+        }
+        assert_eq!(transport.take_recorded(), []);
+    }
+
+    #[test]
     fn si5351c_and_r820t_register_writes() {
         let (transport, device) = mock_device();
         device.si5351c_write(0x10, 0xAB).expect("si");
+        device.si5351c_write(0, 0xFF).expect("first si");
+        device.si5351c_write(255, 0x00).expect("last si");
         device.r820t_write(0x05, 0xCD).expect("r820t");
+        device.r820t_write(31, 0xFF).expect("last r820t");
         let calls = transport.take_recorded();
-        assert_eq!(calls.len(), 2);
+        assert_eq!(calls.len(), 5);
         for (c, (req, val, reg)) in calls.iter().zip([
             (wire::SI5351C_WRITE, 0xAB, 0x10),
+            (wire::SI5351C_WRITE, 0xFF, 0),
+            (wire::SI5351C_WRITE, 0, 255),
             (wire::R820T_WRITE, 0xCD, 0x05),
+            (wire::R820T_WRITE, 0xFF, 31),
         ]) {
             assert_eq!(c.request_type, wire::VENDOR_OUT);
             assert_eq!(c.request, req);
@@ -139,15 +179,30 @@ mod tests {
     #[test]
     fn si5351c_and_r820t_register_reads() {
         let (transport, device) = mock_device();
-        transport.script_reads(vec![Ok(vec![0x5A]), Ok(vec![0xA5])]);
+        transport.script_reads(vec![
+            Ok(vec![0x5A]),
+            Ok(vec![0xA5]),
+            Ok(vec![0]),
+            Ok(vec![4]),
+            Ok(vec![31]),
+            Ok(vec![255]),
+        ]);
         assert_eq!(device.si5351c_read(0x11).expect("si"), 0x5A);
         assert_eq!(device.r820t_read(0x06).expect("r820t"), 0xA5);
+        assert_eq!(device.r820t_read(0).expect("first r820t"), 0);
+        assert_eq!(device.r820t_read(4).expect("status"), 4);
+        assert_eq!(device.r820t_read(31).expect("last r820t"), 31);
+        assert_eq!(device.si5351c_read(255).expect("last si"), 255);
         let calls = transport.take_recorded();
-        assert_eq!(calls.len(), 2);
-        for (c, (req, reg)) in calls
-            .iter()
-            .zip([(wire::SI5351C_READ, 0x11), (wire::R820T_READ, 0x06)])
-        {
+        assert_eq!(calls.len(), 6);
+        for (c, (req, reg)) in calls.iter().zip([
+            (wire::SI5351C_READ, 0x11),
+            (wire::R820T_READ, 0x06),
+            (wire::R820T_READ, 0),
+            (wire::R820T_READ, 4),
+            (wire::R820T_READ, 31),
+            (wire::SI5351C_READ, 255),
+        ]) {
             assert_eq!(c.request_type, wire::VENDOR_IN);
             assert_eq!(c.request, req);
             assert_eq!((c.value, c.index), (0, reg));
