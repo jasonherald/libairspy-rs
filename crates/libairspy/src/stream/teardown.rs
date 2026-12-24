@@ -194,6 +194,47 @@ fn restart_waits_for_drain_before_reusing_the_endpoint() {
 }
 
 #[test]
+fn partial_drain_discards_late_data_and_restart_uses_a_fresh_pool() {
+    bounded(|| {
+        let (usb, mut device) = mock_device();
+        usb.script_bulk(vec![BulkRead::Fail(TransferError::Stall)]);
+        usb.script_drain(vec![
+            BulkRead::Fill(0x55),
+            BulkRead::Fail(TransferError::Cancelled),
+            BulkRead::Timeout,
+            // Fail if the reader waits again or this script leaks into the restart.
+            BulkRead::Unwind,
+        ]);
+        let (callback, calls) = mpsc::channel();
+        device
+            .start_rx(move |_| callback.send(()).is_ok())
+            .expect("start");
+        wait_for_reader_exit(&device);
+        let end = device.rx_termination().expect("stall");
+        assert_eq!(end.reason, RxStopReason::Transfer(TransferError::Stall));
+        assert!(end.drain_timed_out);
+        assert_eq!(
+            calls.recv_timeout(WAIT),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        );
+        let queue = &device.stream_workers().expect("workers").shared.queue;
+        assert!(queue.state.lock().expect("queue").filled.is_empty());
+        assert_eq!(usb.cancelled.load(Ordering::SeqCst), TRANSFER_COUNT - 1);
+        assert_eq!(usb.drained.load(Ordering::SeqCst), 2);
+        assert_eq!(usb.resubmissions.load(Ordering::SeqCst), 0);
+
+        // Restart directly. All new requests stay pending until stop_rx.
+        usb.script_bulk(vec![BulkRead::WaitForStop]);
+        device.start_rx(|_| true).expect("restart");
+        assert!(device.rx_termination().is_none());
+        device.stop_rx().expect("stop");
+        assert!(!device.rx_termination().expect("new stop").drain_timed_out);
+        assert_eq!(usb.submitted.load(Ordering::SeqCst), 2 * TRANSFER_COUNT);
+        assert_eq!(usb.drained.load(Ordering::SeqCst), 2 + TRANSFER_COUNT);
+    });
+}
+
+#[test]
 fn reader_panic_wakes_consumer_and_switches_off() {
     bounded(|| {
         let (usb, mut device) = mock_device();
@@ -230,7 +271,7 @@ fn reader_panic_wakes_consumer_and_switches_off() {
 fn reader_panic_preserves_drain_timeout() {
     bounded(|| {
         let (usb, mut device) = mock_device();
-        usb.timeout_on_drain.store(true, Ordering::SeqCst);
+        usb.script_drain(vec![BulkRead::Timeout]);
         usb.script_bulk(vec![BulkRead::Unwind]);
         device.start_rx(|_| true).expect("start");
         wait_for_reader_exit(&device);
@@ -241,7 +282,6 @@ fn reader_panic_preserves_drain_timeout() {
         assert!(end.drain_timed_out);
         assert_eq!(usb.cancelled.load(Ordering::SeqCst), TRANSFER_COUNT - 1);
         assert_eq!(usb.drained.load(Ordering::SeqCst), 0);
-        usb.timeout_on_drain.store(false, Ordering::SeqCst);
         restart(&usb, &mut device);
     });
 }
@@ -372,6 +412,51 @@ fn dropping_device_from_callback_leaves_off_to_reader() {
     });
 }
 
+fn wait_for_shutdown(shared: &StreamShared) {
+    let queue = &shared.queue;
+    let (state, _) = queue
+        .cv
+        .wait_timeout_while(queue.state.lock().expect("queue"), WAIT, |s| !s.shutdown)
+        .expect("shutdown");
+    assert!(state.shutdown);
+}
+
+#[test]
+fn completion_after_shutdown_is_neither_queued_nor_resubmitted() {
+    bounded(|| {
+        let (usb, mut device) = mock_device();
+        let (gate, waiting) = mpsc::channel();
+        usb.script_bulk(vec![BulkRead::Gated(gate)]);
+        let (callback, calls) = mpsc::channel();
+        device
+            .start_rx(move |_| callback.send(()).is_ok())
+            .expect("start");
+        let release = waiting.recv_timeout(WAIT).expect("reader in wait");
+        let shared = Arc::clone(&device.stream_workers().expect("workers").shared);
+        let owner = std::thread::spawn(move || {
+            device.stop_rx().expect("stop");
+            device
+        });
+
+        // The owner has shut down the queue and cannot join the reader
+        // until the already pending transfer completes.
+        wait_for_shutdown(&shared);
+        assert!(!owner.is_finished());
+        release.send(()).expect("complete pending transfer");
+        let mut device = owner.join().expect("owner");
+        assert_eq!(calls.try_recv(), Err(mpsc::TryRecvError::Disconnected));
+        assert!(shared.queue.state.lock().expect("queue").filled.is_empty());
+        assert_eq!(
+            device.rx_termination().expect("stop reason").reason,
+            RxStopReason::Requested
+        );
+        assert_eq!(usb.resubmissions.load(Ordering::SeqCst), 0);
+        assert_eq!(usb.cancelled.load(Ordering::SeqCst), TRANSFER_COUNT - 1);
+        assert_eq!(usb.drained.load(Ordering::SeqCst), TRANSFER_COUNT - 1);
+        restart(&usb, &mut device);
+    });
+}
+
 // Stop from the owner while the callback is inside its delivery gate.
 fn stop_with_blocked_callback(fail: bool) -> (Result<()>, RxTermination) {
     let (usb, mut device) = mock_device();
@@ -397,13 +482,7 @@ fn stop_with_blocked_callback(fail: bool) -> (Result<()>, RxTermination) {
         let result = device.stop_rx();
         (device, result)
     });
-    let queue = &shared.queue;
-    let (state, _) = queue
-        .cv
-        .wait_timeout_while(queue.state.lock().expect("queue"), WAIT, |s| !s.shutdown)
-        .expect("shutdown");
-    assert!(state.shutdown);
-    drop(state);
+    wait_for_shutdown(&shared);
     assert!(!owner.is_finished());
     release.send(()).expect("release callback");
     let (mut device, result) = owner.join().expect("external stop");

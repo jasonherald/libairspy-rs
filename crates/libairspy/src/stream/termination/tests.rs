@@ -110,7 +110,7 @@ fn exhaustion_keeps_the_last_failure_in_a_mixed_run() {
 fn cleanup_failures_never_replace_the_transfer_error() {
     bounded(|| {
         let (transport, mut device) = mock_device();
-        transport.timeout_on_drain.store(true, Ordering::SeqCst);
+        transport.script_drain(vec![BulkRead::Timeout]);
         transport.script_bulk(vec![BulkRead::Fail(TransferError::Stall)]);
         transport.script_writes(vec![Ok(vec![]), Ok(vec![]), Err(TransferError::Fault)]);
         device.start_rx(|_| true).expect("start");
@@ -124,7 +124,6 @@ fn cleanup_failures_never_replace_the_transfer_error() {
         ));
         assert!(end.drain_timed_out);
 
-        transport.timeout_on_drain.store(false, Ordering::SeqCst);
         transport.script_bulk(vec![BulkRead::WaitForStop]);
         device.start_rx(|_| true).expect("restart");
         assert!(device.rx_termination().is_none());
