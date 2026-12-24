@@ -13,6 +13,7 @@ dependencies = [
  "libairspy-rs",
  "libc",
  "nix",
+ "nusb",
  "rustix",
  "tempfile",
  "windows-sys",

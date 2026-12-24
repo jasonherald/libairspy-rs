@@ -110,10 +110,12 @@ impl Candidate for nusb::Device {
 
 /// List unique, nonzero USB serials in discovery order.
 ///
-/// Skip devices that cannot be opened or identified and omit every copy
-/// of a duplicate serial. A valid descriptor contains exactly `AIRSPY SN:`
-/// and 16 ASCII hex digits, with either case allowed for the digits.
-/// This best-effort scan does not claim interfaces or verify board IDs.
+/// USB enumeration errors fail the scan. Individual open failures and
+/// missing, unreadable, malformed or zero serials are skipped. Every copy
+/// of a duplicate serial is omitted. A valid descriptor contains exactly
+/// `AIRSPY SN:` and 16 ASCII hex digits, with either case allowed.
+/// This best-effort scan does not claim interfaces or verify board IDs,
+/// so a listed radio may be busy and an empty list need not mean absence.
 pub fn list_devices() -> Result<Vec<u64>> {
     Ok(list_serials(airspy_devices()?))
 }
@@ -133,8 +135,30 @@ fn list_serials<C: Candidate>(candidates: impl IntoIterator<Item = Result<C>>) -
     serials
 }
 
+// A later success wins. If every attempt fails, preserve the first
+// failure intact, including the underlying USB kind and OS error code.
+fn first_available<T, E>(
+    attempts: impl IntoIterator<Item = std::result::Result<T, E>>,
+    absent: E,
+) -> std::result::Result<T, E> {
+    let mut first_error = None;
+    for attempt in attempts {
+        match attempt {
+            Ok(value) => return Ok(value),
+            Err(error) => {
+                first_error.get_or_insert(error);
+            }
+        }
+    }
+    Err(first_error.unwrap_or(absent))
+}
+
 impl Device {
-    /// Open the first Airspy found (`airspy_open`).
+    /// Open the first available Airspy (`airspy_open`).
+    ///
+    /// Returns [`Error::NotFound`] if no Airspy was enumerated. If all
+    /// candidates fail, returns the first open, configuration or interface
+    /// claim error. [`Error::Usb`] retains the underlying USB error.
     ///
     /// An unreadable or malformed sample-rate table disables rate selection
     /// and RX on this handle. [`Device::try_samplerates`] reports the cause.
@@ -147,11 +171,35 @@ impl Device {
         Self::open_matching(airspy_devices()?, None)
     }
 
+    /// Open available radios in one pass, without filtering by serial.
+    ///
+    /// Opens the first radio immediately, with the same error behavior
+    /// as [`Device::open`]. Advancing the iterator claims further radios
+    /// from the same scan, skipping those that cannot be opened or claimed.
+    /// Dropping the iterator leaves unvisited candidates untouched.
+    pub fn open_available() -> Result<impl Iterator<Item = Self>> {
+        Self::available(airspy_devices()?)
+    }
+
+    fn available<C: Candidate>(
+        candidates: impl IntoIterator<Item = Result<C>>,
+    ) -> Result<impl Iterator<Item = Self>> {
+        let mut attempts = candidates.into_iter().map(Self::claim_candidate);
+        let first = first_available(&mut attempts, Error::NotFound)?;
+        Ok(std::iter::once(first).chain(attempts.flatten()))
+    }
+
+    fn claim_candidate(candidate: Result<impl Candidate>) -> Result<Self> {
+        candidate?.claim().map(Self::from_transport)
+    }
+
     /// Open the Airspy with the given USB serial number (`airspy_open_sn`).
     /// This uses the same rate checks and unpacked default as [`Device::open`].
     ///
     /// Zero opens the first available device, as in the C library.
     /// A nonzero request follows the descriptor rules of [`list_devices`].
+    /// Unopened or unidentified candidates cannot be attributed to this
+    /// serial. Without a readable match, returns [`Error::NotFound`].
     /// Multiple readable matches return [`Error::AmbiguousSerial`] before
     /// any claim. A unique match returns its own claim error on failure.
     /// Use [`Device::open_verified`] to reject unidentified candidates and
@@ -164,24 +212,20 @@ impl Device {
         candidates: impl IntoIterator<Item = Result<C>>,
         serial_number: Option<u64>,
     ) -> Result<Self> {
-        let devices = candidates.into_iter().flatten();
+        let devices = candidates.into_iter();
         if let Some(wanted) = serial_number {
             // Keep the original handle. Reopening by serial after scanning
             // would allow a hotplug to redirect the claim.
-            let mut matches = devices.filter(|device| device.serial() == Some(wanted));
+            let mut matches = devices
+                .flatten()
+                .filter(|device| device.serial() == Some(wanted));
             let target = matches.next().ok_or(Error::NotFound)?;
             if matches.next().is_some() {
                 return Err(Error::AmbiguousSerial { serial: wanted });
             }
             return target.claim().map(Self::from_transport);
         }
-        // Like airspy_open_device, keep scanning on open or claim failure.
-        for device in devices {
-            if let Ok(handle) = device.claim() {
-                return Ok(Self::from_transport(handle));
-            }
-        }
-        Err(Error::NotFound)
+        first_available(devices.map(Self::claim_candidate), Error::NotFound)
     }
 }
 
@@ -198,6 +242,13 @@ mod tests {
         // Check the boundary itself. No candidate is opened even if this
         // guard regresses, because opening requires advancing the iterator.
         assert!(matches!(airspy_devices(), Err(Error::Unsupported)));
+
+        // Only exercise the public entry points after verifying the guard.
+        // A scan-wide error must never become an empty list or NotFound.
+        assert!(matches!(list_devices(), Err(Error::Unsupported)));
+        assert!(matches!(Device::open(), Err(Error::Unsupported)));
+        assert!(matches!(Device::open_serial(42), Err(Error::Unsupported)));
+        assert!(matches!(Device::open_available(), Err(Error::Unsupported)));
     }
 
     // Physical discovery belongs in tests/device.rs. Record descriptor
@@ -281,14 +332,72 @@ mod tests {
     }
 
     #[test]
+    fn permission_denial_keeps_its_kind_when_no_attempt_succeeds() {
+        // nusb::Error has private constructors. Inject the actual USB kinds
+        // into the same selection logic without touching the host USB bus.
+        use nusb::ErrorKind::{Busy, NotFound, PermissionDenied};
+        let denied = Err::<(), _>(PermissionDenied);
+        assert_eq!(first_available([denied], NotFound), denied);
+        assert_eq!(first_available([denied, Err(Busy)], NotFound), denied);
+        assert_eq!(first_available([denied, Ok(())], NotFound), Ok(()));
+    }
+
+    #[test]
+    fn unfiltered_open_preserves_the_first_open_or_claim_error() {
+        let busy = MockCandidate {
+            busy: true,
+            ..MockCandidate::default()
+        };
+        assert!(matches!(
+            Device::open_matching([Err(Error::Other), Ok(&busy)], None),
+            Err(Error::Other)
+        ));
+        assert!(matches!(
+            Device::open_matching([Ok(&busy), Err(Error::Other)], None),
+            Err(Error::Busy)
+        ));
+        assert_eq!(busy.claims.get(), 2);
+        assert_eq!(busy.reads.get(), 0);
+    }
+
+    #[test]
+    fn inventory_uses_one_lazy_scan_and_skips_unavailable_radios() {
+        let first = MockCandidate::default();
+        let busy = MockCandidate {
+            busy: true,
+            ..MockCandidate::default()
+        };
+        let last = MockCandidate::default();
+        let scan = [Err(Error::Other), Ok(&first), Ok(&busy), Ok(&last)];
+        let mut devices = Device::available(scan).expect("at least one radio");
+        assert_eq!(first.claims.get(), 1);
+        let _one = devices.next().expect("first radio");
+        assert_eq!(busy.claims.get(), 0);
+        assert_eq!(last.claims.get(), 0);
+        let _two = devices.next().expect("last radio");
+        assert!(devices.next().is_none());
+        for radio in [&first, &busy, &last] {
+            assert_eq!(radio.claims.get(), 1);
+            assert_eq!(radio.reads.get(), 0);
+        }
+        assert!(matches!(Device::available([Ok(&busy)]), Err(Error::Busy)));
+        assert!(matches!(
+            Device::available::<&MockCandidate>([]),
+            Err(Error::NotFound)
+        ));
+    }
+
+    #[test]
     fn unfiltered_open_skips_failures_without_reading_serials() {
         let busy = MockCandidate {
             busy: true,
             ..MockCandidate::default()
         };
         let available = MockCandidate::default();
-        let scan = [Err(Error::Other), Ok(&busy), Ok(&available)];
+        let later = MockCandidate::default();
+        let scan = [Err(Error::Other), Ok(&busy), Ok(&available), Ok(&later)];
         let device = Device::open_matching(scan, None).expect("first available radio");
+        assert_eq!(later.claims.get(), 0);
         for candidate in [&busy, &available] {
             assert_eq!(candidate.reads.get(), 0);
             assert_eq!(candidate.claims.get(), 1);
@@ -423,7 +532,7 @@ mod tests {
         };
         let other = MockCandidate::with_serial(7);
         assert!(matches!(
-            Device::open_matching([Ok(&busy), Ok(&other)], Some(42)),
+            Device::open_matching([Err(Error::Other), Ok(&busy), Ok(&other)], Some(42)),
             Err(Error::Busy)
         ));
         assert_eq!(busy.claims.get(), 1);
@@ -433,10 +542,12 @@ mod tests {
     #[test]
     fn unknown_serial_never_claims_a_radio() {
         let other = MockCandidate::with_serial(7);
+        let unreadable = MockCandidate::default();
         assert!(matches!(
-            Device::open_matching([Ok(&other)], Some(42)),
+            Device::open_matching([Err(Error::Busy), Ok(&other), Ok(&unreadable)], Some(42)),
             Err(Error::NotFound)
         ));
         assert_eq!(other.claims.get(), 0);
+        assert_eq!(unreadable.claims.get(), 0);
     }
 }
