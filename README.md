@@ -58,12 +58,16 @@ the blocking, callback, Tokio and smol examples for this checkout.
 
 ```toml
 [dependencies]
-libairspy-rs = "0.4.2"
+libairspy-rs = "0.4.3"
 ```
 
-If your application already uses `libairspy-rs = "0.4.0"` or
-`libairspy-rs = "0.4.1"`, run
-`cargo update -p libairspy-rs --precise 0.4.2` to update the lockfile.
+For an existing compatible 0.4.x requirement, run
+`cargo update -p libairspy-rs --precise 0.4.3` to update the lockfile.
+
+**Upgrading to 0.4.3** — If you save and restore R820T registers, keep
+status registers 0–4 out of the write loop. Only write registers 5–31.
+Check the [release notes](CHANGELOG.md#043---2026-12-23) for changes to
+USB error reporting and duplicate serial handling.
 
 **Upgrading from 0.3.x** requires changing the dependency in
 `Cargo.toml`. Before writing or erasing flash, call `device.stop_rx()?`

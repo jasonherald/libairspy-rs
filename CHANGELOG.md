@@ -9,14 +9,23 @@ by crates.io publishes of `libairspy-rs`.
 
 ## [Unreleased]
 
+## [0.4.3] - 2026-12-23
+
+For an existing compatible 0.4.x requirement, run
+`cargo update -p libairspy-rs --precise 0.4.3`. The minimum Rust version
+remains 1.95. Only the driver is published to crates.io. The CLI tools
+ship in the tagged workspace.
+
 ### R820T register access
 
 - `Device::r820t_read` accepts registers 0–31 and `Device::r820t_write`
   accepts 5–31. Other addresses now return `Error::InvalidParam` before
   USB I/O. Remove any writes to status registers 0–4 from scripts and
-  applications. `airspy_r820t` checks the entire command before opening
+  applications. When restoring a dump, write only registers 5–31.
+  `airspy_r820t` checks the entire command before opening
   a radio. Si5351C access and byte values are unchanged
-  ([#146](https://github.com/jasonherald/libairspy-rs/issues/146)).
+  ([#146](https://github.com/jasonherald/libairspy-rs/issues/146),
+  [#213](https://github.com/jasonherald/libairspy-rs/issues/213)).
 
 ### Gain control
 
@@ -28,9 +37,12 @@ by crates.io publishes of `libairspy-rs`.
 ### USB discovery and serial selection
 
 - `Device::open()` and `Device::open_serial(0)` now return the first
-  open, configuration or claim error when every candidate fails.
-  `airspy_info` uses `Device::open_available()` for a single pass over
-  the radios. CLI diagnostics include the underlying USB error
+  open, configuration or claim error when every candidate fails. Handle
+  `Error::Usb` for permission or interface failures. An empty scan still
+  returns `Error::NotFound`. The new `Device::open_available()` opens the
+  first radio immediately and claims others as the iterator advances.
+  `airspy_info` uses it for a single pass over the radios. CLI diagnostics
+  include the underlying USB error
   ([#102](https://github.com/jasonherald/libairspy-rs/issues/102)).
 
 - `list_devices()` now omits malformed, zero and duplicate USB serials.
@@ -40,6 +52,22 @@ by crates.io publishes of `libairspy-rs`.
   `Device::open_serial(0)` still opens the first available device.
   `airspy_info -s` opens a nonzero match only once
   ([#135](https://github.com/jasonherald/libairspy-rs/issues/135)).
+
+### Sample conversion and capture
+
+- Packed ADC sample counts now ignore trailing bytes that do not form
+  a complete 32-bit word. Both IQ converters use the stock 47-tap
+  filters and retain bit-for-bit agreement with the reference vectors
+  ([#198](https://github.com/jasonherald/libairspy-rs/pull/198),
+  [#199](https://github.com/jasonherald/libairspy-rs/pull/199)).
+- The capture guide covers bounded waits, dropped samples and shutdown
+  for callbacks, blocking reads, Tokio and smol. Hardware tests now
+  check sustained capture, firmware-specific rates and recovery after
+  a stalled callback
+  ([#195](https://github.com/jasonherald/libairspy-rs/pull/195),
+  [#196](https://github.com/jasonherald/libairspy-rs/pull/196),
+  [#197](https://github.com/jasonherald/libairspy-rs/pull/197),
+  [#201](https://github.com/jasonherald/libairspy-rs/pull/201)).
 
 ## [0.4.2] - 2026-12-22
 
