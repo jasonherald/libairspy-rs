@@ -148,7 +148,7 @@ fn unusable_descriptors_never_turn_into_an_implicit_match() {
         Some("XXXXXXXXXX0000000000000001"),
     ] {
         let unknown = MockCandidate {
-            descriptor: descriptor.map(str::to_owned),
+            descriptor: descriptor.map(super::serial::usb_string),
             ..MockCandidate::default()
         };
         assert!(matches!(
@@ -161,6 +161,29 @@ fn unusable_descriptors_never_turn_into_an_implicit_match() {
         ));
         assert_unclaimed(&[&target, &unknown]);
     }
+}
+
+#[test]
+fn a_trailing_half_code_unit_never_identifies_a_board() {
+    let target = MockCandidate::with_serial(SERIAL);
+    let mut raw = super::serial::usb_string("AIRSPY SN:1234567890ABCDEF");
+    raw.push(0);
+    raw[0] = 55;
+    let invalid = MockCandidate {
+        descriptor: Some(raw),
+        ..MockCandidate::default()
+    };
+    // The invalid response would match SERIAL if the extra byte were lost.
+    assert_eq!(super::list_serials([Ok(&invalid), Ok(&target)]), [SERIAL]);
+    assert!(matches!(
+        Device::open_matching([Ok(&invalid)], Some(SERIAL)),
+        Err(Error::NotFound)
+    ));
+    assert!(matches!(
+        open_candidate([Ok(&target), Ok(&invalid)], Some(SERIAL)),
+        Err(SelectionError::Unidentified)
+    ));
+    assert_unclaimed(&[&target, &invalid]);
 }
 
 #[test]

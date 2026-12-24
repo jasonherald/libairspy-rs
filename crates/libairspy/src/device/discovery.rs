@@ -2,13 +2,15 @@
 //! The scan operates on opened candidates so it can run against
 //! test doubles without accessing the host USB bus.
 
+mod serial;
 mod verified;
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use nusb::MaybeFuture as _;
 
-use super::{AIRSPY_USB_PID, AIRSPY_USB_VID, Device, USB_INTERFACE, parse_serial, serial_filter};
+use super::{AIRSPY_USB_PID, AIRSPY_USB_VID, Device, USB_INTERFACE, serial_filter};
 use crate::error::{Error, Result};
 use crate::transport::{NusbTransport, UsbTransport};
 
@@ -25,18 +27,17 @@ const USB_CONFIGURATION: u8 = 1;
 /// An opened candidate, before any interface is claimed. Listing and
 /// selecting by serial must never configure an unrelated radio.
 trait Candidate {
-    fn serial_descriptor(&self) -> Option<String>;
+    fn serial_descriptor(&self) -> Option<Vec<u8>>;
     fn claim(self) -> Result<Arc<dyn UsbTransport>>;
 
-    // Ordinary enumeration preserves the C library's permissive parser.
     fn serial(&self) -> Option<u64> {
-        parse_serial(&self.serial_descriptor()?)
+        serial::parse(&self.serial_descriptor()?)
     }
 }
 
 /// Enumeration errors apply to the whole scan. Open each matching device
 /// lazily so a failed open only affects that candidate and the scan can
-/// stop as soon as a device is claimed.
+/// stop early for an unfiltered open.
 fn airspy_devices() -> Result<impl Iterator<Item = Result<nusb::Device>>> {
     // Keep even accidental calls in library unit tests off the host USB
     // bus. The ignored integration tests link the regular library.
@@ -60,7 +61,7 @@ fn airspy_devices() -> Result<impl Iterator<Item = Result<nusb::Device>>> {
 /// descriptor read fails or the string is unavailable.
 ///
 /// [`nusb::DeviceInfo::serial_number`]: https://docs.rs/nusb/0.2.7/nusb/struct.DeviceInfo.html#method.serial_number
-fn read_serial_descriptor(device: &nusb::Device) -> Option<String> {
+fn read_serial_descriptor(device: &nusb::Device) -> Option<Vec<u8>> {
     // C only reads when iSerialNumber > 0.
     let index = device.device_descriptor().serial_number_string_index()?;
     // libusb_get_string_descriptor_ascii reads the language-ID table and
@@ -73,13 +74,18 @@ fn read_serial_descriptor(device: &nusb::Device) -> Option<String> {
         .and_then(|mut langs| langs.next())
         .unwrap_or(nusb::descriptors::language_id::US_ENGLISH);
     device
-        .get_string_descriptor(index, language_id, DESCRIPTOR_TIMEOUT)
+        .get_descriptor(
+            serial::STRING_DESCRIPTOR,
+            index.get(),
+            language_id,
+            DESCRIPTOR_TIMEOUT,
+        )
         .wait()
         .ok()
 }
 
 impl Candidate for nusb::Device {
-    fn serial_descriptor(&self) -> Option<String> {
+    fn serial_descriptor(&self) -> Option<Vec<u8>> {
         read_serial_descriptor(self)
     }
 
@@ -102,18 +108,29 @@ impl Candidate for nusb::Device {
     }
 }
 
-/// List the serial numbers of all connected Airspy devices, mirroring
-/// `airspy_list_devices` (devices whose serial cannot be read or
-/// parsed are skipped, as in C).
+/// List unique, nonzero USB serials in discovery order.
+///
+/// Skip devices that cannot be opened or identified and omit every copy
+/// of a duplicate serial. A valid descriptor contains exactly `AIRSPY SN:`
+/// and 16 ASCII hex digits, with either case allowed for the digits.
+/// This best-effort scan does not claim interfaces or verify board IDs.
 pub fn list_devices() -> Result<Vec<u64>> {
     Ok(list_serials(airspy_devices()?))
 }
 
 fn list_serials<C: Candidate>(candidates: impl IntoIterator<Item = Result<C>>) -> Vec<u64> {
-    candidates
-        .into_iter()
-        .filter_map(|candidate| candidate.ok()?.serial())
-        .collect()
+    let mut seen = HashSet::new();
+    let mut duplicates = HashSet::new();
+    let mut serials = Vec::new();
+    for serial in candidates.into_iter().flatten().filter_map(|c| c.serial()) {
+        if seen.insert(serial) {
+            serials.push(serial);
+        } else {
+            duplicates.insert(serial);
+        }
+    }
+    serials.retain(|serial| !duplicates.contains(serial));
+    serials
 }
 
 impl Device {
@@ -130,12 +147,15 @@ impl Device {
         Self::open_matching(airspy_devices()?, None)
     }
 
-    /// Open the Airspy with the given serial number (`airspy_open_sn`).
+    /// Open the Airspy with the given USB serial number (`airspy_open_sn`).
     /// This uses the same rate checks and unpacked default as [`Device::open`].
     ///
-    /// Serial `0` is `SERIAL_NUMBER_UNUSED` in the C library: it opens
-    /// the first device found instead of matching a literal zero
-    /// serial, and this port preserves that contract.
+    /// Zero opens the first available device, as in the C library.
+    /// A nonzero request follows the descriptor rules of [`list_devices`].
+    /// Multiple readable matches return [`Error::AmbiguousSerial`] before
+    /// any claim. A unique match returns its own claim error on failure.
+    /// Use [`Device::open_verified`] to reject unidentified candidates and
+    /// check the board identity as well.
     pub fn open_serial(serial_number: u64) -> Result<Self> {
         Self::open_matching(airspy_devices()?, serial_filter(serial_number))
     }
@@ -144,14 +164,19 @@ impl Device {
         candidates: impl IntoIterator<Item = Result<C>>,
         serial_number: Option<u64>,
     ) -> Result<Self> {
-        // Like airspy_open_device, keep scanning on open or claim failure.
-        for candidate in candidates {
-            let Ok(device) = candidate else { continue };
-            if let Some(wanted) = serial_number
-                && device.serial() != Some(wanted)
-            {
-                continue;
+        let devices = candidates.into_iter().flatten();
+        if let Some(wanted) = serial_number {
+            // Keep the original handle. Reopening by serial after scanning
+            // would allow a hotplug to redirect the claim.
+            let mut matches = devices.filter(|device| device.serial() == Some(wanted));
+            let target = matches.next().ok_or(Error::NotFound)?;
+            if matches.next().is_some() {
+                return Err(Error::AmbiguousSerial { serial: wanted });
             }
+            return target.claim().map(Self::from_transport);
+        }
+        // Like airspy_open_device, keep scanning on open or claim failure.
+        for device in devices {
             if let Ok(handle) = device.claim() {
                 return Ok(Self::from_transport(handle));
             }
@@ -179,7 +204,7 @@ mod tests {
     // reads and claim attempts separately from the transport's USB traffic.
     #[derive(Default)]
     struct MockCandidate {
-        descriptor: Option<String>,
+        descriptor: Option<Vec<u8>>,
         board_serial: Option<u64>,
         missing_rates: bool,
         busy: bool,
@@ -191,7 +216,7 @@ mod tests {
     impl MockCandidate {
         fn with_serial(serial: u64) -> Self {
             Self {
-                descriptor: Some(format!("AIRSPY SN:{serial:016X}")),
+                descriptor: Some(serial::usb_string(&format!("AIRSPY SN:{serial:016X}"))),
                 board_serial: Some(serial),
                 ..Self::default()
             }
@@ -199,7 +224,7 @@ mod tests {
     }
 
     impl Candidate for &MockCandidate {
-        fn serial_descriptor(&self) -> Option<String> {
+        fn serial_descriptor(&self) -> Option<Vec<u8>> {
             self.reads.set(self.reads.get() + 1);
             self.descriptor.clone()
         }
@@ -272,13 +297,23 @@ mod tests {
     }
 
     #[test]
-    fn serial_open_claims_only_the_first_match_and_stops_scanning() {
+    fn serial_open_checks_for_duplicates_before_claiming_the_only_match() {
         let unreadable = MockCandidate::default();
         let other = MockCandidate::with_serial(7);
         let wanted = MockCandidate::with_serial(42);
-        let mut scan = [Ok(&unreadable), Ok(&other), Ok(&wanted), Err(Error::Other)].into_iter();
+        let last = MockCandidate::with_serial(8);
+        let mut scan = [
+            Ok(&unreadable),
+            Ok(&other),
+            Ok(&wanted),
+            Err(Error::Other),
+            Ok(&last),
+        ]
+        .into_iter();
         let device = Device::open_matching(&mut scan, Some(42)).expect("matching radio");
-        assert_eq!(scan.len(), 1);
+        assert_eq!(scan.len(), 0);
+        assert_eq!(last.reads.get(), 1);
+        assert_eq!(last.claims.get(), 0);
         assert_eq!(unreadable.claims.get(), 0);
         assert_eq!(other.claims.get(), 0);
         assert_eq!(wanted.claims.get(), 1);
@@ -315,8 +350,84 @@ mod tests {
             drop(device);
             assert_eq!(first.transport.take_recorded(), []);
         }
-        assert_eq!(next.reads.get(), 0);
+        assert_eq!(next.reads.get(), 1);
         assert_eq!(next.claims.get(), 0);
+    }
+
+    #[test]
+    fn listing_omits_all_copies_of_repeated_serials_in_scan_order() {
+        let first = MockCandidate::with_serial(7);
+        let last = MockCandidate::with_serial(3);
+        let repeated = MockCandidate::with_serial(42);
+        let repeated_again = MockCandidate::with_serial(42);
+        let third = MockCandidate::with_serial(42);
+        let zero = MockCandidate::with_serial(0);
+        let scan = [&first, &repeated, &zero, &repeated_again, &last, &third];
+        assert_eq!(list_serials(scan.map(Ok)), [7, 3]);
+        for candidate in scan {
+            assert_eq!(candidate.reads.get(), 1);
+            assert_eq!(candidate.claims.get(), 0);
+        }
+    }
+
+    #[test]
+    fn malformed_descriptors_never_alias_a_valid_serial() {
+        for text in [
+            "XXXXXXXXXX0000000000000012",
+            "AIRSPY SN:12ZZZZZZZZZZZZZZ",
+            "AIRSPY SN:0000000000000012F",
+            "AIRSPY SN:+000000000000012",
+        ] {
+            let target = MockCandidate::with_serial(0x12);
+            let invalid = MockCandidate {
+                descriptor: Some(serial::usb_string(text)),
+                ..MockCandidate::default()
+            };
+            let scan = [&invalid, &target];
+            assert_eq!(list_serials(scan.map(Ok)), [0x12], "{text:?}");
+            assert!(matches!(
+                Device::open_matching([Ok(&invalid)], Some(0x12)),
+                Err(Error::NotFound)
+            ));
+            let _device = Device::open_matching(scan.map(Ok), Some(0x12)).expect("valid radio");
+            assert_eq!(invalid.claims.get(), 0, "{text:?}");
+            assert_eq!(target.claims.get(), 1);
+        }
+    }
+
+    #[test]
+    fn duplicate_matches_are_never_claimed_even_if_one_is_busy() {
+        let first = MockCandidate {
+            busy: true,
+            ..MockCandidate::with_serial(0xab)
+        };
+        let second = MockCandidate {
+            descriptor: Some(serial::usb_string("AIRSPY SN:00000000000000ab")),
+            ..MockCandidate::with_serial(0xab)
+        };
+        for pair in [[&first, &second], [&second, &first]] {
+            assert!(matches!(
+                Device::open_matching(pair.map(Ok), Some(0xab)),
+                Err(Error::AmbiguousSerial { serial: 0xab })
+            ));
+            assert_eq!(first.claims.get(), 0);
+            assert_eq!(second.claims.get(), 0);
+        }
+    }
+
+    #[test]
+    fn unique_busy_match_returns_its_claim_error() {
+        let busy = MockCandidate {
+            busy: true,
+            ..MockCandidate::with_serial(42)
+        };
+        let other = MockCandidate::with_serial(7);
+        assert!(matches!(
+            Device::open_matching([Ok(&busy), Ok(&other)], Some(42)),
+            Err(Error::Busy)
+        ));
+        assert_eq!(busy.claims.get(), 1);
+        assert_eq!(other.claims.get(), 0);
     }
 
     #[test]

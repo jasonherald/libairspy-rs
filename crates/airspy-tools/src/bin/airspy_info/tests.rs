@@ -107,11 +107,8 @@ fn no_board_and_missing_serial_fail_without_falling_back() {
 }
 
 #[test]
-fn exhaustion_after_a_match_is_successful_and_silent() {
-    let (code, out, err) = capture(
-        Some(0x1234_5678_90ab_cdef),
-        [Ok(Radio::Healthy), Err(Error::NotFound)],
-    );
+fn exact_selection_stops_after_one_successful_open() {
+    let (code, out, err) = capture(Some(0x1234_5678_90ab_cdef), [Ok(Radio::Healthy)]);
     assert_eq!(code, ExitCode::SUCCESS);
     assert_eq!(err, "");
     assert_eq!(
@@ -128,6 +125,25 @@ fn exhaustion_after_a_match_is_successful_and_silent() {
             version_line()
         )
     );
+}
+
+#[test]
+fn explicit_zero_keeps_scanning_until_exhaustion() {
+    let (code, out, err) = capture(
+        Some(0),
+        [Ok(Radio::Healthy), Ok(Radio::Healthy), Err(Error::NotFound)],
+    );
+    assert_eq!(code, ExitCode::SUCCESS);
+    assert_eq!(out.matches("Found AirSpy board").count(), 2);
+    assert_eq!(err, "");
+}
+
+#[test]
+fn duplicate_serial_fails_without_reporting_either_board() {
+    let (code, out, err) = capture(Some(42), [Err(Error::AmbiguousSerial { serial: 42 })]);
+    assert_eq!(code, ExitCode::FAILURE);
+    assert!(!out.contains("Found AirSpy board"));
+    assert!(err.contains("multiple Airspy devices have serial 0x000000000000002A"));
 }
 
 #[test]
@@ -214,7 +230,7 @@ fn a_failed_rate_probe_still_reports_the_identity_and_other_boards() {
 #[test]
 fn a_short_stdout_propagates_at_every_position_in_the_report() {
     let serial = Some(0x1234_5678_90ab_cdef);
-    let replies = [Ok(Radio::Healthy), Err(Error::NotFound)];
+    let replies = [Ok(Radio::Healthy)];
     let (_, complete, _) = capture(serial, replies.clone());
     let header_len = complete
         .find("\nFound AirSpy board")

@@ -115,8 +115,8 @@ mod tests {
         // Exercises the serial string-descriptor path end to end (issue
         // #75, finding #1): a failed descriptor read or parse would
         // silently drop the device from list_devices AND make open_serial
-        // return NotFound. Assert every discovered serial is non-zero and
-        // reopens the device by that serial.
+        // return NotFound. Compare the reopened board's own identity too.
+        // A shared decoder bug could otherwise pass both USB checks.
         let serials = list_devices().expect("list_devices");
         assert!(!serials.is_empty(), "no Airspy enumerated");
         for serial in serials {
@@ -127,6 +127,8 @@ mod tests {
             println!("reopening discovered serial: 0x{serial:016X}");
             let device = Device::open_serial(serial)
                 .expect("open_serial with a serial that discovery just read");
+            let [_, _, high, low] = device.partid_serialno().expect("board identity").serial_no;
+            assert_eq!(serial, (u64::from(high) << 32) | u64::from(low));
             drop(device);
         }
     }

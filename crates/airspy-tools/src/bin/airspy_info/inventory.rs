@@ -130,7 +130,7 @@ fn describe(
 
 pub(super) fn run<D: Board>(
     serial_number: Option<u64>,
-    mut open: impl FnMut(Option<u64>) -> libairspy_rs::Result<D>,
+    open: impl FnMut(Option<u64>) -> libairspy_rs::Result<D>,
     out: &mut impl Write,
     errors: &mut impl Write,
 ) -> io::Result<ExitCode> {
@@ -151,7 +151,7 @@ pub(super) fn run<D: Board>(
         v.major, v.minor, v.revision
     )?;
 
-    let (devices, status) = open_devices(|| open(serial_number), errors)?;
+    let (devices, status) = open_devices(serial_number, open, errors)?;
     report(devices, status, out, |device, board, status, out| {
         describe(device, board, status, out, errors)
     })

@@ -19,7 +19,7 @@ mod test_io;
 pub mod wav;
 
 /// Open a receiver for an ordinary CLI command, using the first available
-/// board only when no serial was supplied. Flash writes use the stricter
+/// board when the serial is absent or zero. Flash writes use the stricter
 /// [`libairspy_rs::Device::open_verified`] instead.
 pub fn open_device(serial: Option<u64>) -> libairspy_rs::Result<libairspy_rs::Device> {
     open_with(

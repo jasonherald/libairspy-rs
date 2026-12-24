@@ -390,10 +390,17 @@ fails, or any board ID, firmware, part ID, serial or rate read fails.
 It continues reporting the other opened boards. Scripts can use stdout
 for the available results and stderr for diagnostics.
 
-Discovery stops normally when the driver reports no further matches
-after a successful open, or when the 32-board limit is reached.
-The driver skips devices it cannot claim, so success only covers the
-boards it opened. As in the C library, `-s 0` leaves the serial unfiltered.
+Without a filter, discovery stops normally after the last available
+board or at the 32-board limit. The driver skips devices it cannot claim,
+so success only covers the boards it opened. As in the C library,
+`-s 0` leaves the serial unfiltered.
+
+A nonzero `-s` selects one radio by USB descriptor. The driver accepts
+the exact prefix `AIRSPY SN:` and 16 ASCII hex digits in either case.
+It skips unreadable, malformed and zero serials. If two boards report
+the requested serial, the command fails before claiming either one.
+Flash and calibration commands have
+[additional identity checks](#selecting-a-radio-for-firmware-or-calibration).
 
 ## Closed output pipes
 

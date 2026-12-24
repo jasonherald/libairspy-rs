@@ -1,7 +1,6 @@
 //! Fail closed when the operation requires one identifiable radio.
 
 use super::{Candidate, Device, Error, airspy_devices};
-use crate::device::SERIAL_EXPECTED_LEN;
 
 /// Why [`Device::open_verified`] could not establish one board's identity.
 #[derive(Debug, thiserror::Error)]
@@ -50,25 +49,14 @@ impl Device {
     /// A failed rate probe does not bypass identity verification or block
     /// maintenance. [`Device::try_samplerates`] reports rate errors directly.
     ///
-    /// Ordinary [`Device::open`] and [`Device::open_serial`] retain their
-    /// first-available behavior.
+    /// [`Device::open_serial`] skips unreadable candidates and checks only
+    /// the USB serial. [`Device::open`] selects the first available radio.
     pub fn open_verified(requested: Option<u64>) -> Result<(Self, u64), SelectionError> {
         if requested == Some(0) {
             return Err(SelectionError::ZeroSerial);
         }
         open_candidate(airspy_devices()?, requested)
     }
-}
-
-// STR_PREFIX_SERIAL_AIRSPY_SIZE and SERIAL_AIRSPY_EXPECTED_SIZE in
-// airspy.c. Require the complete descriptor here, without strtoull's
-// truncation, sign handling or acceptance of a partial hex number.
-fn descriptor_serial(descriptor: &str) -> Option<u64> {
-    let digits = descriptor.strip_prefix("AIRSPY SN:")?;
-    if descriptor.len() != SERIAL_EXPECTED_LEN || !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return None;
-    }
-    u64::from_str_radix(digits, 16).ok().filter(|&n| n != 0)
 }
 
 fn select<C: Candidate>(
@@ -78,11 +66,7 @@ fn select<C: Candidate>(
     let mut selected = None;
     for candidate in candidates {
         let candidate = candidate?;
-        let serial = candidate
-            .serial_descriptor()
-            .as_deref()
-            .and_then(descriptor_serial)
-            .ok_or(SelectionError::Unidentified)?;
+        let serial = candidate.serial().ok_or(SelectionError::Unidentified)?;
         if requested.is_some_and(|wanted| wanted != serial) {
             continue;
         }
