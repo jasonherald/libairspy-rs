@@ -1,6 +1,6 @@
 name: Security Audit
 
-on:
+'on':
   push:
     branches: [main]
   pull_request:
@@ -10,29 +10,123 @@ on:
     - cron: '0 6 * * 1'
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  # A push to main must not interrupt the weekly issue report.
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: true
 
-permissions:
-  contents: read
-  issues: write
-  checks: write
+permissions: {}
 
 jobs:
   audit:
     name: Dependency Audit
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    env:
-      # Build cargo-audit with current stable independently of the
-      # development pin. The audit still checks our Cargo.lock.
-      RUSTUP_TOOLCHAIN: stable
+    permissions:
+      contents: read
+    outputs:
+      advisories: ${{ steps.scan.outputs.advisories }}
     steps:
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6.0.2
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@631a55b12751854ce901bb631d5902ceb48146f7 # stable
-      # Keep weekly advisory issue reporting until the migration in #206.
-      - uses: rustsec/audit-check@858dc40f52ca2b8570b7a997c1c4e35c6fc9a432 # Node 24 (rustsec/audit-check#48)
-        with:
-          token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Test audit policy and weekly reporting
+        shell: bash
+        run: |
+          yq -r '@json' .github/workflows/audit.yml > "$RUNNER_TEMP/workflow.json"
+          python3 -B scripts/test_audit.py
+      - name: Verify RustSec release and audit Cargo.lock
+        id: scan
+        shell: bash
+        run: |
+          dir=$(mktemp -d "$RUNNER_TEMP/audit.XXXXXXXX")
+          version=0.23.0
+          archive="cargo-audit-x86_64-unknown-linux-gnu-v$version"
+          base="https://github.com/rustsec/rustsec/releases/download"
+          digest=b77993532b253fcbf550996d7716465ec3d734d4e74e7f87bfb65a19add0fb59
+          curl -fsSL --proto '=https' --retry 3 -o "$dir/audit.tgz" \
+            "$base/cargo-audit/v$version/$archive.tgz"
+          echo "$digest  $dir/audit.tgz" | sha256sum --check -
+          tar -xOzf "$dir/audit.tgz" "$archive/cargo-audit" > "$dir/cargo-audit"
+          chmod 700 "$dir/cargo-audit"
+          test -f "$dir/cargo-audit"
+          test ! -L "$dir/cargo-audit"
+          test -x "$dir/cargo-audit"
+          "$dir/cargo-audit" audit --version
+          status=0
+          "$dir/cargo-audit" audit --json --file Cargo.lock > "$dir/result.json" || status=$?
+          python3 -I scripts/audit.py "$status" < "$dir/result.json"
+
+  report:
+    name: Weekly advisory issues
+    needs: audit
+    if: >-
+      github.event_name == 'schedule' && github.ref == 'refs/heads/main' &&
+      needs.audit.outputs.advisories != '{}'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      issues: write
+    # No checkout or third-party actions in the job with write access.
+    steps:
+      - name: Report new RustSec advisories
+        env:
+          ADVISORIES: ${{ needs.audit.outputs.advisories }}
+          GH_TOKEN: ${{ github.token }}
+        shell: python3 -I {0}
+        run: |
+          import json
+          import os
+          import re
+          import subprocess
+
+          if (
+              os.environ["GITHUB_EVENT_NAME"] != "schedule"
+              or os.environ["GITHUB_REF"] != "refs/heads/main"
+          ):
+              raise SystemExit("Only the scheduled main run may publish")
+
+          # Treat all scanner output as data. Validate the entire batch before
+          # the first request and construct only title/body fields locally.
+          issues = json.loads(os.environ["ADVISORIES"])
+          advisory = re.compile(r"\bRUSTSEC-[0-9]{4}-[0-9]{4}\b")
+          affected = re.compile(
+              r"(vulnerability|notice|unsound|unmaintained|informational) in "
+              r"[a-zA-Z0-9_-]{1,64} [0-9]+\.[0-9]+\.[0-9]+"
+              r"(?:-[a-zA-Z0-9.-]+)?(?:\+[a-zA-Z0-9.-]+)?"
+          )
+          for key, entries in issues.items():
+              if not advisory.fullmatch(key) or not isinstance(entries, list) or not entries:
+                  raise ValueError("Invalid advisory")
+              if not all(len(entry) <= 200 and affected.fullmatch(entry) for entry in entries):
+                  raise ValueError("Invalid package details")
+
+          # The issues endpoint includes PRs. An arbitrary public title must
+          # not silence a report. Include closed reports by the owner or bot.
+          endpoint = f"repos/{os.environ['GITHUB_REPOSITORY']}/issues"
+          titles = subprocess.check_output([
+              "gh", "api", "--paginate", f"{endpoint}?state=all&per_page=100",
+              "--jq", '.[] | [.user.login, .author_association, .title] | @json',
+          ], text=True)
+          existing = set()
+          for line in titles.split("\n"):
+              if not line:
+                  continue
+              user, association, title = json.loads(line)
+              if user == "github-actions[bot]" or association == "OWNER":
+                  existing.update(advisory.findall(title.upper()))
+          # Stop before writing if the scan would create a flood of issues.
+          if len(issues.keys() - existing) > 10:
+              raise SystemExit("More than 10 new advisories. Review the audit log.")
+          for key, entries in issues.items():
+              if key in existing:
+                  print(f"Already reported {key}")
+                  continue
+              title = f"{key}: {entries[0]}"
+              body = f"Cargo.lock — https://rustsec.org/advisories/{key}.html\n"
+              body += "".join(f"\n- `{entry}`" for entry in entries)
+              subprocess.run(
+                  ["gh", "api", endpoint, "--method", "POST", "--input", "-", "--silent"],
+                  input=json.dumps({"title": title, "body": body}),
+                  text=True, check=True,
+              )
+              print(f"Reported {key}")
