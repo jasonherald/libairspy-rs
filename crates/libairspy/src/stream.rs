@@ -1720,11 +1720,16 @@ mod tests {
         use nusb::transfer::TransferError;
 
         let transport = MockTransport::default();
+        // Leave the last initial request at the head. The next completion
+        // wraps back to the first buffer resubmitted during startup.
+        let last = TRANSFER_COUNT - 1;
+        transport.script_initial(vec![BulkRead::Fill(0x11); last]);
         transport.script_bulk(vec![
             BulkRead::Timeout,
             BulkRead::Fill(0xAB),
             BulkRead::Timeout,
             BulkRead::Short(0),
+            BulkRead::Short(7),
             BulkRead::Fail(TransferError::Fault),
             BulkRead::Fail(TransferError::Disconnected),
         ]);
@@ -1734,9 +1739,18 @@ mod tests {
         run_reader(&transport, &shared, BUFFER_SIZE, ready);
         startup.recv().expect("startup").expect("ready");
         assert!(!shared.running());
-        assert_eq!(transport.bulk_calls.lock().expect("mock lock").len(), 6);
-        // Only the full, short and transiently faulted buffers returned.
-        assert_eq!(transport.resubmissions.load(Ordering::SeqCst), 3);
+        let calls = transport.bulk_calls.lock().expect("mock lock");
+        let slots: Vec<_> = calls.iter().map(|call| call.slot).collect();
+        // Both timeouts leave the same allocation at the head. Only the
+        // full, short and transiently faulted reads get resubmitted.
+        assert_eq!(slots, [last, last, 0, 0, 1, 2, 3]);
+        assert_eq!(transport.submitted.load(Ordering::SeqCst), TRANSFER_COUNT);
+        assert_eq!(transport.resubmissions.load(Ordering::SeqCst), last + 4);
+        assert_eq!(
+            transport.cancelled.load(Ordering::SeqCst),
+            TRANSFER_COUNT - 1
+        );
+        assert_eq!(transport.drained.load(Ordering::SeqCst), TRANSFER_COUNT - 1);
     }
 
     #[test]

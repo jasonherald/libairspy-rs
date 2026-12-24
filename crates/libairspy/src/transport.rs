@@ -15,6 +15,7 @@
 //!
 //! [`nusb::Endpoint`]: https://docs.rs/nusb/0.2.7/nusb/struct.Endpoint.html
 
+use core::borrow::Borrow;
 use core::time::Duration;
 
 use nusb::MaybeFuture as _;
@@ -217,14 +218,19 @@ impl UsbTransport for NusbTransport {
 /// Shared lifecycle for the nusb endpoint and the scripted transfer pool.
 /// A timeout leaves every submitted transfer in flight.
 trait BulkEndpoint {
+    /// The reader can inspect a completion but must return it intact.
+    type Completed: Borrow<Completion>;
+
     fn submit_initial(&mut self, buffer_size: usize) -> Result<()>;
     fn pending(&self) -> usize;
     fn cancel_all(&mut self);
-    fn wait(&mut self, timeout: Duration) -> Option<Completion>;
-    fn resubmit(&mut self, buffer: Buffer);
+    fn wait(&mut self, timeout: Duration) -> Option<Self::Completed>;
+    fn resubmit(&mut self, completion: Self::Completed);
 }
 
 impl BulkEndpoint for nusb::Endpoint<Bulk, In> {
+    type Completed = Completion;
+
     fn submit_initial(&mut self, buffer_size: usize) -> Result<()> {
         // nusb checks packet alignment by dividing by the descriptor's
         // packet size. Reject a malformed zero size before that operation.
@@ -245,8 +251,8 @@ impl BulkEndpoint for nusb::Endpoint<Bulk, In> {
         self.wait_next_complete(timeout)
     }
 
-    fn resubmit(&mut self, buffer: Buffer) {
-        self.submit(buffer);
+    fn resubmit(&mut self, completion: Completion) {
+        self.submit(completion.buffer);
     }
 }
 
@@ -341,15 +347,20 @@ fn prime_pool(ep: &mut impl BulkEndpoint, buffer_size: usize) -> Result<Vec<Comp
     }
     let mut early = Vec::new();
     for _ in 0..TRANSFER_COUNT {
-        let Some(mut completion) = ep.wait(Duration::ZERO) else {
+        let Some(completion) = ep.wait(Duration::ZERO) else {
             break;
         };
-        completion.status?;
+        let data = completion.borrow();
+        data.status?;
         // nusb caches a single transfer object. Reuse it before the next
         // poll, retaining only a startup snapshot until the batch passes.
-        let snapshot = Buffer::from(&completion.buffer[..]);
-        ep.resubmit(std::mem::replace(&mut completion.buffer, snapshot));
-        early.push(completion);
+        let snapshot = Completion {
+            buffer: Buffer::from(&data.buffer[..]),
+            actual_len: data.actual_len,
+            status: data.status,
+        };
+        ep.resubmit(completion);
+        early.push(snapshot);
     }
     Ok(early)
 }
@@ -403,7 +414,8 @@ fn read_transfers(
     }
     while shared.running() {
         let completion = ep.wait(EVENT_TIMEOUT);
-        if !shared.running() || !run.handle(completion.as_ref(), shared, buffer_size) {
+        let data = completion.as_ref().map(Borrow::borrow);
+        if !shared.running() || !run.handle(data, shared, buffer_size) {
             break;
         }
         // A stop can arrive during the retry backoff. A wait timeout
@@ -411,7 +423,7 @@ fn read_transfers(
         if let Some(c) = completion
             && shared.running()
         {
-            ep.resubmit(c.buffer);
+            ep.resubmit(c);
         }
     }
     if run.total > 0 {
@@ -446,6 +458,7 @@ pub(crate) mod mock {
     use crate::stream::{StreamShared, TRANSFER_COUNT};
     use nusb::transfer::{Buffer, Completion, TransferError};
     use std::collections::VecDeque;
+    use std::rc::{Rc, Weak};
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{Mutex, mpsc};
     use std::time::Duration;
@@ -532,6 +545,8 @@ pub(crate) mod mock {
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub(crate) struct BulkCall {
         pub(crate) endpoint: u8,
+        /// Position in the original submission batch, retained across retries.
+        pub(crate) slot: usize,
         pub(crate) buf_len: usize,
         pub(crate) timeout: Duration,
     }
@@ -627,7 +642,7 @@ pub(crate) mod mock {
         pub(crate) submitted: AtomicUsize,
         pub(crate) cancelled: AtomicUsize,
         pub(crate) drained: AtomicUsize,
-        pub(crate) timeout_on_drain: AtomicBool,
+        drain: Mutex<VecDeque<BulkRead>>,
         unexpected_read: AtomicBool,
         pub(crate) resubmissions: AtomicUsize,
     }
@@ -685,6 +700,12 @@ pub(crate) mod mock {
             *self.initial.lock().expect("mock lock") = reads.into();
         }
 
+        /// Completions that race the next cancellation. Remaining pending
+        /// transfers return Cancelled once the script is exhausted.
+        pub(crate) fn script_drain(&self, reads: Vec<BulkRead>) {
+            *self.drain.lock().expect("mock lock") = reads.into();
+        }
+
         /// Queue outcomes in order. End with a terminal event or
         /// `WaitForStop`. Reading past the script is a test failure.
         pub(crate) fn script_bulk(&self, reads: Vec<BulkRead>) {
@@ -733,25 +754,45 @@ pub(crate) mod mock {
         }
     }
 
+    struct BufferSlot {
+        index: usize,
+        requested_len: usize,
+    }
+
     /// Return buffers in submission order, as nusb does.
     struct ScriptedEndpoint<'a> {
         transport: &'a MockTransport,
         endpoint: u8,
         shared: &'a StreamShared,
-        buffers: VecDeque<Buffer>,
+        buffers: VecDeque<(BufferSlot, Rc<Completion>)>,
+        // A weak reference reserves the identity even if the reader drops
+        // the completion and the allocator reuses the buffer's address.
+        completed: Option<(BufferSlot, Weak<Completion>)>,
         pacing_start: Option<std::time::Instant>,
-        cancelling: bool,
+        drain: Option<VecDeque<BulkRead>>,
     }
 
-    impl ScriptedEndpoint<'_> {
-        fn next_outcome(&self, timeout: Duration) -> Option<BulkRead> {
-            if self.cancelling {
+    impl<'a> ScriptedEndpoint<'a> {
+        fn new(transport: &'a MockTransport, endpoint: u8, shared: &'a StreamShared) -> Self {
+            Self {
+                transport,
+                endpoint,
+                shared,
+                buffers: VecDeque::new(),
+                completed: None,
+                pacing_start: None,
+                drain: None,
+            }
+        }
+
+        fn next_outcome(&mut self, timeout: Duration) -> Option<BulkRead> {
+            if let Some(drain) = &mut self.drain {
                 Pause::wait(&self.transport.drain_pause);
-                if self.transport.timeout_on_drain.load(Ordering::SeqCst) {
-                    return None;
-                }
-                self.transport.drained.fetch_add(1, Ordering::SeqCst);
-                return Some(BulkRead::Fail(TransferError::Cancelled));
+                return Some(
+                    drain
+                        .pop_front()
+                        .unwrap_or(BulkRead::Fail(TransferError::Cancelled)),
+                );
             }
 
             // nusb caches only one completed transfer for reuse.
@@ -768,23 +809,41 @@ pub(crate) mod mock {
             }
         }
 
+        fn wait_until(&mut self, offset: Duration) {
+            // Absolute deadlines avoid accumulating timer overshoot.
+            let start = self
+                .pacing_start
+                .get_or_insert_with(std::time::Instant::now);
+            std::thread::sleep(offset.saturating_sub(start.elapsed()));
+        }
+
+        fn record_completion(&mut self, slot: BufferSlot, completion: &Rc<Completion>) {
+            if self.drain.is_some() {
+                self.transport.drained.fetch_add(1, Ordering::SeqCst);
+            } else {
+                assert!(
+                    self.completed.is_none(),
+                    "previous buffer was never returned"
+                );
+                self.completed = Some((slot, Rc::downgrade(completion)));
+            }
+        }
+
         fn next_read(&self, timeout: Duration) -> Option<BulkRead> {
             let Some(next) = self.transport.bulk.lock().expect("mock lock").pop_front() else {
                 self.transport.unexpected_read.store(true, Ordering::SeqCst);
                 self.shared.streaming.store(false, Ordering::SeqCst);
                 return None;
             };
+            let (slot, completion) = self.buffers.front().expect("pending transfer");
             self.transport
                 .bulk_calls
                 .lock()
                 .expect("mock lock")
                 .push(BulkCall {
                     endpoint: self.endpoint,
-                    buf_len: self
-                        .buffers
-                        .front()
-                        .expect("pending transfer")
-                        .requested_len(),
+                    slot: slot.index,
+                    buf_len: completion.buffer.requested_len(),
                     timeout,
                 });
             Some(next)
@@ -792,13 +851,25 @@ pub(crate) mod mock {
     }
 
     impl BulkEndpoint for ScriptedEndpoint<'_> {
+        type Completed = Rc<Completion>;
+
         fn submit_initial(&mut self, buffer_size: usize) -> Result<()> {
+            assert!(self.drain.is_none(), "submission after cancellation");
             let mut reject = self.transport.reject_submission.lock().expect("mock lock");
             if let Some((_, err)) = reject.take_if(|(index, _)| *index == self.pending()) {
                 return Err(err);
             }
+            let completion = Rc::new(Completion {
+                buffer: Buffer::new(buffer_size),
+                actual_len: 0,
+                status: Ok(()),
+            });
+            let slot = BufferSlot {
+                index: self.pending(),
+                requested_len: buffer_size,
+            };
             self.transport.submitted.fetch_add(1, Ordering::SeqCst);
-            self.buffers.push_back(Buffer::new(buffer_size));
+            self.buffers.push_back((slot, completion));
             Ok(())
         }
 
@@ -807,36 +878,34 @@ pub(crate) mod mock {
         }
 
         fn cancel_all(&mut self) {
+            assert!(self.drain.is_none(), "cancelled twice");
             self.transport
                 .cancelled
                 .fetch_add(self.pending(), Ordering::SeqCst);
-            self.cancelling = true;
+            // A timed-out drain must leave no scripted responses for a restart.
+            self.drain = Some(std::mem::take(
+                &mut *self.transport.drain.lock().expect("mock lock"),
+            ));
         }
 
-        fn wait(&mut self, timeout: Duration) -> Option<Completion> {
+        fn wait(&mut self, timeout: Duration) -> Option<Self::Completed> {
             let next = self.next_outcome(timeout)?;
-            let mut buffer = self.buffers.pop_front().expect("pending transfer");
+            let (slot, mut completion) = self.buffers.pop_front().expect("pending transfer");
+            let data = Rc::get_mut(&mut completion).expect("endpoint owns the transfer");
+            let buffer = &mut data.buffer;
             buffer.clear();
-            let status = match next {
+            data.status = match next {
                 BulkRead::Fill(byte) => {
                     buffer.extend_fill(buffer.requested_len(), byte);
                     Ok(())
                 }
                 BulkRead::Paced(offset) => {
-                    // Absolute deadlines avoid accumulating timer overshoot.
-                    let start = self
-                        .pacing_start
-                        .get_or_insert_with(std::time::Instant::now);
-                    std::thread::sleep(offset.saturating_sub(start.elapsed()));
+                    self.wait_until(offset);
                     buffer.extend_fill(buffer.requested_len(), 0);
                     Ok(())
                 }
                 BulkRead::Gated(ready) => {
-                    let (release, resume) = mpsc::channel();
-                    ready.send(release).expect("test waiting for reader");
-                    resume
-                        .recv_timeout(Duration::from_secs(5))
-                        .expect("release reader");
+                    wait_for_release(&ready);
                     buffer.extend_fill(buffer.requested_len(), 0);
                     Ok(())
                 }
@@ -851,28 +920,45 @@ pub(crate) mod mock {
                     Err(err)
                 }
                 BulkRead::Timeout => {
-                    self.buffers.push_front(buffer);
+                    self.buffers.push_front((slot, completion));
                     return None;
                 }
                 BulkRead::WaitForStop => {
-                    self.buffers.push_front(buffer);
+                    self.buffers.push_front((slot, completion));
                     while !timeout.is_zero() && self.shared.running() {
                         std::thread::sleep(Duration::from_millis(5));
                     }
                     return None;
                 }
             };
-            Some(Completion {
-                actual_len: buffer.len(),
-                buffer,
-                status,
-            })
+            data.actual_len = buffer.len();
+            self.record_completion(slot, &completion);
+            Some(completion)
         }
 
-        fn resubmit(&mut self, buffer: Buffer) {
+        fn resubmit(&mut self, completion: Self::Completed) {
+            assert!(self.drain.is_none(), "resubmission after cancellation");
+            let (slot, original) = self
+                .completed
+                .take()
+                .expect("resubmission without completion");
+            assert!(
+                Weak::ptr_eq(&original, &Rc::downgrade(&completion)),
+                "replaced completion in slot {}",
+                slot.index
+            );
+            assert_eq!(completion.buffer.requested_len(), slot.requested_len);
             self.transport.resubmissions.fetch_add(1, Ordering::SeqCst);
-            self.buffers.push_back(buffer);
+            self.buffers.push_back((slot, completion));
         }
+    }
+
+    fn wait_for_release(ready: &mpsc::Sender<mpsc::Sender<()>>) {
+        let (release, resume) = mpsc::channel();
+        ready.send(release).expect("test waiting for reader");
+        resume
+            .recv_timeout(Duration::from_secs(5))
+            .expect("release reader");
     }
 
     impl UsbTransport for MockTransport {
@@ -963,14 +1049,7 @@ pub(crate) mod mock {
             if self.wait_for_consumer.swap(false, Ordering::SeqCst) {
                 shared.queue.wait_for_idle_consumer();
             }
-            let mut ep = ScriptedEndpoint {
-                transport: self,
-                endpoint,
-                shared,
-                buffers: VecDeque::new(),
-                pacing_start: None,
-                cancelling: false,
-            };
+            let mut ep = ScriptedEndpoint::new(self, endpoint, shared);
             run_bulk_pool(&mut ep, shared, buffer_size, startup)
         }
 
@@ -987,6 +1066,29 @@ pub(crate) mod mock {
                 );
             }
             Ok(())
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use crate::stream::{BULK_ENDPOINT, SampleQueue};
+
+        #[test]
+        #[should_panic(expected = "replaced completion in slot 0")]
+        fn rejects_replacement_even_at_the_same_buffer_address() {
+            let transport = MockTransport::default();
+            let shared = StreamShared::new(SampleQueue::with_pool(1, 1, 512));
+            let mut ep = ScriptedEndpoint::new(&transport, BULK_ENDPOINT, &shared);
+            for _ in 0..TRANSFER_COUNT {
+                ep.submit_initial(512).expect("initial transfer");
+            }
+            transport.script_initial(vec![BulkRead::Fill(1)]);
+            let original = ep.wait(Duration::ZERO).expect("completion");
+            // Give the replacement the exact same storage and length without
+            // depending on whether the system allocator recycles an address.
+            let data = Rc::try_unwrap(original).expect("sole owner");
+            ep.resubmit(Rc::new(data));
         }
     }
 }
