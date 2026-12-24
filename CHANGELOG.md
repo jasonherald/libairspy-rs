@@ -9,7 +9,7 @@ by crates.io publishes of `libairspy-rs`.
 
 ## [Unreleased]
 
-### Changed
+### USB serial selection
 
 - `list_devices()` now omits malformed, zero and duplicate USB serials.
   Nonzero `Device::open_serial` requests check for duplicate matches
