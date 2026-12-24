@@ -4,7 +4,6 @@ import io
 import json
 import os
 import runpy
-import subprocess
 import tempfile
 import unittest
 from contextlib import redirect_stdout
@@ -14,7 +13,20 @@ from unittest.mock import patch
 import audit
 
 ID = "RUSTSEC-2026-0543"
-REAL_RUN = subprocess.run
+
+
+def load_workflow():
+    # Actions converts the workflow with the runner's yq. Local discovery
+    # can use PyYAML directly without starting a subprocess.
+    if os.environ.get("RUNNER_TEMP"):
+        path = Path(os.environ["RUNNER_TEMP"]) / "workflow.json"
+        return json.loads(path.read_text(encoding="utf-8"))
+    import yaml
+
+    return yaml.safe_load(Path(".github/workflows/audit.yml").read_bytes())
+
+
+WORKFLOW = load_workflow()
 
 
 def finding(version="0.4.45"):
@@ -30,7 +42,7 @@ def result(vulnerabilities=None, **warnings):
         "vulnerabilities": {"found": bool(items), "count": len(items), "list": items},
         "warnings": warnings,
     }
-    return subprocess.CompletedProcess("cargo", int(bool(items)), json.dumps(report))
+    return int(bool(items)), io.StringIO(json.dumps(report))
 
 
 class AuditTests(unittest.TestCase):
@@ -45,16 +57,13 @@ class AuditTests(unittest.TestCase):
                     "GITHUB_REPOSITORY": "owner/project",
                     "GITHUB_EVENT_NAME": "schedule",
                     "GITHUB_OUTPUT": str(self.output),
-                    "RUNNER_TEMP": directory,
                 },
                 clear=True,
             )
         )
-        self.run_command = self.enterContext(patch("audit.subprocess.run"))
 
     def weekly(self, response):
-        self.run_command.return_value = response
-        audit.scan()
+        audit.scan(*response)
         (line,) = self.output.read_text(encoding="utf-8").splitlines()
         name, _, value = line.partition("=")
         self.assertEqual(name, "advisories")
@@ -68,50 +77,27 @@ class AuditTests(unittest.TestCase):
         for event in ("push", "pull_request"):
             with self.subTest(event=event):
                 os.environ["GITHUB_EVENT_NAME"] = event
-                self.run_command.return_value = result(unmaintained=[finding()])
-                audit.scan()
+                audit.scan(*result(unmaintained=[finding()]))
                 self.assertIn(
                     "::warning file=Cargo.lock::unmaintained", self.log.getvalue()
                 )
-                self.run_command.return_value = result([finding()])
                 with self.assertRaises(SystemExit) as error:
-                    audit.scan()
+                    audit.scan(*result([finding()]))
                 self.assertEqual(error.exception.code, 1)
                 self.assertIn(
                     "::error file=Cargo.lock::vulnerability", self.log.getvalue()
                 )
                 self.assertFalse(self.output.exists())
 
-    def test_scan_checks_workspace_lockfile(self):
-        self.run_command.return_value = result()
-        audit.scan()
-        self.assertEqual(
-            self.run_command.call_args.args[0],
-            [
-                str(self.output.parent / "cargo-audit"),
-                "audit",
-                "--json",
-                "--file",
-                "Cargo.lock",
-            ],
-        )
-
     def test_scan_errors_cannot_pass_as_weekly_findings(self):
-        error = result([finding()])
-        error.returncode = 2
-        self.run_command.return_value = error
-        with self.assertRaises(subprocess.CalledProcessError):
-            audit.scan()
         for response in (
-            subprocess.CompletedProcess("cargo", 0, ""),
-            result(),
-            result([finding()]),
+            (2, result([finding()])[1]),
+            (1, io.StringIO("")),
+            (1, result()[1]),
+            (0, result([finding()])[1]),
         ):
-            with self.subTest(response=response):
-                response.returncode = 1 - response.returncode
-                self.run_command.return_value = response
-                with self.assertRaises(ValueError):
-                    audit.scan()
+            with self.subTest(response=response), self.assertRaises(ValueError):
+                audit.scan(*response)
         self.assertFalse(self.output.exists())
 
     def test_yanked_packages_warn_without_an_issue(self):
@@ -141,10 +127,8 @@ class ReporterTests(unittest.TestCase):
         # Test the exact inline step. Only the read-only job checks out code.
         directory = cls.enterClassContext(tempfile.TemporaryDirectory())
         cls.reporter = Path(directory) / "report.py"
-        cls.reporter.write_bytes(
-            subprocess.check_output(
-                ["yq", "-r", ".jobs.report.steps[0].run", ".github/workflows/audit.yml"]
-            )
+        cls.reporter.write_text(
+            WORKFLOW["jobs"]["report"]["steps"][0]["run"], encoding="utf-8"
         )
 
     def setUp(self):
@@ -190,29 +174,33 @@ class ReporterTests(unittest.TestCase):
         self.assertIn(f"https://rustsec.org/advisories/{ID}.html", issue["body"])
 
     def test_suppresses_existing_titles_across_all_pages(self):
-        self.lookup.return_value = "Other issue\nFix rustsec-2026-0543 (#27)\n"
+        self.lookup.return_value = (
+            json.dumps(["github-actions[bot]", "NONE", f"{ID}: title"]) + "\n"
+        )
         runpy.run_path(str(self.reporter))
         command = self.lookup.call_args.args[0]
-        self.assertIn("--paginate", command)
-        self.assertIn("repos/owner/project/issues?state=all&per_page=100", command)
+        self.assertEqual(
+            command,
+            [
+                "gh",
+                "api",
+                "--paginate",
+                "repos/owner/project/issues?state=all&per_page=100",
+                "--jq",
+                ".[] | [.user.login, .author_association, .title] | @json",
+            ],
+        )
         self.create.assert_not_called()
 
     def test_only_trusted_titles_can_suppress_a_report(self):
+        title = "Fix rustsec-2026-0543 (#27)"
+        self.lookup.return_value = json.dumps(["public", "NONE", title])
         runpy.run_path(str(self.reporter))
-        query = self.lookup.call_args.args[0][-1]
-        titles = [
-            {"user": {"login": "github-actions[bot]"}, "title": "bot"},
-            {"author_association": "OWNER", "title": "owner"},
-            {"author_association": "NONE", "title": "public"},
-        ]
-        result = REAL_RUN(
-            ["jq", "-r", query],
-            check=True,
-            text=True,
-            input=json.dumps(titles),
-            capture_output=True,
-        )
-        self.assertEqual(result.stdout.splitlines(), ["bot", "owner"])
+        self.create.assert_called_once()
+        self.create.reset_mock()
+        self.lookup.return_value = json.dumps(["owner", "OWNER", title])
+        runpy.run_path(str(self.reporter))
+        self.create.assert_not_called()
 
     def test_stop_before_creating_an_unexpected_batch(self):
         os.environ["ADVISORIES"] = json.dumps(
@@ -250,15 +238,62 @@ class ReporterTests(unittest.TestCase):
         self.create.assert_not_called()
 
     def test_github_errors_fail_reporting(self):
-        error = subprocess.CalledProcessError(1, "gh")
+        error = RuntimeError(1, "gh")
         self.lookup.side_effect = error
-        with self.assertRaises(subprocess.CalledProcessError):
+        with self.assertRaises(RuntimeError):
             runpy.run_path(str(self.reporter))
         self.create.assert_not_called()
         self.lookup.side_effect = None
         self.create.side_effect = error
-        with self.assertRaises(subprocess.CalledProcessError):
+        with self.assertRaises(RuntimeError):
             runpy.run_path(str(self.reporter))
+
+
+class WorkflowTests(unittest.TestCase):
+    def test_permissions_and_scheduled_job(self):
+        self.assertEqual(WORKFLOW["permissions"], {})
+        jobs = WORKFLOW["jobs"]
+        self.assertEqual(set(jobs), {"audit", "report"})
+        self.assertEqual(jobs["audit"]["permissions"], {"contents": "read"})
+        self.assertNotIn("token", json.dumps(jobs["audit"]).lower())
+        writer = jobs["report"]
+        self.assertEqual(writer["permissions"], {"issues": "write"})
+        self.assertEqual(writer["needs"], "audit")
+        self.assertTrue(
+            writer["if"].startswith(
+                "github.event_name == 'schedule' && github.ref == 'refs/heads/main' &&"
+            )
+        )
+        (step,) = writer["steps"]
+        self.assertNotIn("uses", step)
+        self.assertNotIn("${{", step["run"])
+        self.assertEqual(step["shell"], "python3 -I {0}")
+
+    def test_trigger_and_concurrency_isolation(self):
+        self.assertEqual(
+            WORKFLOW["on"],
+            {
+                "push": {"branches": ["main"]},
+                "pull_request": {"branches": ["main"]},
+                "schedule": [{"cron": "0 6 * * 1"}],
+            },
+        )
+        group = WORKFLOW["concurrency"]["group"]
+        self.assertIn("${{ github.event_name }}", group)
+        self.assertIn("${{ github.ref }}", group)
+
+    def test_verify_before_extracting_and_running_the_scanner(self):
+        job = WORKFLOW["jobs"]["audit"]
+        self.assertEqual(job["name"], "Dependency Audit")
+        (scan,) = (step for step in job["steps"] if step.get("id") == "scan")
+        self.assertEqual(scan["shell"], "bash")
+        script = scan["run"]
+        self.assertRegex(script, r"digest=[a-f0-9]{64}\n")
+        self.assertLess(script.index("sha256sum --check -"), script.index("tar -x"))
+        self.assertLess(
+            script.index("tar -x"), script.index('"$dir/cargo-audit" audit')
+        )
+        self.assertIn('"$dir/cargo-audit" audit --json --file Cargo.lock', script)
 
 
 if __name__ == "__main__":

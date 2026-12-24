@@ -3,23 +3,15 @@
 import json
 import os
 import re
-import subprocess
 import sys
 from pathlib import Path
 
 
-def audit():
-    scanner = Path(os.environ["RUNNER_TEMP"]) / "cargo-audit"
-    result = subprocess.run(
-        [str(scanner), "audit", "--json", "--file", "Cargo.lock"],
-        stdout=subprocess.PIPE,
-        text=True,
-        check=False,
-    )
+def audit(status, stream):
     # cargo-audit 0.23 returns 1 with a report for vulnerabilities, 2 on error.
-    if result.returncode not in (0, 1):
-        result.check_returncode()
-    report = json.loads(result.stdout)
+    if status not in (0, 1):
+        raise ValueError(f"cargo-audit failed with exit status {status}")
+    report = json.load(stream)
     vulnerabilities = report["vulnerabilities"]
     findings = vulnerabilities["list"]
     warnings = report["warnings"]
@@ -27,7 +19,7 @@ def audit():
         not isinstance(findings, list)
         or vulnerabilities["count"] != len(findings)
         or vulnerabilities["found"] is not bool(findings)
-        or result.returncode != int(bool(findings))
+        or status != int(bool(findings))
         or not all(isinstance(group, list) for group in warnings.values())
     ):
         raise ValueError("Inconsistent cargo-audit results")
@@ -53,8 +45,8 @@ def record(issues, finding, kind, level):
     print(f"::{level} file=Cargo.lock::{safe}")
 
 
-def scan():
-    vulnerabilities, warnings = audit()
+def scan(status, stream):
+    vulnerabilities, warnings = audit(status, stream)
     weekly = os.environ["GITHUB_EVENT_NAME"] == "schedule"
     issues = {}
     for finding in vulnerabilities:
@@ -73,4 +65,4 @@ def scan():
 
 
 if __name__ == "__main__":
-    scan()
+    scan(int(sys.argv[1]), sys.stdin)

@@ -1,6 +1,6 @@
 name: Security Audit
 
-on:
+'on':
   push:
     branches: [main]
   pull_request:
@@ -30,24 +30,31 @@ jobs:
         with:
           persist-credentials: false
       - name: Test audit policy and weekly reporting
-        run: python3 -B scripts/test_audit.py
-      - name: Verify and install the RustSec release
         shell: bash
-        working-directory: ${{ runner.temp }}
         run: |
+          yq -r '@json' .github/workflows/audit.yml > "$RUNNER_TEMP/workflow.json"
+          python3 -B scripts/test_audit.py
+      - name: Verify RustSec release and audit Cargo.lock
+        id: scan
+        shell: bash
+        run: |
+          dir=$(mktemp -d "$RUNNER_TEMP/audit.XXXXXXXX")
           version=0.23.0
           archive="cargo-audit-x86_64-unknown-linux-gnu-v$version"
           base="https://github.com/rustsec/rustsec/releases/download"
           digest=b77993532b253fcbf550996d7716465ec3d734d4e74e7f87bfb65a19add0fb59
-          curl -fsSL --proto '=https' --retry 3 -o audit.tgz \
+          curl -fsSL --proto '=https' --retry 3 -o "$dir/audit.tgz" \
             "$base/cargo-audit/v$version/$archive.tgz"
-          echo "$digest  audit.tgz" | sha256sum --check -
-          tar -xOzf audit.tgz "$archive/cargo-audit" > cargo-audit
-          chmod 700 cargo-audit
-          ./cargo-audit audit --version
-      - name: Audit Cargo.lock
-        id: scan
-        run: python3 -I scripts/audit.py
+          echo "$digest  $dir/audit.tgz" | sha256sum --check -
+          tar -xOzf "$dir/audit.tgz" "$archive/cargo-audit" > "$dir/cargo-audit"
+          chmod 700 "$dir/cargo-audit"
+          test -f "$dir/cargo-audit"
+          test ! -L "$dir/cargo-audit"
+          test -x "$dir/cargo-audit"
+          "$dir/cargo-audit" audit --version
+          status=0
+          "$dir/cargo-audit" audit --json --file Cargo.lock > "$dir/result.json" || status=$?
+          python3 -I scripts/audit.py "$status" < "$dir/result.json"
 
   report:
     name: Weekly advisory issues
@@ -98,10 +105,15 @@ jobs:
           endpoint = f"repos/{os.environ['GITHUB_REPOSITORY']}/issues"
           titles = subprocess.check_output([
               "gh", "api", "--paginate", f"{endpoint}?state=all&per_page=100",
-              "--jq", '.[] | select(.user.login == "github-actions[bot]" or '
-                      '.author_association == "OWNER") | .title',
+              "--jq", '.[] | [.user.login, .author_association, .title] | @json',
           ], text=True)
-          existing = set(advisory.findall(titles.upper()))
+          existing = set()
+          for line in titles.split("\n"):
+              if not line:
+                  continue
+              user, association, title = json.loads(line)
+              if user == "github-actions[bot]" or association == "OWNER":
+                  existing.update(advisory.findall(title.upper()))
           # Stop before writing if the scan would create a flood of issues.
           if len(issues.keys() - existing) > 10:
               raise SystemExit("More than 10 new advisories. Review the audit log.")
