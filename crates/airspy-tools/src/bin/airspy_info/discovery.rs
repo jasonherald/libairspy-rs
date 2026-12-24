@@ -9,6 +9,25 @@ use libairspy_rs::Error;
 /// `AIRSPY_MAX_DEVICE` in `airspy_info.c`.
 const MAX_DEVICES: usize = 32;
 
+// Start discovery only once, after the output header succeeds. A fresh
+// scan per board would encounter the claims held by this very inventory.
+pub(super) fn inventory_opener<D, I: Iterator<Item = D>>(
+    mut available: impl FnMut() -> libairspy_rs::Result<I>,
+    by_serial: impl Fn(u64) -> libairspy_rs::Result<D>,
+) -> impl FnMut(Option<u64>) -> libairspy_rs::Result<D> {
+    let mut scan = None;
+    move |serial| {
+        if let Some(number) = serial.filter(|&number| number != 0) {
+            return by_serial(number);
+        }
+        let devices = match &mut scan {
+            Some(devices) => devices,
+            None => scan.insert(available()?),
+        };
+        devices.next().ok_or(Error::NotFound)
+    }
+}
+
 pub(super) fn open_devices<D>(
     serial: Option<u64>,
     mut open: impl FnMut(Option<u64>) -> libairspy_rs::Result<D>,
@@ -20,7 +39,6 @@ pub(super) fn open_devices<D>(
         None | Some(0) => MAX_DEVICES,
         Some(_) => 1,
     };
-    // Hold each claim while scanning so the next open finds another board.
     // NotFound is normal exhaustion only after at least one successful open.
     let mut devices = Vec::new();
     for board in 1..=limit {
@@ -39,6 +57,44 @@ pub(super) fn open_devices<D>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inventory_starts_one_scan_unless_a_specific_radio_was_requested() {
+        for serial in [None, Some(0), Some(42)] {
+            let mut scans = 0;
+            let open = inventory_opener(
+                || {
+                    scans += 1;
+                    Ok([7, 8].into_iter())
+                },
+                Ok,
+            );
+            let mut errors = Vec::new();
+            let (devices, status) = open_devices(serial, open, &mut errors).expect("inventory");
+            if serial == Some(42) {
+                assert_eq!(scans, 0);
+                assert_eq!(devices, [42]);
+            } else {
+                assert_eq!(scans, 1);
+                assert_eq!(devices, [7, 8]);
+            }
+            assert_eq!(status, ExitCode::SUCCESS);
+            assert_eq!(errors, []);
+        }
+    }
+
+    #[test]
+    fn a_busy_inventory_reports_the_initial_failure() {
+        let open = inventory_opener(|| Err::<std::iter::Empty<u64>, _>(Error::Busy), Ok);
+        let mut errors = Vec::new();
+        let (devices, status) = open_devices(None, open, &mut errors).expect("inventory");
+        assert_eq!(devices, []);
+        assert_eq!(status, ExitCode::FAILURE);
+        assert_eq!(
+            errors,
+            b"airspy_open() board 1 failed: AIRSPY_ERROR_BUSY (-6)\n"
+        );
+    }
 
     #[test]
     fn the_inventory_limit_does_not_require_an_extra_open() {

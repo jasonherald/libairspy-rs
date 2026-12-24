@@ -9,7 +9,13 @@ by crates.io publishes of `libairspy-rs`.
 
 ## [Unreleased]
 
-### USB serial selection
+### USB discovery and serial selection
+
+- `Device::open()` and `Device::open_serial(0)` now return the first
+  open, configuration or claim error when every candidate fails.
+  `airspy_info` uses `Device::open_available()` for a single pass over
+  the radios. CLI diagnostics include the underlying USB error
+  ([#102](https://github.com/jasonherald/libairspy-rs/issues/102)).
 
 - `list_devices()` now omits malformed, zero and duplicate USB serials.
   Nonzero `Device::open_serial` requests check for duplicate matches

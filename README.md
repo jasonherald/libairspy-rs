@@ -390,14 +390,24 @@ fails, or any board ID, firmware, part ID, serial or rate read fails.
 It continues reporting the other opened boards. Scripts can use stdout
 for the available results and stderr for diagnostics.
 
-Without a filter, discovery stops normally after the last available
-board or at the 32-board limit. The driver skips devices it cannot claim,
-so success only covers the boards it opened. As in the C library,
-`-s 0` leaves the serial unfiltered.
+Without a filter, `airspy_info` uses `Device::open_available()` to visit
+each candidate once, stopping after 32 successful opens. As in the C
+library, `-s 0` leaves the serial unfiltered. If any radio opens, the
+inventory covers only the boards it could claim.
+
+`Device::open()` and `Device::open_serial(0)` try each candidate until
+one opens. If all attempts fail, the first USB failure is returned,
+including the cause (for example, permission denied or interface busy).
+`Error::NotFound` means no Airspy was enumerated in this unfiltered scan.
+`list_devices()` reports enumeration errors but skips individual open
+failures, missing or unreadable descriptors, malformed or zero serials
+and every copy of a duplicate serial. It never claims an interface, so
+a listed radio may still be busy.
 
 A nonzero `-s` selects one radio by USB descriptor. The driver accepts
 the exact prefix `AIRSPY SN:` and 16 ASCII hex digits in either case.
-It skips unreadable, malformed and zero serials. If two boards report
+An inaccessible or unidentified radio cannot be matched to a requested
+serial. A unique match reports its own claim error. If two boards report
 the requested serial, the command fails before claiming either one.
 Flash and calibration commands have
 [additional identity checks](#selecting-a-radio-for-firmware-or-calibration).
