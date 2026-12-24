@@ -75,6 +75,11 @@ fn predates_packing(version: &str) -> bool {
 /// Dropping the device releases the interface and closes the USB
 /// handle (`airspy_open_exit` semantics). A device with failed rate discovery
 /// cannot start RX. Dropping it skips the automatic receiver OFF request.
+///
+/// Gain and AGC setters on a shared device wait for each other. A
+/// [manual or preset update](Device::set_manual_gain) keeps the gain
+/// lock through the last request or the first failure. Other controls
+/// and sample delivery do not take this lock.
 pub struct Device {
     handle: Arc<dyn UsbTransport>,
     supported_samplerates: Result<samplerate::SampleRates>,
@@ -86,6 +91,8 @@ pub struct Device {
     pub(crate) rx_off_confirmed: bool,
     /// Serialize flash requests from callers sharing this handle.
     pub(crate) flash_lock: Mutex<()>,
+    /// Serialize gain and AGC commands independently of RX and flash.
+    pub(crate) gain_lock: Mutex<()>,
     sample_type: SampleType,
     /// Firmware packing mode. A failed request leaves the mode unknown
     /// until an explicit setter or a retry before RX succeeds.
@@ -120,6 +127,7 @@ impl Device {
             rx_status: None,
             rx_off_confirmed: false,
             flash_lock: Mutex::new(()),
+            gain_lock: Mutex::new(()),
             sample_type: SampleType::Float32Iq,
             packing_enabled: None,
         };
