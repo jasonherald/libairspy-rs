@@ -7,6 +7,7 @@
 //! and unit-tested.
 
 use crate::output::OperationError;
+use libairspy_rs::commands::{R820T_REGISTER_MAX, R820T_WRITE_MIN};
 use std::io::{self, Write};
 
 use crate::gpio_cli::{ReplayOutcome, execute_plan, parse_u8};
@@ -24,21 +25,25 @@ pub struct RegToolSpec {
     /// `REGISTER_NUM_MAX` (31) in `airspy_r820t.c`; the si5351c tool
     /// accepts every 8-bit register (`dump_registers` walks 0..256).
     pub register_max: u8,
+    /// First writable register. Lower addresses remain available for reads.
+    pub write_min: u8,
     /// `airspy_r820t.c` prints range messages for `-n` and `-w`;
     /// `airspy_si5351c.c`'s `parse_int` failures are silent (the
     /// loop just breaks into `usage()`).
     pub print_messages: bool,
 }
 
-/// `airspy_r820t.c`'s behavior.
+/// R820T selectors include the status registers for reads only.
 pub const R820T_SPEC: RegToolSpec = RegToolSpec {
-    register_max: 31,
+    register_max: R820T_REGISTER_MAX,
+    write_min: R820T_WRITE_MIN,
     print_messages: true,
 };
 
 /// `airspy_si5351c.c`'s behavior.
 pub const SI5351C_SPEC: RegToolSpec = RegToolSpec {
-    register_max: 255,
+    register_max: u8::MAX,
+    write_min: 0,
     print_messages: false,
 };
 
@@ -114,6 +119,12 @@ fn plan_registers(
             RegOp::Write(raw) => {
                 let value = parse(raw, "-w", u8::MAX)?;
                 let target = register.ok_or_else(|| Some("error: -w requires -n".into()))?;
+                if target < spec.write_min {
+                    return Err(Some(format!(
+                        "error: -w requires a register between {} and {}",
+                        spec.write_min, spec.register_max
+                    )));
+                }
                 actions.push(RegAction::Write(target, value));
             }
             RegOp::Config => actions.push(RegAction::Config),
@@ -347,17 +358,61 @@ mod tests {
     }
 
     #[test]
-    fn specs_match_c_tools() {
-        // airspy_r820t.c: REGISTER_NUM_MAX 31, range and -w messages;
-        // airspy_si5351c.c: all 256 registers, silent parse failures.
+    fn register_specs_keep_tuner_and_clock_limits_separate() {
         assert_eq!(
-            (R820T_SPEC.register_max, R820T_SPEC.print_messages),
-            (31, true)
+            (
+                R820T_SPEC.register_max,
+                R820T_SPEC.write_min,
+                R820T_SPEC.print_messages
+            ),
+            (31, 5, true)
         );
         assert_eq!(
-            (SI5351C_SPEC.register_max, SI5351C_SPEC.print_messages),
-            (255, false)
+            (
+                SI5351C_SPEC.register_max,
+                SI5351C_SPEC.write_min,
+                SI5351C_SPEC.print_messages
+            ),
+            (255, 0, false)
         );
+    }
+
+    #[test]
+    fn tuner_status_registers_are_readable_but_reject_the_entire_write_plan() {
+        for register in 0..=4 {
+            let select = RegOp::Register(register.to_string());
+            let (outcome, log, _) = run(R820T_SPEC, &[select.clone(), RegOp::Read]);
+            assert_eq!(outcome, ReplayOutcome::Completed);
+            assert_eq!(log, [format!("read Single({register})")]);
+
+            let ops = [
+                RegOp::Register("5".into()),
+                RegOp::Write("42".into()),
+                RegOp::Config,
+                select,
+                RegOp::Read,
+                RegOp::Write("0".into()),
+            ];
+            let (outcome, log, messages) = run(R820T_SPEC, &ops);
+            assert_eq!(outcome, ReplayOutcome::Invalid);
+            assert_eq!(log, Vec::<String>::new());
+            assert_eq!(messages, ["error: -w requires a register between 5 and 31"]);
+        }
+    }
+
+    #[test]
+    fn register_tools_allow_full_byte_writes_at_both_writable_limits() {
+        for (spec, limits) in [(R820T_SPEC, [5, 31]), (SI5351C_SPEC, [0, 255])] {
+            for register in limits {
+                let ops = [
+                    RegOp::Register(register.to_string()),
+                    RegOp::Write("255".into()),
+                ];
+                let (outcome, log, _) = run(spec, &ops);
+                assert_eq!(outcome, ReplayOutcome::Completed);
+                assert_eq!(log, [format!("write {register} 255")]);
+            }
+        }
     }
 
     #[test]

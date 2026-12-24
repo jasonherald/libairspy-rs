@@ -1,7 +1,7 @@
 //! Port of `airspy_r820t.c`: read, write, and dump the R820T tuner
 //! registers, plus the `-c` default-mode register configuration.
-//! Output goes to stdout with the C tool's exact formats so the two
-//! are diffable.
+//! Register output uses the C tool's formats. Help and validation
+//! distinguish readable status registers from writable settings.
 
 use airspy_tools::gpio_cli::open_from_matches;
 use airspy_tools::output::{self, OperationError};
@@ -9,12 +9,9 @@ use airspy_tools::reg_cli::{R820T_SPEC, RegAction, reg_command, run_reg_command}
 use libairspy_rs::Device;
 use std::io::{self, Write};
 
-/// `CONF_R820T_START_REG` in `airspy_r820t.c`.
-const CONF_R820T_START_REG: u8 = 5;
-
 /// `conf_r820t` in `airspy_r820t.c` — the "default mode for test"
 /// register values for registers 5 through 31.
-const CONF_R820T: [u8; 27] = [
+const CONF_R820T: [u8; (R820T_SPEC.register_max - R820T_SPEC.write_min + 1) as usize] = [
     0x12, 0x32, 0x75, // 05 to 07
     0xc0, 0x40, 0xd6, 0x6c, // 08 to 11
     0x40, 0x63, 0x75, 0x68, // 12 to 15
@@ -24,14 +21,18 @@ const CONF_R820T: [u8; 27] = [
     0x54, 0xae, 0x4a, 0xc0, // 28 to 31
 ];
 
-/// The C tool's `usage()`.
+fn register_help() -> String {
+    format!(
+        "set register for subsequent operations (read 0–{max}, write {min}–{max})",
+        min = R820T_SPEC.write_min,
+        max = R820T_SPEC.register_max
+    )
+}
+
+/// The C tool's `usage()` with distinct read and write ranges.
 fn usage(out: &mut impl Write) -> io::Result<()> {
     writeln!(out, "Usage:")?;
-    writeln!(
-        out,
-        "\t-n, --register <n>: set register <n>[0,{}] for subsequent read/write operations",
-        R820T_SPEC.register_max
-    )?;
+    writeln!(out, "\t-n, --register <n>: {}", register_help())?;
     writeln!(
         out,
         "\t-r, --read: read register specified by last -n argument, or all registers"
@@ -87,10 +88,9 @@ fn configure_registers(
     out: &mut impl Write,
     write: impl Fn(u8, u8) -> libairspy_rs::Result<()>,
 ) -> Result<(), OperationError> {
-    for (i, value) in CONF_R820T.iter().enumerate() {
-        #[allow(clippy::cast_possible_truncation)]
-        let register = CONF_R820T_START_REG + i as u8;
-        write_register(out, register, *value, write(register, *value))?;
+    let registers = R820T_SPEC.write_min..=R820T_SPEC.register_max;
+    for (register, value) in registers.zip(CONF_R820T) {
+        write_register(out, register, value, write(register, value))?;
     }
     Ok(())
 }
@@ -101,6 +101,7 @@ fn command() -> clap::Command {
         "Read and write the Airspy R820T tuner registers",
         false,
     )
+    .mut_arg("register", |arg| arg.help(register_help()))
 }
 
 fn main() -> std::process::ExitCode {
@@ -159,15 +160,15 @@ mod tests {
 
     struct Trace {
         code: ExitCode,
+        opened: bool,
         reads: Vec<u8>,
         writes: Vec<(u8, u8)>,
         text: String,
     }
 
-    fn dump_then_configure(failure: Option<u8>) -> Trace {
-        let matches = command()
-            .try_get_matches_from(["t", "-r", "-n", "5", "-w", "42", "-c"])
-            .expect("parse");
+    fn trace_command(args: &[&str], failure: Option<u8>) -> Trace {
+        let matches = command().try_get_matches_from(args).expect("parse");
+        let mut opened = false;
         let reads = RefCell::new(Vec::new());
         let writes = RefCell::new(Vec::new());
         let mut out = Vec::new();
@@ -175,6 +176,7 @@ mod tests {
             &matches,
             |serial| {
                 assert_eq!(serial, None);
+                opened = true;
                 Ok(())
             },
             |(), register| {
@@ -194,10 +196,34 @@ mod tests {
         .expect("output");
         Trace {
             code,
+            opened,
             reads: reads.into_inner(),
             writes: writes.into_inner(),
             text: String::from_utf8(out).expect("register dump"),
         }
+    }
+
+    #[test]
+    fn invalid_trailing_write_reports_the_limits_before_opening() {
+        let help = command().render_help().to_string();
+        let ranges = "read 0–31, write 5–31";
+        assert!(help.contains(ranges), "{help}");
+        for (register, diagnostic) in [
+            ("4", "error: -w requires a register between 5 and 31"),
+            ("32", "Error parameter -n shall be between 0 and 31"),
+        ] {
+            let trace = trace_command(&["t", "-c", "--register", register, "--write", "1"], None);
+            assert_eq!(trace.code, ExitCode::FAILURE);
+            assert!(!trace.opened);
+            assert_eq!(trace.reads, []);
+            assert_eq!(trace.writes, []);
+            assert!(trace.text.starts_with(&format!("{diagnostic}\nUsage:")));
+            assert!(trace.text.contains(ranges));
+        }
+    }
+
+    fn dump_then_configure(failure: Option<u8>) -> Trace {
+        trace_command(&["t", "-r", "-n", "5", "-w", "42", "-c"], failure)
     }
 
     #[test]
@@ -218,10 +244,8 @@ mod tests {
     fn complete_dump_precedes_the_write_and_configuration() {
         let trace = dump_then_configure(None);
         assert_eq!(trace.code, ExitCode::SUCCESS);
-        assert_eq!(
-            trace.reads,
-            (0..=R820T_SPEC.register_max).collect::<Vec<_>>()
-        );
+        assert!(trace.opened);
+        assert_eq!(trace.reads, (0..=31).collect::<Vec<_>>());
         assert!(trace.text.starts_with("[  0] -> 0xAB\n"));
         // Independent fixture from conf_r820t in airspy_r820t.c, registers 5–31.
         let defaults = [
@@ -240,7 +264,7 @@ mod tests {
         let matches = command()
             .try_get_matches_from(["t", "-s", "0x2a", "-c", "-r"])
             .expect("parse");
-        for failed in CONF_R820T_START_REG..=R820T_SPEC.register_max {
+        for failed in 5..=31 {
             let releases = Cell::new(0);
             let writes = RefCell::new(Vec::new());
             let mut out = Vec::new();
@@ -264,10 +288,7 @@ mod tests {
             .expect("diagnostic");
             assert_eq!(code, ExitCode::FAILURE);
             assert_eq!(releases.get(), 1);
-            assert_eq!(
-                writes.into_inner(),
-                (CONF_R820T_START_REG..=failed).collect::<Vec<_>>()
-            );
+            assert_eq!(writes.into_inner(), (5..=failed).collect::<Vec<_>>());
             let text = String::from_utf8(out).expect("diagnostic");
             assert!(text.starts_with("Board serial number to open: 0x000000000000002A\n"));
             assert_eq!(

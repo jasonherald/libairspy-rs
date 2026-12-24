@@ -12,6 +12,14 @@ pub const CMD_MAX: u8 = 27;
 /// 8 samplerates).
 pub const CONF_CMD_SHIFT_BIT: u8 = 3;
 
+/// Highest R820T register for reads and writes (`REGISTER_NUM_MAX` in
+/// `airspy_r820t.c`). Reads start at register zero.
+pub const R820T_REGISTER_MAX: u8 = 31;
+
+/// First writable R820T register. Registers 0–4 are for status reads.
+/// The tuner configuration in `airspy_r820t.c` starts at register 5.
+pub const R820T_WRITE_MIN: u8 = 5;
+
 /// USB vendor requests shared between firmware and host
 /// (`airspy_vendor_request`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

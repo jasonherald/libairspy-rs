@@ -9,6 +9,15 @@ by crates.io publishes of `libairspy-rs`.
 
 ## [Unreleased]
 
+### R820T register access
+
+- `Device::r820t_read` accepts registers 0–31 and `Device::r820t_write`
+  accepts 5–31. Other addresses now return `Error::InvalidParam` before
+  USB I/O. Remove any writes to status registers 0–4 from scripts and
+  applications. `airspy_r820t` checks the entire command before opening
+  a radio. Si5351C access and byte values are unchanged
+  ([#146](https://github.com/jasonherald/libairspy-rs/issues/146)).
+
 ### Gain control
 
 - Gain and AGC setters on the same `Device` now wait for each other,
