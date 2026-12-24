@@ -78,6 +78,17 @@ and sensitivity presets disable LNA and mixer AGC. For custom gains,
 mixer and VGA to the same values as linearity 14.
 See the [R2 measurements](https://github.com/jasonherald/libairspy-rs/issues/73#issuecomment-7873329925).
 
+When threads share a `Device`, gain and AGC setters wait for each
+other. A manual or preset call groups all five requests. Separate
+setter calls can still be interleaved, so use `set_manual_gain` for a
+complete change. A USB failure ends the sequence without rolling back
+earlier requests. Reapply the full setting to restore a known state.
+
+Other devices, sample delivery and unrelated controls do not take the
+gain lock. Keep gain updates off the RX callback if waiting for USB
+would delay sample processing. Coordinate raw tuner register writes
+separately if they can change gain or AGC.
+
 ### Selecting a sample rate
 
 Set the sample type before calling `device.samplerates()`. A firmware

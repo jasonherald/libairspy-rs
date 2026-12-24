@@ -34,6 +34,16 @@ const LNA_GAIN_MAX: u8 = 14;
 /// `airspy_set_mixer_gain` / `airspy_set_vga_gain`'s clamp bound.
 const MIXER_VGA_GAIN_MAX: u8 = 15;
 
+/// One step of a gain update. Single setters and presets share the
+/// same encoding and clamping rules without recursively locking.
+enum GainSetting {
+    Lna(u8),
+    Mixer(u8),
+    Vga(u8),
+    LnaAgc(bool),
+    MixerAgc(bool),
+}
+
 impl Device {
     /// Tune the receiver (`airspy_set_freq`): the target frequency in
     /// Hz travels as a 4-byte little-endian payload (`set_freq_params_t`
@@ -88,38 +98,47 @@ impl Device {
         Ok(())
     }
 
+    fn apply_gain(&self, settings: &[GainSetting]) -> Result<()> {
+        let _guard = self.gain_lock.lock().map_err(|_| Error::Thread)?;
+        for setting in settings {
+            let (command, index) = match *setting {
+                GainSetting::Lna(value) => (Command::SetLnaGain, value.min(LNA_GAIN_MAX)),
+                GainSetting::Mixer(value) => (Command::SetMixerGain, value.min(MIXER_VGA_GAIN_MAX)),
+                GainSetting::Vga(value) => (Command::SetVgaGain, value.min(MIXER_VGA_GAIN_MAX)),
+                GainSetting::LnaAgc(enabled) => (Command::SetLnaAgc, u8::from(enabled)),
+                GainSetting::MixerAgc(enabled) => (Command::SetMixerAgc, u8::from(enabled)),
+            };
+            self.in_setter(command, u16::from(index))?;
+        }
+        Ok(())
+    }
+
     /// `airspy_set_lna_gain` (0–14; larger values clamp, like C).
     /// Leaves LNA AGC unchanged. Use [`Device::set_manual_gain`] to
     /// disable both AGCs and set all three gains after opening a device.
     pub fn set_lna_gain(&self, value: u8) -> Result<()> {
-        self.in_setter(Command::SetLnaGain, u16::from(value.min(LNA_GAIN_MAX)))
+        self.apply_gain(&[GainSetting::Lna(value)])
     }
 
     /// `airspy_set_mixer_gain` (0–15; larger values clamp, like C).
     /// Leaves mixer AGC unchanged. See [`Device::set_manual_gain`].
     pub fn set_mixer_gain(&self, value: u8) -> Result<()> {
-        self.in_setter(
-            Command::SetMixerGain,
-            u16::from(value.min(MIXER_VGA_GAIN_MAX)),
-        )
+        self.apply_gain(&[GainSetting::Mixer(value)])
     }
 
     /// `airspy_set_vga_gain` (0–15; larger values clamp, like C).
     pub fn set_vga_gain(&self, value: u8) -> Result<()> {
-        self.in_setter(
-            Command::SetVgaGain,
-            u16::from(value.min(MIXER_VGA_GAIN_MAX)),
-        )
+        self.apply_gain(&[GainSetting::Vga(value)])
     }
 
     /// `airspy_set_lna_agc`.
     pub fn set_lna_agc(&self, enabled: bool) -> Result<()> {
-        self.in_setter(Command::SetLnaAgc, u16::from(enabled))
+        self.apply_gain(&[GainSetting::LnaAgc(enabled)])
     }
 
     /// `airspy_set_mixer_agc`.
     pub fn set_mixer_agc(&self, enabled: bool) -> Result<()> {
-        self.in_setter(Command::SetMixerAgc, u16::from(enabled))
+        self.apply_gain(&[GainSetting::MixerAgc(enabled)])
     }
 
     /// Disable automatic gain control on both tuner stages and set the
@@ -127,14 +146,22 @@ impl Device {
     ///
     /// The R2 can retain AGC across opens. Writing individual gain values
     /// alone leaves those mode bits unchanged. This uses the same sequence
-    /// as the linearity and sensitivity presets. A failed USB request stops
-    /// the sequence and can leave earlier changes in effect.
+    /// as the linearity and sensitivity presets.
+    ///
+    /// All gain and AGC setters on this device wait for the entire
+    /// sequence. A failed USB request stops it immediately and releases
+    /// the lock. Earlier changes can remain in effect without rollback.
+    /// Reapply a complete setting to restore a known configuration.
+    /// If a panic poisons the lock, subsequent gain and AGC calls return
+    /// [`Error::Thread`] until the device is reopened.
     pub fn set_manual_gain(&self, lna: u8, mixer: u8, vga: u8) -> Result<()> {
-        self.set_mixer_agc(false)?;
-        self.set_lna_agc(false)?;
-        self.set_vga_gain(vga)?;
-        self.set_mixer_gain(mixer)?;
-        self.set_lna_gain(lna)
+        self.apply_gain(&[
+            GainSetting::MixerAgc(false),
+            GainSetting::LnaAgc(false),
+            GainSetting::Vga(vga),
+            GainSetting::Mixer(mixer),
+            GainSetting::Lna(lna),
+        ])
     }
 
     /// The shared composite-gain sequence of `airspy_set_linearity_gain`
@@ -153,6 +180,7 @@ impl Device {
     }
 
     /// `airspy_set_linearity_gain` (0–21).
+    /// Uses the serialization and failure rules of [`Device::set_manual_gain`].
     pub fn set_linearity_gain(&self, value: u8) -> Result<()> {
         self.set_composite_gain(
             value,
@@ -163,6 +191,7 @@ impl Device {
     }
 
     /// `airspy_set_sensitivity_gain` (0–21).
+    /// Uses the serialization and failure rules of [`Device::set_manual_gain`].
     pub fn set_sensitivity_gain(&self, value: u8) -> Result<()> {
         self.set_composite_gain(
             value,
@@ -203,6 +232,8 @@ impl Device {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    mod gain;
+
     use std::sync::Arc;
 
     use crate::device::Device;
@@ -367,6 +398,9 @@ pub(crate) mod tests {
                 Err(crate::Error::Transfer(TransferError::Stall))
             ));
             assert_eq!(transport.take_recorded().len(), failed + 1);
+            transport.script_reads(vec![Ok(vec![0]); 5]);
+            device.set_linearity_gain(0).expect("retry after failure");
+            assert_eq!(transport.take_recorded().len(), 5);
         }
     }
 

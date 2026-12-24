@@ -9,6 +9,13 @@ by crates.io publishes of `libairspy-rs`.
 
 ## [Unreleased]
 
+### Gain control
+
+- Gain and AGC setters on the same `Device` now wait for each other,
+  keeping manual and preset updates together. A failed request stops
+  the update and can leave earlier changes in effect
+  ([#149](https://github.com/jasonherald/libairspy-rs/issues/149)).
+
 ### USB discovery and serial selection
 
 - `Device::open()` and `Device::open_serial(0)` now return the first
