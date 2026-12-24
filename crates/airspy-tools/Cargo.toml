@@ -25,6 +25,7 @@ windows-sys.workspace = true
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 landlock.workspace = true
 nix.workspace = true
+nusb.workspace = true
 
 [lints]
 workspace = true

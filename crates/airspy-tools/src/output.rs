@@ -90,6 +90,24 @@ fn broken_pipe() -> ExitCode {
 mod tests {
     use super::*;
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn usb_diagnostic_includes_the_underlying_cause() {
+        use nusb::MaybeFuture as _;
+
+        // nusb has no public error constructor. A write-only pipe cannot
+        // supply descriptors, so this fails without accessing a USB device.
+        let (reader, writer) = crate::test_io::pipe();
+        drop(reader);
+        let cause = nusb::Device::from_fd(writer.into())
+            .wait()
+            .expect_err("a pipe cannot be a USB device");
+        let expected = format!("airspy_open() failed: AIRSPY_ERROR_LIBUSB (-1000): {cause}\n");
+        let mut out = Vec::new();
+        device_error(&mut out, "airspy_open()", &Error::Usb(cause)).expect("write diagnostic");
+        assert_eq!(out, expected.as_bytes());
+    }
+
     #[test]
     fn only_a_failed_diagnostic_replaces_the_device_error() {
         let mut out = Vec::new();
