@@ -27,7 +27,7 @@ fn disconnect_cuts_off_queued_callbacks_before_drain() {
         let (draining, drain) = usb.pause_drain();
         usb.script_bulk(vec![
             BulkRead::Fill(1),
-            BulkRead::Gated(gate),
+            BulkRead::GatedFill(0, gate),
             BulkRead::Fill(2),
             BulkRead::Fail(TransferError::Disconnected),
         ]);
@@ -426,7 +426,7 @@ fn completion_after_shutdown_is_neither_queued_nor_resubmitted() {
     bounded(|| {
         let (usb, mut device) = mock_device();
         let (gate, waiting) = mpsc::channel();
-        usb.script_bulk(vec![BulkRead::Gated(gate)]);
+        usb.script_bulk(vec![BulkRead::GatedFill(0, gate)]);
         let (callback, calls) = mpsc::channel();
         device
             .start_rx(move |_| callback.send(()).is_ok())

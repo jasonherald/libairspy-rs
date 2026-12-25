@@ -124,10 +124,19 @@ the executor. Stop a synchronous callback session before switching APIs.
 
 The iterator and async streams allocate and copy a sample vector per
 block so you can keep it after the callback buffer is reused. Use
-`start_rx()` for borrowed samples. The bounded channels limit queue size. A
-full channel stalls the consumer, just like a slow callback. When the
-reader runs out of buffers or queue slots, it discards full blocks and
-reports the loss on the next block it queues. Sum
+`start_rx()` for borrowed samples. A full adapter channel stalls the
+consumer just like a slow callback.
+
+The Rust driver keeps eight queue slots available while the consumer
+holds one block. [Upstream C](https://github.com/airspy/airspyone_host/blob/bd15be38e91ebaa3e0bebb1e320255bde4ccf059/libairspy/src/airspy.c#L429-L477)
+counts the callback's block toward its limit of eight. The extra buffer
+lets Rust absorb a longer stall at the cost of up to one block of extra
+queueing delay. USB transfers and adapter channels have separate limits.
+
+If the callback holds block 1, the reader can queue blocks 2–9. If the
+queue stays full through block 12, it discards blocks 10–12 and keeps
+the earlier blocks in order. If space opens for block 13, that block
+reports all three losses. Sum
 [`dropped_samples`][drops] across deliveries. For IQ, count one sample
 per I/Q pair. For real or RAW, count ADC samples, even with 12-bit
 packing. Short USB reads, transfer errors and gaps without a later

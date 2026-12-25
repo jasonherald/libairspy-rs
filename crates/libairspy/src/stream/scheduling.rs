@@ -1,7 +1,7 @@
 //! Exercise the production RX workers with a timed mock endpoint.
 
-use super::test_support::WAIT;
-use super::{BUFFER_SIZE, Device, RAW_BUFFER_COUNT, RxStopReason, SampleType, Samples};
+use super::test_support::{WAIT, bounded};
+use super::{BUFFER_SIZE, Device, RxStopReason, SampleType, Samples};
 use crate::transport::mock::{BulkRead, MockTransport};
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
@@ -35,26 +35,31 @@ mod tests {
         assert!(pressure.dropped > 0, "pause did not produce a loss report");
     }
 
-    #[test]
-    fn paused_callback_reports_overflow_once_after_the_queued_blocks() {
-        const LOST: usize = 3;
-        let transport = Arc::new(MockTransport::default());
-        let mut device = transport.open_device();
-        device.set_sample_type(SampleType::Int16Iq).expect("IQ");
+    fn check_saturation(sample_type: SampleType, samples_per_block: u64) {
+        let (transport, mut device) = crate::control::tests::mock_device();
+        device.set_sample_type(sample_type).expect("sample type");
         let (notify, gates) = mpsc::channel();
-        let block = BulkRead::Paced(Duration::ZERO);
-        let mut reads = vec![block.clone(), BulkRead::Gated(notify.clone())];
-        // The first gated read supplies the first of the eight ring slots.
-        reads.extend(vec![block.clone(); RAW_BUFFER_COUNT - 1 + LOST]);
-        reads.extend([BulkRead::Gated(notify), block, BulkRead::WaitForStop]);
+        // Keep these IDs independent of the implementation's queue size.
+        let mut reads = vec![BulkRead::Fill(1), BulkRead::GatedFill(2, notify.clone())];
+        reads.extend((3..=12).map(BulkRead::Fill));
+        reads.extend([
+            BulkRead::GatedFill(13, notify),
+            BulkRead::Fill(14),
+            BulkRead::WaitForStop,
+        ]);
         transport.script_bulk(reads);
 
-        let (send, reports) = mpsc::channel();
+        let (send, received) = mpsc::channel();
         let (resume, pause) = mpsc::channel();
         let mut first = true;
         device
             .start_rx(move |transfer| {
-                send.send(transfer.dropped_samples).expect("report");
+                // Only RAW preserves the wire ID through conversion.
+                let id = match transfer.samples {
+                    Samples::Raw(bytes) => Some(bytes[0]),
+                    _ => None,
+                };
+                send.send((id, transfer.dropped_samples)).expect("block");
                 if first {
                     first = false;
                     pause.recv_timeout(WAIT).expect("resume callback");
@@ -63,20 +68,39 @@ mod tests {
             })
             .expect("start RX");
 
-        // Only channel handshakes set the pace. Timeouts guard against hangs.
-        let report = || reports.recv_timeout(WAIT).expect("IQ block");
+        let expect_block = |id, lost: u64| {
+            let number = (sample_type == SampleType::Raw).then_some(id);
+            let block = received.recv_timeout(WAIT).expect("block");
+            assert_eq!(block, (number, lost * samples_per_block), "block {id}");
+        };
         let gate = || gates.recv_timeout(WAIT).expect("reader gate");
-        assert_eq!(report(), 0);
+        expect_block(1, 0);
         gate().send(()).expect("fill ring");
-        let after_overflow = gate();
-        resume.send(()).expect("release consumer");
-        for _ in 0..RAW_BUFFER_COUNT {
-            assert_eq!(report(), 0);
+        // The reader has processed 12 before the callback can return.
+        let recovery = gate();
+        resume.send(()).expect("drain queued blocks");
+        for id in 2..=8 {
+            expect_block(id, 0);
         }
-        after_overflow.send(()).expect("deliver loss report");
-        assert_eq!(report(), LOST as u64 * u64::from(FRAMES));
-        assert_eq!(report(), 0);
+        // If block 9 was discarded, see 13 in its place instead of timing out.
+        recovery.send(()).expect("resume reader");
+        expect_block(9, 0);
+        expect_block(13, 3); // Blocks 10–12 were discarded.
+        expect_block(14, 0);
         device.stop_rx().expect("stop RX");
+    }
+
+    #[test]
+    fn callback_holds_block_one_while_two_through_nine_queue_in_order() {
+        // In airspy.c, airspy_open_init sets a 262,144-byte buffer. consumer_threadproc
+        // counts one ADC sample per two bytes for unpacked RAW.
+        const RAW_SAMPLES_PER_BLOCK: u64 = 262_144 / 2;
+        bounded(|| check_saturation(SampleType::Raw, RAW_SAMPLES_PER_BLOCK));
+    }
+
+    #[test]
+    fn paused_callback_reports_overflow_once_after_the_queued_blocks() {
+        bounded(|| check_saturation(SampleType::Int16Iq, u64::from(FRAMES)));
     }
 
     #[test]

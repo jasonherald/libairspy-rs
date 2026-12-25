@@ -18,6 +18,20 @@ by crates.io publishes of `libairspy-rs`.
   `tokio` now also enables the `async-channel` dependency
   ([#116](https://github.com/jasonherald/libairspy-rs/issues/116)).
 
+### RX buffering
+
+- Documented the existing capacity of eight queued blocks plus one held
+  by the consumer. Rust can absorb one more block during a callback stall
+  than upstream C. The next block queued after a loss reports the number
+  of dropped samples
+  ([#115](https://github.com/jasonherald/libairspy-rs/issues/115)).
+
+### Development
+
+- Updated the development toolchain to Rust 1.101.0 and refreshed the
+  workspace dependencies, including `nusb` 0.2.10. The minimum supported
+  Rust version remains 1.95.
+
 ## [0.4.3] - 2026-12-23
 
 For an existing compatible 0.4.x requirement, run

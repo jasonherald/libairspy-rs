@@ -15,6 +15,20 @@
 //! pipe never starves. The ring, drop accounting, and
 //! stop semantics below are shared by the production and mock readers.
 //!
+//! ## Backpressure
+//!
+//! The reader can queue eight full blocks while the consumer holds one
+//! more for conversion or a callback. This deliberately absorbs one more
+//! block during a stall than [upstream C](https://github.com/airspy/airspyone_host/blob/bd15be38e91ebaa3e0bebb1e320255bde4ccf059/libairspy/src/airspy.c#L429-L477),
+//! which counts the callback's block against its eight slots. The tradeoff
+//! is up to one extra block of queueing delay.
+//!
+//! If the callback holds block 1, blocks 2–9 can wait in order. Block 10
+//! is the first discarded if the callback is still blocked. The next
+//! successful enqueue carries the accumulated loss in
+//! [`Transfer::dropped_samples`]. USB transfers and the bounded channels
+//! used by the iterator and async streams are separate from this ring.
+//!
 //! ## Windows scheduling
 //!
 //! Upstream requests `THREAD_PRIORITY_HIGHEST` for both the
@@ -165,9 +179,9 @@ impl SampleQueue {
         }
     }
 
-    /// The production configuration: `RAW_BUFFER_COUNT` slots plus one
-    /// extra buffer so the producer always has one in flight, at the
-    /// buffer size the current packing mode calls for.
+    /// Reserve a buffer for the consumer in addition to the eight queue
+    /// slots. A pop frees a slot immediately, but the buffer stays with
+    /// the consumer until its callback returns.
     pub(crate) fn for_streaming(packing_enabled: bool) -> Self {
         Self::with_pool(
             RAW_BUFFER_COUNT,
@@ -586,6 +600,10 @@ impl Device {
     /// finish. Release any locks the callback needs before stopping,
     /// preparing, restarting or dropping the device. These operations can
     /// wait for the callback to return.
+    ///
+    /// The reader can queue eight more blocks while the callback holds
+    /// one. Further full blocks are discarded until space is available.
+    /// See [backpressure](crate::stream#backpressure) for the loss policy.
     ///
     /// Dropping the device inside its own callback leaves the OFF attempt
     /// to the reader. Drop can return before OFF completes. Keep the device

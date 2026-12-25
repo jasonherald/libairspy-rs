@@ -2,7 +2,8 @@
 //! [`crate::Device::start_rx`] callback, mirroring librtlsdr-rs's
 //! reader shape. Blocks are bridged off the consumer thread over a
 //! bounded channel; when the iterator falls behind, the channel fills,
-//! the consumer stalls, and the ring's C drop accounting takes over.
+//! the consumer stalls, and the reader applies the
+//! [RX backpressure policy](crate::stream#backpressure).
 
 use std::sync::mpsc::{Receiver, SyncSender};
 
@@ -60,8 +61,8 @@ impl From<Transfer<'_>> for OwnedTransfer {
 /// stops the stream like a `false`-returning callback.
 ///
 /// A full channel blocks in the bounded send, stalling the consumer
-/// so overflow lands in the ring's C drop accounting; the send
-/// unblocks with an error the moment the receiver drops.
+/// so the reader accounts for overflow in the ring. Dropping the
+/// receiver unblocks the send with an error.
 fn forward_transfer(tx: &SyncSender<OwnedTransfer>, transfer: Transfer<'_>) -> bool {
     tx.send(OwnedTransfer::from(transfer)).is_ok()
 }

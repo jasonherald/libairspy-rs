@@ -60,7 +60,7 @@ fn airspy_devices() -> Result<impl Iterator<Item = Result<nusb::Device>>> {
 /// Returns `None` when the device has no serial descriptor index, the
 /// descriptor read fails or the string is unavailable.
 ///
-/// [`nusb::DeviceInfo::serial_number`]: https://docs.rs/nusb/0.2.7/nusb/struct.DeviceInfo.html#method.serial_number
+/// [`nusb::DeviceInfo::serial_number`]: https://docs.rs/nusb/0.2.10/nusb/struct.DeviceInfo.html#method.serial_number
 fn read_serial_descriptor(device: &nusb::Device) -> Option<Vec<u8>> {
     // C only reads when iSerialNumber > 0.
     let index = device.device_descriptor().serial_number_string_index()?;

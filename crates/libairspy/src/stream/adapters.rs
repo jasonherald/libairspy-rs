@@ -73,7 +73,7 @@ fn stalled_sender<'a>(
     let calls = usb.observe_callbacks();
     let (gate, waiting) = mpsc::channel();
     let mut reads = vec![BulkRead::Fill(1); RAW_BUFFER_COUNT];
-    reads.push(BulkRead::Gated(gate));
+    reads.push(BulkRead::GatedFill(0, gate));
     reads.extend(tail);
     usb.script_bulk(reads);
     let blocks = open(device);
@@ -149,11 +149,11 @@ fn check_backpressure(open: Open) {
         let (gate, waiting) = mpsc::channel();
         // While the channel is full, queue one gated block and fill the rest
         // of the ring. The next two reads must be discarded.
-        let mut tail = vec![BulkRead::Gated(gate.clone())];
+        let mut tail = vec![BulkRead::GatedFill(0, gate.clone())];
         tail.extend(vec![BulkRead::Fill(2); RAW_BUFFER_COUNT - 1]);
         tail.extend(vec![BulkRead::Fill(3); LOST]);
         tail.extend([
-            BulkRead::Gated(gate),
+            BulkRead::GatedFill(0, gate),
             BulkRead::Fill(4),
             BulkRead::FailAfterDelivery(TransferError::Disconnected),
         ]);
@@ -225,7 +225,7 @@ mod streams {
             device.set_sample_type(SampleType::Raw).expect("RAW");
             let (gate, waiting) = mpsc::channel();
             usb.script_bulk(vec![
-                BulkRead::Gated(gate.clone()),
+                BulkRead::GatedFill(0, gate.clone()),
                 BulkRead::GatedDisconnect(gate),
             ]);
             check(&mut device, &waiting);
