@@ -9,7 +9,7 @@ pub(super) const STRING_DESCRIPTOR: u8 = 0x03;
 const SERIAL_LEN: usize = 26;
 
 pub(super) fn parse(descriptor: &[u8]) -> Option<u64> {
-    // nusb 0.2.7's string decoder ignores a trailing half code unit.
+    // A string decoder can ignore a trailing half code unit.
     // Validate the entire wire reply before accepting any identity.
     let [length, STRING_DESCRIPTOR, data @ ..] = descriptor else {
         return None;

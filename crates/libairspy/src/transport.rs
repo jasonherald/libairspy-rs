@@ -13,7 +13,7 @@
 //! reader thread in `stream.rs` just calls it and the mock can drive a
 //! scripted sequence through the same seam.
 //!
-//! [`nusb::Endpoint`]: https://docs.rs/nusb/0.2.7/nusb/struct.Endpoint.html
+//! [`nusb::Endpoint`]: https://docs.rs/nusb/0.2.10/nusb/struct.Endpoint.html
 
 use core::borrow::Borrow;
 use core::time::Duration;
@@ -576,8 +576,8 @@ pub(crate) mod mock {
         Fill(u8),
         /// Complete at this offset from the first paced read in the stream.
         Paced(Duration),
-        /// Offer the test a one-shot sender to release this full buffer.
-        Gated(mpsc::Sender<mpsc::Sender<()>>),
+        /// Wait for the test to release a full buffer filled with this byte.
+        GatedFill(u8, mpsc::Sender<mpsc::Sender<()>>),
         /// Let the test register a waker before ending the stream.
         GatedDisconnect(mpsc::Sender<mpsc::Sender<()>>),
         /// A short transfer of this many bytes, including zero.
@@ -921,9 +921,9 @@ pub(crate) mod mock {
                     buffer.extend_fill(buffer.requested_len(), 0);
                     Ok(())
                 }
-                BulkRead::Gated(ready) => {
+                BulkRead::GatedFill(byte, ready) => {
                     wait_for_release(&ready);
-                    buffer.extend_fill(buffer.requested_len(), 0);
+                    buffer.extend_fill(buffer.requested_len(), byte);
                     Ok(())
                 }
                 BulkRead::GatedDisconnect(ready) => {

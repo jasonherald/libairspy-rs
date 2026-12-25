@@ -21,7 +21,7 @@ use crate::stream::{RAW_BUFFER_COUNT, Transfer};
 
 /// The consumer-side bridge: `false` (stop streaming) once the stream
 /// is dropped; a full channel blocks, pushing overflow into the
-/// ring's C drop accounting — same policy as the sync reader.
+/// ring's drop accounting — same policy as the sync reader.
 fn forward_tokio(tx: &Sender<OwnedTransfer>, transfer: Transfer<'_>) -> bool {
     tx.blocking_send(OwnedTransfer::from(transfer)).is_ok()
 }

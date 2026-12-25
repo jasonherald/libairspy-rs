@@ -404,7 +404,7 @@ fn dropped_stream_unblocks_full_channel_and_retains_drain_timeout() {
         device.set_sample_type(SampleType::Raw).expect("RAW");
         let (gate, waiting) = mpsc::channel();
         let mut reads = vec![BulkRead::Fill(1); RAW_BUFFER_COUNT];
-        reads.extend([BulkRead::Gated(gate), BulkRead::WaitForStop]);
+        reads.extend([BulkRead::GatedFill(0, gate), BulkRead::WaitForStop]);
         usb.script_bulk(reads);
         usb.script_drain(vec![BulkRead::Timeout]);
         let stream = run(device.rx_stream_async()).expect("start");
