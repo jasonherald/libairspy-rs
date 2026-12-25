@@ -19,13 +19,17 @@ use crate::wav::WavParams;
 /// `AIRSPY_RX_VERSION` in `airspy_rx.c`.
 pub const AIRSPY_RX_VERSION: &str = "1.0.5 23 April 2016";
 
-/// Best-effort RX diagnostics. A broken stderr must never interrupt power
-/// cleanup or WAV finalization. Only capture and cleanup determine status.
+mod diagnostics;
+pub use diagnostics::diagnostic;
+
+/// Best-effort RX diagnostics. Only capture and cleanup determine status.
 #[macro_export]
 macro_rules! rx_diagnostic {
     ($($arg:tt)*) => {{
         use std::io::Write as _;
-        let _ = writeln!(std::io::stderr(), $($arg)*);
+        let mut message = Vec::new();
+        let _ = writeln!(&mut message, $($arg)*);
+        $crate::rx_cli::diagnostic(message);
     }};
 }
 
@@ -40,8 +44,9 @@ fn parse_sample_rate(input: &str) -> Result<u32, &'static str> {
     Ok(value)
 }
 
-const LOSS_NOTICE: &str =
-    "Dropped frames are reported on stderr. Any reported loss sets exit status 1 after capture.";
+const LOSS_NOTICE: &str = "Dropped frames are reported on stderr. Any reported loss sets exit status 1 after capture.\n\
+    A sample write or finalization taking over one second also sets exit status 1.\n\
+    A stalled stderr reader may miss diagnostics.";
 
 /// The `airspy_rx` command line — one field per C getopt flag (the
 /// doc comments double as `--help` text).

@@ -1,7 +1,6 @@
 //! Ownership of RX and bias power in the capture tool. The library
 //! leaves bias control entirely to the application.
 
-use std::io::Write;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -12,7 +11,7 @@ use libairspy_rs::{Device, Error};
 
 use super::{
     Config, Destination, LOOP_SLEEP, RATE_TO_MSPS, RateTracker, RxShared, Transfer,
-    finalize_output, frame_unit, on_transfer, print_error, report_capture, wav_header_placeholder,
+    finalize_output, frame_unit, on_transfer, print_error, report_capture, writer::Writer,
 };
 
 /// Discard at least 1/100 s (10 ms) of output frames after setup. On the
@@ -129,8 +128,7 @@ impl<R: Radio> Session<R> {
 
     fn stream_loop(&mut self, shared: &Mutex<RxShared>, interrupted: &AtomicBool, unit: &str) {
         while !interrupted.load(Ordering::SeqCst) && self.radio.streaming() {
-            // A full stderr can block indefinitely. Never print while we
-            // may own power, or wait on a callback holding the writer lock.
+            // Never print while we may own power.
             if !self.bias_pending
                 && let Ok(state) = shared.try_lock()
             {
@@ -143,13 +141,17 @@ impl<R: Radio> Session<R> {
                     rx_diagnostic!("Streaming at {rate:>5.3} MSPS, dropped {dropped} {unit}");
                 }
             }
-            std::thread::sleep(LOOP_SLEEP);
+            // The signal handler can wake the owner between rate updates.
+            // The flag is authoritative even if a wake was consumed by I/O.
+            if !interrupted.load(Ordering::SeqCst) {
+                std::thread::park_timeout(LOOP_SLEEP);
+            }
         }
     }
 
     fn shutdown(mut self) -> bool {
         self.accepting.store(false, Ordering::Release);
-        // Retry a failed OFF before stop_rx can block joining a writer.
+        // Retry a failed OFF before stop_rx joins the driver callback.
         // Drop makes one final attempt after stop if both requests failed.
         // Complete all power commands before writing any diagnostics.
         let bias = self.disable_bias();
@@ -188,33 +190,23 @@ impl<R: Radio> Drop for Session<R> {
 }
 
 #[allow(clippy::cast_precision_loss)]
-fn prepare_output(
-    config: &Config,
-    mut destination: Destination,
-    rate: u32,
-) -> Result<RxShared, ()> {
+fn prepare_output(config: &Config, destination: Destination, rate: u32) -> Result<RxShared, ()> {
     let limit = config.limit_num_samples.then_some(config.bytes_to_xfer);
-    let remaining = if let Destination::Wav(buffer) = &mut destination {
-        // No samples are buffered yet. Write directly so an unsuccessful
-        // placeholder is never retried by BufWriter on drop.
-        let file = buffer.get_mut();
-        file.write_all(&wav_header_placeholder())
-            .and_then(|()| file.flush())
-            .map_err(|err| {
-                rx_diagnostic!("Failed to write WAV header to {}: {err}", config.path);
-            })?;
+    let remaining = if matches!(destination, Destination::Wav(_)) {
         let cap = config.wav_params.max_data_bytes();
         Some(limit.unwrap_or(cap).min(cap))
     } else {
         limit
     };
+    let writer = Writer::start(destination).map_err(|err| {
+        rx_diagnostic!("Failed to prepare output {}: {err}", config.path);
+    })?;
     Ok(RxShared {
-        destination: Some(destination),
+        writer: Some(writer),
         tracker: RateTracker::new(rate as f32),
         dropped_frames: 0,
         settling_frames: rate.div_ceil(SETTLING_INTERVALS_PER_SECOND),
         remaining,
-        buf: Vec::new(),
         write_error: None,
     })
 }
