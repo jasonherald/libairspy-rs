@@ -48,164 +48,71 @@ const RATE_WINDOW_BUFFERS: u32 = 50;
 /// `average_rate += 0.2f * (rate - average_rate)`.
 const RATE_EWMA_WEIGHT: f32 = 0.2;
 
-/// Accumulate a hex significand (digits around an optional point).
-/// Returns `(mantissa, scale, consumed)` where `scale` is a binary
-/// exponent correction: digits beyond f64 precision shift the scale
-/// up instead of overflowing the mantissa, and fraction digits shift
-/// it down — so a long token like `0x1` + 300 zeros + `p-1193` keeps
-/// its value (128.0) instead of degenerating to `inf * 0 = NaN`.
-/// `None` when no hex digit is present (strtod's no-conversion case).
-fn hex_significand(bytes: &[u8]) -> Option<(f64, i32, usize)> {
-    /// Beyond 2^52 another hex digit no longer fits f64's mantissa.
-    const MANTISSA_CAP: f64 = 4_503_599_627_370_496.0; // 2^52
-    let mut mantissa = 0.0f64;
-    let mut scale = 0i32;
-    let mut digits = 0usize;
-    let mut pos = 0usize;
-    while let Some(d) = bytes.get(pos).and_then(|b| char::from(*b).to_digit(16)) {
-        if mantissa < MANTISSA_CAP {
-            mantissa = mantissa * 16.0 + f64::from(d);
-        } else {
-            // The digit is below f64 precision; keep its place value.
-            scale = scale.saturating_add(4);
-        }
-        digits += 1;
-        pos += 1;
-    }
-    if bytes.get(pos) == Some(&b'.') {
-        let mut after = pos + 1;
-        while let Some(d) = bytes.get(after).and_then(|b| char::from(*b).to_digit(16)) {
-            if mantissa < MANTISSA_CAP {
-                mantissa = mantissa * 16.0 + f64::from(d);
-                scale = scale.saturating_sub(4);
-            }
-            // Fraction digits beyond precision are below one ulp.
-            digits += 1;
-            after += 1;
-        }
-        // The point joins the token only when digits exist at all
-        // (strtod: "0x.p" has no significand and does not convert).
-        if digits > 0 {
-            pos = after;
-        }
-    }
-    (digits > 0).then_some((mantissa, scale, pos))
-}
-
-/// The optional `p`/`P` binary-exponent suffix; returns the exponent,
-/// or 0 when `p` is absent or followed by no digit (longest match —
-/// a bare `p` is not part of the token).
-fn binary_exponent(bytes: &[u8]) -> i32 {
-    if !matches!(bytes.first(), Some(b'p' | b'P')) {
-        return 0;
-    }
-    let mut pos = 1;
-    let negative = match bytes.get(pos) {
-        Some(b'-') => {
-            pos += 1;
-            true
-        }
-        Some(b'+') => {
-            pos += 1;
-            false
-        }
-        _ => false,
+/// Parse the part after `0x`. Like the C tool, allow an optional point
+/// and an optional signed decimal exponent in powers of two.
+#[allow(clippy::cast_precision_loss)]
+fn hex_mhz(input: &str) -> Option<f64> {
+    const BITS_PER_DIGIT: i32 = 4;
+    let (digits, exponent) = match input.split_once(['p', 'P']) {
+        Some((digits, exp)) => (digits, exp.parse::<i32>().ok()?),
+        None => (input, 0),
     };
-    let mut exp_digits = 0usize;
-    let mut value = 0i32;
-    while let Some(d) = bytes.get(pos).and_then(|b| char::from(*b).to_digit(10)) {
-        // Saturating: powi over/underflows to inf/0 exactly as strtod
-        // does for out-of-range exponents.
-        #[allow(clippy::cast_possible_wrap)]
-        let d = d as i32;
-        value = value.saturating_mul(10).saturating_add(d);
-        exp_digits += 1;
-        pos += 1;
+    let (whole, fraction) = digits.split_once('.').unwrap_or((digits, ""));
+    if whole.is_empty() && fraction.is_empty() {
+        return None;
     }
-    if exp_digits == 0 {
-        return 0;
-    }
-    if negative { -value } else { value }
-}
 
-/// C99's `0x` significand with an optional `p`/`P` binary exponent
-/// (`strtod` accepts e.g. `0x1p10` = 1024.0 and `0x1A` = 26.0):
-/// the significand's scale correction and the exponent combine into
-/// one `powi`. `None` when no hex digit follows the prefix —
-/// strtod's longest match is then the bare `0`.
-fn hex_float_prefix(bytes: &[u8]) -> Option<f64> {
-    let (mantissa, scale, consumed) = hex_significand(bytes)?;
-    let exponent = binary_exponent(&bytes[consumed..]);
-    Some(mantissa * 2.0f64.powi(exponent.saturating_add(scale)))
-}
-
-/// `strtod(s, NULL)`'s longest-valid-prefix parse over the forms the
-/// tool sees: optional whitespace and sign, then either a decimal
-/// significand with an optional `e` exponent or a C99 `0x` hex float
-/// with an optional `p` binary exponent. The `inf`/`nan` spellings
-/// are not recognized (they parse as 0; both 0 and the C values fail
-/// the frequency range check identically).
-fn strtod_prefix(s: &str) -> f64 {
-    let trimmed = s.trim_start_matches([' ', '\t', '\n', '\x0B', '\x0C', '\r']);
-    let bytes = trimmed.as_bytes();
-    let mut pos = 0;
-    let negative = bytes.first() == Some(&b'-');
-    if matches!(bytes.first(), Some(b'+' | b'-')) {
-        pos += 1;
-    }
-    if bytes.get(pos) == Some(&b'0')
-        && matches!(bytes.get(pos + 1), Some(b'x' | b'X'))
-        && let Some(value) = hex_float_prefix(&bytes[pos + 2..])
-    {
-        return if negative { -value } else { value };
-    }
-    let int_digits = bytes[pos..]
-        .iter()
-        .take_while(|b| b.is_ascii_digit())
-        .count();
-    pos += int_digits;
-    let mut frac_digits = 0;
-    if bytes.get(pos) == Some(&b'.') {
-        frac_digits = bytes[pos + 1..]
-            .iter()
-            .take_while(|b| b.is_ascii_digit())
-            .count();
-        pos += 1 + frac_digits;
-    }
-    if int_digits == 0 && frac_digits == 0 {
-        return 0.0;
-    }
-    if matches!(bytes.get(pos), Some(b'e' | b'E')) {
-        let mut exp_pos = pos + 1;
-        if matches!(bytes.get(exp_pos), Some(b'+' | b'-')) {
-            exp_pos += 1;
-        }
-        let exp_digits = bytes[exp_pos..]
-            .iter()
-            .take_while(|b| b.is_ascii_digit())
-            .count();
-        // The exponent is only part of the number when at least one
-        // digit follows, matching strtod's longest-match rule.
-        if exp_digits > 0 {
-            pos = exp_pos + exp_digits;
+    // Fold the point and skipped digits into the exponent before scaling.
+    // Even a long significand can represent a valid frequency, e.g. a
+    // one followed by 300 zeros with exponent -1193 gives 128 MHz.
+    let mut shift = -i32::try_from(fraction.len())
+        .ok()?
+        .checked_mul(BITS_PER_DIGIT)?;
+    let mut mantissa = 0_u64;
+    for c in whole.chars().chain(fraction.chars()) {
+        let digit = c.to_digit(16)?;
+        // Keep at least two bits past f64 precision. A nonzero tail
+        // sets the low bit so the final cast rounds ties correctly.
+        if mantissa < 1 << (f64::MANTISSA_DIGITS + 1) {
+            mantissa = (mantissa << BITS_PER_DIGIT) | u64::from(digit);
+        } else {
+            mantissa |= u64::from(digit != 0);
+            shift = shift.checked_add(BITS_PER_DIGIT)?;
         }
     }
-    trimmed[..pos].parse().unwrap_or(0.0)
+    Some(mantissa as f64 * 2.0_f64.powi(exponent.checked_add(shift)?))
 }
 
-/// The `-f` branch in `airspy_rx.c` `main()`: `strtod(optarg, NULL) *
-/// FREQ_ONE_MHZ`, with results above `FREQ_HZ_MAX` becoming
-/// `UINT_MAX` so the later range check rejects them. (Rust's
-/// saturating float→int cast replaces C's out-of-range cast UB; both
-/// land outside the accepted range.)
+/// Parse `airspy_rx -f` in MHz and return whole Hz. Keep the C tool's
+/// double-precision scaling and truncation, but require the entire number
+/// to parse. Accept decimal (`e` exponent) and hexadecimal (`0x` with
+/// optional `p` exponent), including leading C whitespace and a plus sign.
+///
+/// # Errors
+///
+/// Rejects malformed, non-finite and out-of-range frequencies. The lower
+/// bound is inclusive and the upper bound is exclusive.
 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-pub fn parse_freq_mhz(s: &str) -> u32 {
-    let freq_hz = strtod_prefix(s) * f64::from(FREQ_ONE_MHZ);
-    if freq_hz <= f64::from(FREQ_HZ_MAX) {
-        freq_hz as u32
-    } else {
-        u32::MAX
+pub fn parse_freq_mhz(input: &str) -> Result<u32, String> {
+    let number = input.trim_start_matches([' ', '\t', '\n', '\x0B', '\x0C', '\r']);
+    let unsigned = number.strip_prefix('+').unwrap_or(number);
+    let mhz = match unsigned.get(..2) {
+        Some("0x" | "0X") => hex_mhz(&unsigned[2..]),
+        _ => number.parse::<f64>().ok(),
     }
+    .ok_or("argument error: frequency_MHz requires a complete decimal or hexadecimal number")?;
+    let hz = mhz * f64::from(FREQ_ONE_MHZ);
+    if !hz.is_finite() {
+        return Err("argument error: frequency_MHz must be finite".into());
+    }
+    if !(f64::from(FREQ_HZ_MIN)..f64::from(FREQ_HZ_MAX)).contains(&hz) {
+        return Err(format!(
+            "argument error: expected {} <= frequency_MHz < {}",
+            FREQ_HZ_MIN / FREQ_ONE_MHZ,
+            FREQ_HZ_MAX / FREQ_ONE_MHZ
+        ));
+    }
+    Ok(hz as u32)
 }
 
 /// The streaming-rate bookkeeping from `rx_callback` in `airspy_rx.c`:
@@ -349,55 +256,114 @@ mod tests {
     }
 
     #[test]
-    fn parse_freq_mhz_uses_strtod_prefix_semantics() {
-        // The -f branch: strtod(optarg, NULL) * 1e6, then values above
-        // FREQ_HZ_MAX become UINT_MAX (rejected by the later range
-        // check); strtod parses the longest valid prefix and yields 0
-        // when nothing parses.
-        assert_eq!(parse_freq_mhz("100"), 100_000_000);
-        assert_eq!(parse_freq_mhz("0.1"), 100_000);
-        assert_eq!(parse_freq_mhz("12.5e1"), 125_000_000);
-        assert_eq!(parse_freq_mhz(" 100"), 100_000_000);
-        assert_eq!(parse_freq_mhz("100abc"), 100_000_000);
-        assert_eq!(parse_freq_mhz("1900"), 1_900_000_000);
-        assert_eq!(parse_freq_mhz("2000"), u32::MAX);
-        assert_eq!(parse_freq_mhz("abc"), 0);
-        assert_eq!(parse_freq_mhz(""), 0);
-        // A negative parse cannot reach the valid range either way.
-        assert!(parse_freq_mhz("-100") < FREQ_HZ_MIN);
+    fn frequency_accepts_complete_decimal_scientific_and_hex_values() {
+        for (input, hz) in [
+            ("100", 100_000_000),
+            (" \t+97.5", 97_500_000),
+            ("97.", 97_000_000),
+            (".975E+2", 97_500_000),
+            ("975e-1", 97_500_000),
+            ("0x1A", 26_000_000),
+            ("0x1p10", 1_024_000_000),
+            ("+0X.8P+6", 32_000_000),
+            ("0xC3.p-1", 97_500_000),
+            ("0x61.8", 97_500_000),
+        ] {
+            assert_eq!(parse_freq_mhz(input), Ok(hz), "{input}");
+        }
     }
 
     #[test]
-    fn parse_freq_mhz_accepts_c99_hex_floats() {
-        // strtod accepts the C99 hexadecimal form: 0x1p10 = 1024.0
-        // (so -f 0x1p10 is a valid 1024 MHz in the C tool), 0x1A = 26.0
-        // (binary exponent optional), 0x.8p1 = 1.0.
-        assert_eq!(parse_freq_mhz("0x1p10"), 1_024_000_000);
-        assert_eq!(parse_freq_mhz("0x1A"), 26_000_000);
-        assert_eq!(parse_freq_mhz("0x.8p1"), 1_000_000);
-        // Longest match: a bare `p` or trailing garbage is not
-        // consumed.
-        assert_eq!(parse_freq_mhz("0x1Ap"), 26_000_000);
-        assert_eq!(parse_freq_mhz("0x1p1zz"), 2_000_000);
-        assert_eq!(parse_freq_mhz("0x1p+4"), 16_000_000);
-        // No hex digit after 0x: strtod's longest match is the bare
-        // leading zero.
-        assert_eq!(parse_freq_mhz("0xp3"), 0);
-        assert_eq!(parse_freq_mhz("0x.p3"), 0);
-        // Sign applies; negatives cannot reach the valid range.
-        assert!(parse_freq_mhz("-0x1p10") < FREQ_HZ_MIN);
-        // Out-of-range binary exponents saturate like strtod's
-        // overflow (rejected by the caller's range check either way).
-        assert_eq!(parse_freq_mhz("0x1p99999"), u32::MAX);
-        // A long significand must not overflow before the exponent
-        // applies: 0x1 followed by 300 zeros with p-1193 is exactly
-        // 2^(1200 - 1193) = 128.0, i.e. a valid 128 MHz.
+    fn frequency_rejects_suffixes_and_incomplete_numbers() {
+        for input in [
+            "",
+            " ",
+            "abc",
+            ".",
+            "++100",
+            "100abc",
+            "97.5garbage",
+            "100 ",
+            "100\n",
+            "100\0",
+            "97.5µ",
+            "97.5.1",
+            "9.75e1MHz",
+            "97e",
+            "97E+",
+            "97e-",
+            "0x",
+            "0xp3",
+            "0x.p3",
+            "0x+61",
+            "0x61.8.0",
+            "0x61g",
+            "0x1Ap",
+            "0x61P-",
+            "0x61p+",
+            "0x1p7zz",
+            "0x61p0p0",
+            "0x61p2147483648",
+        ] {
+            let error = parse_freq_mhz(input).expect_err(input);
+            assert!(error.contains("complete"), "{input:?}: {error}");
+        }
+    }
+
+    #[test]
+    fn frequency_rejects_non_finite_values_and_overflow() {
+        for input in ["NaN", "+inf", "-Infinity", "1e999", "1e308", "0x1p99999"] {
+            let error = parse_freq_mhz(input).expect_err(input);
+            assert!(error.contains("finite"), "{input}: {error}");
+        }
+    }
+
+    #[test]
+    fn frequency_range_is_half_open_and_fractional_hz_truncate() {
+        for input in [
+            "-100",
+            "-0x1p10",
+            "0",
+            "23.9999999",
+            "0x17.ffff",
+            "1900",
+            "0x76c",
+            "2e3",
+        ] {
+            assert!(parse_freq_mhz(input).is_err(), "{input}");
+        }
+        for (input, hz) in [
+            ("24", FREQ_HZ_MIN),
+            ("0x18", FREQ_HZ_MIN),
+            ("24.0000005", 24_000_000),
+            ("97.5000019", 97_500_001),
+            ("0x61.80001", 97_500_000),
+            ("1899.999999", FREQ_HZ_MAX - 1),
+            ("1899.9999999", FREQ_HZ_MAX - 1),
+        ] {
+            assert_eq!(parse_freq_mhz(input), Ok(hz), "{input}");
+        }
+    }
+
+    #[test]
+    fn frequency_accounts_for_the_entire_hex_significand() {
         let long = format!("0x1{}p-1193", "0".repeat(300));
-        assert_eq!(parse_freq_mhz(&long), 128_000_000);
-        // The same shifting on the fraction side: a long fraction
-        // tail below precision does not disturb the value.
-        let frac = format!("0x1.{}p3", "0".repeat(300));
-        assert_eq!(parse_freq_mhz(&frac), 8_000_000);
+        assert_eq!(parse_freq_mhz(&long), Ok(128_000_000));
+        let bad_tail = format!("0x1{}gp-1197", "0".repeat(300));
+        assert!(parse_freq_mhz(&bad_tail).is_err());
+        let frac = format!("0x.{}8p1208", "0".repeat(300));
+        assert_eq!(parse_freq_mhz(&frac), Ok(128_000_000));
+        assert!(parse_freq_mhz(&format!("{frac}z")).is_err());
+    }
+
+    #[test]
+    fn frequency_rounds_to_double_before_truncating_hz_like_c() {
+        // 32.000001 MHz scales to 32000000.999999996 Hz in binary64.
+        // The hex midpoint rounds to the same even significand. A nonzero
+        // tail above the midpoint rounds up, crossing a whole Hz.
+        assert_eq!(parse_freq_mhz("32.000001"), Ok(32_000_000));
+        assert_eq!(parse_freq_mhz("0x1.0000008637bd08p5"), Ok(32_000_000));
+        assert_eq!(parse_freq_mhz("0x1.0000008637bd08001p5"), Ok(32_000_001));
     }
 
     #[test]

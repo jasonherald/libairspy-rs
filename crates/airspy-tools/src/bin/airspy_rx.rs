@@ -587,6 +587,31 @@ mod tests {
     }
 
     #[test]
+    fn only_valid_frequencies_reach_capture_setup() {
+        for (input, expected_hz) in [
+            ("97.5garbage", None),
+            ("97e+", None),
+            ("0x61p", None),
+            ("NaN", None),
+            ("23.9999999", None),
+            ("1900", None),
+            ("24", Some(24_000_000)),
+            ("9.75e1", Some(97_500_000)),
+            ("0xC3p-1", Some(97_500_000)),
+            ("1899.9999999", Some(1_899_999_999)),
+        ] {
+            let args = Args::try_parse_from(["airspy_rx", "-r", "-", "-f", input]).expect("args");
+            let mut started_with = None;
+            let status = run_cli(&args, |config| {
+                started_with = Some(config.freq_hz);
+                0
+            });
+            assert_eq!(started_with, expected_hz, "{input}");
+            assert_eq!(status, i32::from(expected_hz.is_none()), "{input}");
+        }
+    }
+
+    #[test]
     fn capture_setup_checks_the_full_byte_count_even_in_wav_mode() {
         // 2^62 default IQ pairs would require 2^64 bytes.
         let max = u64::MAX / 4;

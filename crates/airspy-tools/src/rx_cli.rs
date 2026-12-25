@@ -44,6 +44,16 @@ fn parse_sample_rate(input: &str) -> Result<u32, &'static str> {
     Ok(value)
 }
 
+fn frequency_help() -> String {
+    format!(
+        "Set frequency in MHz ({} <= f < {}, default {}). Use decimal (97.5), \
+         scientific (9.75e1) or hexadecimal (0x61.8 or 0xC3p-1) without units",
+        FREQ_HZ_MIN / FREQ_ONE_MHZ,
+        FREQ_HZ_MAX / FREQ_ONE_MHZ,
+        DEFAULT_FREQ_HZ / FREQ_ONE_MHZ
+    )
+}
+
 const CAPTURE_NOTICE: &str = "The stop reason is reported on stderr. A clean stop at a limit or by signal returns 0.\n\
     Setup, RX, output or cleanup failures return 1.\n\
     Dropped frames are reported on stderr. Any reported loss sets exit status 1 after capture.\n\
@@ -79,7 +89,7 @@ pub struct Args {
     pub packing: Option<u32>,
 
     /// Set frequency in MHz
-    #[arg(short = 'f', value_name = "frequency_MHz")]
+    #[arg(short = 'f', value_name = "frequency_MHz", help = frequency_help())]
     pub freq_mhz: Option<String>,
 
     /// Set a table index (0-63) or output Hz (at least 1000000) for the selected type
@@ -146,12 +156,7 @@ pub fn usage() {
     rx_diagnostic!("[-s serial_number_64bits]: Open device with specified 64bits serial number");
     rx_diagnostic!("[-p packing]: Set packing for samples, ");
     rx_diagnostic!(" 1=enabled(12bits packed), 0=disabled(default 16bits not packed)");
-    rx_diagnostic!(
-        "[-f frequency_MHz]: Set frequency in MHz between [{}, {}] (default {}MHz)",
-        FREQ_HZ_MIN / FREQ_ONE_MHZ,
-        FREQ_HZ_MAX / FREQ_ONE_MHZ,
-        DEFAULT_FREQ_HZ / FREQ_ONE_MHZ
-    );
+    rx_diagnostic!("[-f frequency_MHz]: {}", frequency_help());
     rx_diagnostic!("[-a sample_rate]: Set a table index (0-63) or output Hz (at least 1000000)");
     rx_diagnostic!("[-t sample_type]: Set sample type, ");
     rx_diagnostic!(
@@ -253,25 +258,6 @@ fn sample_type_from_u32(value: u32) -> Option<SampleType> {
     }
 }
 
-/// The `-f` handling from `airspy_rx.c` `main()`: parse with strtod
-/// semantics, enforce `[FREQ_HZ_MIN, FREQ_HZ_MAX[`, default 900 MHz.
-fn resolve_freq(args: &Args) -> Result<u32, String> {
-    let Some(s) = &args.freq_mhz else {
-        return Ok(DEFAULT_FREQ_HZ);
-    };
-    let hz = parse_freq_mhz(s);
-    if (FREQ_HZ_MIN..FREQ_HZ_MAX).contains(&hz) {
-        Ok(hz)
-    } else {
-        Err(format!(
-            "argument error: frequency_MHz={:.6} MHz and shall be between [{}, {}[ MHz",
-            f64::from(hz) / f64::from(FREQ_ONE_MHZ),
-            FREQ_HZ_MIN / FREQ_ONE_MHZ,
-            FREQ_HZ_MAX / FREQ_ONE_MHZ
-        ))
-    }
-}
-
 /// Check the destination in C's validation order. With `-w`, defer
 /// automatic naming until the sample format has been validated.
 fn explicit_capture_path(
@@ -336,7 +322,10 @@ pub fn build_config(args: &Args, timestamp: Timestamp) -> Result<Config, String>
         None => Some(SampleType::Int16Iq),
         Some(v) => sample_type_from_u32(v),
     };
-    let freq_hz = resolve_freq(args)?;
+    let freq_hz = args
+        .freq_mhz
+        .as_deref()
+        .map_or(Ok(DEFAULT_FREQ_HZ), parse_freq_mhz)?;
     let explicit_path = explicit_capture_path(args, sample_type)?;
     if let Some(p) = args.packing
         && p > 1
@@ -506,6 +495,19 @@ mod tests {
         ] {
             assert_eq!(parse(&["-w", "-a", input]).sample_rate, Some(expected));
         }
+    }
+
+    #[test]
+    fn frequency_help_matches_the_validated_limits_and_default() {
+        let help = Args::try_parse_from(["airspy_rx", "--help"])
+            .err()
+            .expect("help")
+            .to_string();
+        assert!(help.contains(&frequency_help()), "{help}");
+        assert!(help.contains("24 <= f < 1900, default 900"), "{help}");
+        let error = build_config(&parse(&["-w", "-f", "1900"]), Timestamp::UNIX_EPOCH)
+            .expect_err("exclusive upper bound");
+        assert!(error.contains("24 <= frequency_MHz < 1900"), "{error}");
     }
 
     #[test]

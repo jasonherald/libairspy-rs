@@ -43,6 +43,11 @@ by crates.io publishes of `libairspy-rs`.
   status 1 if the driver reports a disconnect, failed receiver OFF,
   worker panic or USB drain timeout, even if the final stop succeeds
   ([#140](https://github.com/jasonherald/libairspy-rs/issues/140)).
+- `airspy_rx -f` now rejects malformed frequencies before opening the
+  radio. Use `-f 97.5` for 97.5 MHz. Inputs such as `97.5MHz` and
+  `97.5e+` previously tuned to 97.5 MHz silently. Help now matches the
+  existing limits of 24 MHz inclusive and 1900 MHz exclusive
+  ([#136](https://github.com/jasonherald/libairspy-rs/issues/136)).
 
 ### Development
 

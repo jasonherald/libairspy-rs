@@ -295,6 +295,21 @@ one little-endian 16-bit word, even with USB packing enabled.
 
 ### Tuning and the first recorded samples
 
+`airspy_rx -f` takes a frequency in MHz from **24 inclusive to 1900
+exclusive**. The default is 900 MHz. Use a decimal number (`97.5`),
+scientific notation (`9.75e1`) or hexadecimal (`0x61.8` or `0xC3p-1`).
+All four examples tune to 97,500,000 Hz. The optional exponent uses
+powers of ten after `e` and powers of two after `p`. Uppercase `E`, `P`
+and `0X` work too.
+
+Leading ASCII whitespace and a leading `+` are accepted. Omit units and
+trailing whitespace. The tool rejects incomplete numbers, extra text
+and non-finite values before opening a radio or output file. As in the
+C tool, conversion uses double precision and truncates fractional Hz.
+For example, `-f 97.5000019` requests 97,500,001 Hz. Binary rounding can
+also put a value just below a whole Hz, so `-f 32.000001` requests
+32,000,000 Hz.
+
 `airspy_rx` tunes in standby before starting RX. This keeps
 transfers from the previous frequency out of the new
 stream. The firmware [saves the frequency](https://github.com/airspy/airspyone_firmware/blob/v1.0.0-rc10-6/common/r820t.c#L579-L595)
