@@ -129,7 +129,7 @@ fn truncated_wav_fails_even_on_cancellation_and_keeps_the_original_bytes() {
         let original = vec![0x5a; len];
         fs::write(&path, &original).expect("truncate");
         let ok = finalize_output(&config, &Mutex::new(output), FIXTURE_RATE_HZ);
-        assert_eq!(capture_status(ok, Some(0), true), 1, "{len} bytes");
+        assert_eq!(capture_status(ok, Some(0), true, 0), 1, "{len} bytes");
         assert_eq!(fs::read(&path).expect("original file"), original);
     }
 }
@@ -195,7 +195,7 @@ fn failed_write_only_finalizes_a_whole_number_of_iq_frames() {
     ] {
         let script = Script::default();
         let mut radio = FakeRadio::new(&script);
-        radio.settled_frames = FRAMES;
+        radio.settled_drops = &[0; FRAMES];
         let writer = ShortWriter {
             file: fs::File::create(&path).expect("fixture"),
             left: WAV_HEADER_LEN + payload,

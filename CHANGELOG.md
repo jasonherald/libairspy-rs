@@ -26,6 +26,14 @@ by crates.io publishes of `libairspy-rs`.
   of dropped samples
   ([#115](https://github.com/jasonherald/libairspy-rs/issues/115)).
 
+### Capture tool
+
+- `airspy_rx` now reports dropped I/Q pairs or ADC samples on stderr.
+  It keeps recording and finalizes the output, then exits with status 1
+  for any reported recording loss, even when the requested sample count
+  was reached or a signal stopped RX
+  ([#120](https://github.com/jasonherald/libairspy-rs/issues/120)).
+
 ### Development
 
 - Updated the development toolchain to Rust 1.101.0 and refreshed the

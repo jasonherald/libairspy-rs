@@ -49,6 +49,8 @@ fn print_error(context: &str, err: &Error) {
 struct RxShared {
     destination: Option<Destination>,
     tracker: RateTracker,
+    /// A capture can span many full-width u64 driver loss reports.
+    dropped_frames: u128,
     /// Minimum number of output frames still to discard at startup.
     settling_frames: u32,
     /// Remaining byte budget: the `-n` limit, the WAV data cap, or
@@ -94,6 +96,11 @@ fn on_transfer(
     state.buf.clear();
     extend_sample_bytes(&mut state.buf, &transfer.samples);
     let bytes_to_write = apply_byte_budget(&mut state.remaining, state.buf.len());
+    // Loss precedes this block. Count the whole report even when the
+    // budget takes only a prefix, but ignore an empty capture (-n 0).
+    if bytes_to_write != 0 {
+        state.dropped_frames += u128::from(transfer.dropped_samples);
+    }
 
     let Some(destination) = state.destination.as_mut() else {
         return false;
@@ -405,25 +412,46 @@ fn configure_receiver(
     apply(gain)
 }
 
-/// The exit summary from C `main()`: cancel/exit message, total time
-/// from the first packet, and the windowed average speed.
-#[allow(clippy::cast_precision_loss)]
-fn print_summary(config: &Config, shared: &Mutex<RxShared>, started: Instant, show_cancel: bool) {
-    if show_cancel {
-        rx_diagnostic!("\nUser cancel, exiting...");
+/// The driver already counts frames in these units, even for packed RAW.
+fn frame_unit(config: &Config) -> &'static str {
+    if config.wav_params.channels() == 2 {
+        "I/Q pairs"
     } else {
-        rx_diagnostic!("\nExiting...");
+        "ADC samples"
     }
+}
 
-    let (total_time, global_average_rate, rate_samples) = {
+/// Report the final counts after RX shutdown and output finalization.
+#[allow(clippy::cast_precision_loss)]
+fn report_capture(
+    config: &Config,
+    shared: &Mutex<RxShared>,
+    started: Instant,
+    cleanup_ok: bool,
+    cancelled: bool,
+) -> i32 {
+    let (total_time, global_average_rate, rate_samples, remaining, dropped) = {
         let state = lock_shared(shared);
         (
             started.elapsed().as_secs_f64() - state.tracker.t_start.unwrap_or(0.0),
             state.tracker.global_average_rate,
             state.tracker.rate_samples,
+            state.remaining,
+            state.dropped_frames,
         )
     };
+    // Preserve C's cancel text on budget exhaustion. This display decision
+    // is independent of recording loss and cannot override the exit status.
+    if cancelled || (cleanup_ok && remaining == Some(0)) {
+        rx_diagnostic!("\nUser cancel, exiting...");
+    } else {
+        rx_diagnostic!("\nExiting...");
+    }
     rx_diagnostic!("Total time: {total_time:5.4} s");
+    rx_diagnostic!("Dropped frames ({}): {dropped}", frame_unit(config));
+    if dropped != 0 {
+        rx_diagnostic!("Warning: the driver dropped samples during capture");
+    }
     if rate_samples > 0 {
         rx_diagnostic!(
             "Average speed {:2.4} MSPS {}",
@@ -435,6 +463,7 @@ fn print_summary(config: &Config, shared: &Mutex<RxShared>, started: Instant, sh
             }
         );
     }
+    capture_status(cleanup_ok, remaining, cancelled, dropped)
 }
 
 /// The handler only signals the owner. It must not block on diagnostics
@@ -460,15 +489,21 @@ fn run<D: ReceiverSetup + capture::Radio>(
 
 /// Normal stops are a signal, the `-n` limit or the WAV size cap.
 /// An open-ended capture has no byte limit and should run until signalled.
-fn capture_status(output_ok: bool, remaining: Option<u64>, exit_requested: bool) -> i32 {
-    if !output_ok {
+fn capture_status(
+    cleanup_ok: bool,
+    remaining: Option<u64>,
+    exit_requested: bool,
+    dropped: u128,
+) -> i32 {
+    if !cleanup_ok {
         return 1;
     }
     if !exit_requested && remaining != Some(0) {
         rx_diagnostic!("Capture incomplete: RX stopped unexpectedly");
         return 1;
     }
-    0
+    // Reaching the byte limit or receiving a signal cannot undo a gap.
+    i32::from(dropped != 0)
 }
 
 /// Flush after RX shutdown and finish WAV on the original open file.
@@ -925,21 +960,29 @@ mod tests {
 
     #[test]
     fn unexpected_stop_fails_continuous_and_unfinished_captures() {
-        assert_eq!(capture_status(true, None, false), 1);
-        assert_eq!(capture_status(true, Some(1), false), 1);
+        assert_eq!(capture_status(true, None, false, 0), 1);
+        assert_eq!(capture_status(true, Some(1), false, 0), 1);
     }
 
     #[test]
     fn reaching_sample_count_or_wav_cap_is_successful() {
-        assert_eq!(capture_status(true, Some(0), false), 0);
-        assert_eq!(capture_status(true, Some(0), true), 0);
+        assert_eq!(capture_status(true, Some(0), false, 0), 0);
+        assert_eq!(capture_status(true, Some(0), true, 0), 0);
+    }
+
+    #[test]
+    fn loss_fails_even_a_completed_or_cancelled_capture() {
+        assert_eq!(capture_status(true, Some(0), false, 1), 1);
+        assert_eq!(capture_status(true, Some(0), true, 1), 1);
+        assert_eq!(capture_status(true, Some(8192), true, 1), 1);
+        assert_eq!(capture_status(true, None, true, 1), 1);
     }
 
     #[test]
     fn cancellation_allows_partial_capture_but_never_masks_output_failure() {
-        assert_eq!(capture_status(true, None, true), 0);
-        assert_eq!(capture_status(true, Some(8192), true), 0);
-        assert_eq!(capture_status(false, Some(8192), true), 1);
-        assert_eq!(capture_status(false, Some(0), false), 1);
+        assert_eq!(capture_status(true, None, true, 0), 0);
+        assert_eq!(capture_status(true, Some(8192), true, 0), 0);
+        assert_eq!(capture_status(false, Some(8192), true, 0), 1);
+        assert_eq!(capture_status(false, Some(0), false, 0), 1);
     }
 }

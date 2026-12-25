@@ -11,8 +11,8 @@ use libairspy_rs::stream::MAX_RX_BACKLOG_BLOCKS;
 use libairspy_rs::{Device, Error};
 
 use super::{
-    Config, Destination, LOOP_SLEEP, RATE_TO_MSPS, RateTracker, RxShared, Transfer, capture_status,
-    finalize_output, lock_shared, on_transfer, print_error, print_summary, wav_header_placeholder,
+    Config, Destination, LOOP_SLEEP, RATE_TO_MSPS, RateTracker, RxShared, Transfer,
+    finalize_output, frame_unit, on_transfer, print_error, report_capture, wav_header_placeholder,
 };
 
 /// Discard at least 1/100 s (10 ms) of output frames after setup. On the
@@ -127,7 +127,7 @@ impl<R: Radio> Session<R> {
         Ok(())
     }
 
-    fn stream_loop(&mut self, shared: &Mutex<RxShared>, interrupted: &AtomicBool) {
+    fn stream_loop(&mut self, shared: &Mutex<RxShared>, interrupted: &AtomicBool, unit: &str) {
         while !interrupted.load(Ordering::SeqCst) && self.radio.streaming() {
             // A full stderr can block indefinitely. Never print while we
             // may own power, or wait on a callback holding the writer lock.
@@ -135,8 +135,13 @@ impl<R: Radio> Session<R> {
                 && let Ok(state) = shared.try_lock()
             {
                 let rate = state.tracker.average_rate * RATE_TO_MSPS;
+                let dropped = state.dropped_frames;
                 drop(state);
-                rx_diagnostic!("Streaming at {rate:>5.3} MSPS");
+                if dropped == 0 {
+                    rx_diagnostic!("Streaming at {rate:>5.3} MSPS");
+                } else {
+                    rx_diagnostic!("Streaming at {rate:>5.3} MSPS, dropped {dropped} {unit}");
+                }
             }
             std::thread::sleep(LOOP_SLEEP);
         }
@@ -206,6 +211,7 @@ fn prepare_output(
     Ok(RxShared {
         destination: Some(destination),
         tracker: RateTracker::new(rate as f32),
+        dropped_frames: 0,
         settling_frames: rate.div_ceil(SETTLING_INTERVALS_PER_SECOND),
         remaining,
         buf: Vec::new(),
@@ -271,7 +277,7 @@ pub(super) fn record(
         session.start(config, Arc::clone(&shared), started, interrupted)
     };
     if setup.is_ok() && !interrupted.load(Ordering::SeqCst) {
-        session.stream_loop(&shared, interrupted);
+        session.stream_loop(&shared, interrupted, frame_unit(config));
     }
 
     // A signal during teardown must not hide an unexpected stream end.
@@ -285,13 +291,7 @@ pub(super) fn record(
         }
         return 1;
     }
-    let remaining = lock_shared(&shared).remaining;
-    let ok = stopped && output_ok;
-    // C prints "User cancel" on budget exhaustion too. Preserve the text
-    // without treating a completed budget as a signal for the exit status.
-    let show_cancel = cancelled || (ok && remaining == Some(0));
-    print_summary(config, &shared, started, show_cancel);
-    let status = capture_status(ok, remaining, cancelled);
+    let status = report_capture(config, &shared, started, stopped && output_ok, cancelled);
     rx_diagnostic!("done");
     status
 }
