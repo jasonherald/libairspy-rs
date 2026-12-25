@@ -46,8 +46,10 @@ fn parse_sample_rate(input: &str) -> Result<u32, &'static str> {
 
 fn frequency_help() -> String {
     format!(
-        "Set frequency in MHz ({} <= f < {}, default {}). Use decimal (97.5), \
-         scientific (9.75e1) or hexadecimal (0x61.8 or 0xC3p-1) without units",
+        "Set frequency in MHz ({} <= f < {}, default {}). Omit units.\n\
+         Use decimal (97.5), scientific (9.75e1) or hexadecimal (0x61.8 or 0xC3p-1).\n\
+         Conversion uses double precision and truncates fractional Hz.\n\
+         Binary rounding makes 32.000001 MHz tune to 32,000,000 Hz.",
         FREQ_HZ_MIN / FREQ_ONE_MHZ,
         FREQ_HZ_MAX / FREQ_ONE_MHZ,
         DEFAULT_FREQ_HZ / FREQ_ONE_MHZ
@@ -503,8 +505,18 @@ mod tests {
             .err()
             .expect("help")
             .to_string();
-        assert!(help.contains(&frequency_help()), "{help}");
+        for line in frequency_help().lines() {
+            assert!(help.contains(line), "{help}");
+        }
         assert!(help.contains("24 <= f < 1900, default 900"), "{help}");
+        assert!(
+            help.contains("double precision and truncates fractional Hz"),
+            "{help}"
+        );
+        assert!(
+            help.contains("32.000001 MHz tune to 32,000,000 Hz"),
+            "{help}"
+        );
         let error = build_config(&parse(&["-w", "-f", "1900"]), Timestamp::UNIX_EPOCH)
             .expect_err("exclusive upper bound");
         assert!(error.contains("24 <= frequency_MHz < 1900"), "{error}");

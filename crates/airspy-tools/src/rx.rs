@@ -73,6 +73,8 @@ fn hex_mhz(input: &str) -> Option<f64> {
         let digit = c.to_digit(16)?;
         // Keep at least two bits past f64 precision. A nonzero tail
         // sets the low bit so the final cast rounds ties correctly.
+        // Leading zeros leave the accumulator at zero. The last shift
+        // takes at most 54 bits to 58, safely inside a u64.
         if mantissa < 1 << (f64::MANTISSA_DIGITS + 1) {
             mantissa = (mantissa << BITS_PER_DIGIT) | u64::from(digit);
         } else {
@@ -343,6 +345,15 @@ mod tests {
         ] {
             assert_eq!(parse_freq_mhz(input), Ok(hz), "{input}");
         }
+    }
+
+    #[test]
+    fn frequency_handles_long_runs_of_leading_hex_zeros() {
+        let zeros = "0".repeat(4096);
+        assert_eq!(parse_freq_mhz(&format!("0x{zeros}61.8")), Ok(97_500_000));
+        assert_eq!(parse_freq_mhz(&format!("0X{zeros}C3p-1")), Ok(97_500_000));
+        assert!(parse_freq_mhz(&format!("0x{zeros}")).is_err());
+        assert!(parse_freq_mhz(&format!("0x{zeros}61g")).is_err());
     }
 
     #[test]
