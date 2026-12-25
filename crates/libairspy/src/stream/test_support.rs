@@ -33,6 +33,42 @@ impl SampleQueue {
 
 pub(super) const WAIT: Duration = Duration::from_secs(5);
 
+/// Poll again only after a wake. A spin loop would hide lost notifications.
+#[cfg(any(feature = "smol", feature = "tokio"))]
+pub(super) fn run<F: Future + Send>(task: F) -> F::Output {
+    use std::sync::Arc;
+    use std::task::{Context, Poll, Wake, Waker};
+
+    struct Notify(mpsc::SyncSender<()>);
+    impl Wake for Notify {
+        fn wake(self: Arc<Self>) {
+            let _ = self.0.try_send(());
+        }
+    }
+
+    let (tx, wake) = mpsc::sync_channel(1);
+    let waker = Waker::from(Arc::new(Notify(tx)));
+    let mut task = std::pin::pin!(task);
+    loop {
+        if let Poll::Ready(output) = task.as_mut().poll(&mut Context::from_waker(&waker)) {
+            return output;
+        }
+        wake.recv_timeout(WAIT).expect("future woke executor");
+    }
+}
+
+/// Drive the public stream with a fresh waker on each request.
+#[cfg(any(feature = "smol", feature = "tokio"))]
+pub(super) fn stream_blocks<S: futures_core::Stream + Unpin + Send>(
+    mut stream: S,
+) -> impl Iterator<Item = S::Item> {
+    std::iter::from_fn(move || {
+        run(std::future::poll_fn(|cx| {
+            std::pin::Pin::new(&mut stream).poll_next(cx)
+        }))
+    })
+}
+
 pub(super) fn bounded(test: impl FnOnce() + Send + 'static) {
     let (done, finished) = mpsc::channel();
     let thread = std::thread::spawn(move || {

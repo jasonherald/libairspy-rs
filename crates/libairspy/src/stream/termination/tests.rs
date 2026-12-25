@@ -288,24 +288,13 @@ fn iterator_reports_disconnect_before_draining_and_after_eof() {
 
 #[cfg(any(feature = "smol", feature = "tokio"))]
 fn drain_stream(
-    stream: &mut (impl futures_core::Stream<Item = crate::reader::OwnedTransfer> + Unpin),
+    stream: &mut (impl futures_core::Stream<Item = crate::reader::OwnedTransfer> + Unpin + Send),
 ) -> (usize, u64) {
-    use std::pin::Pin;
-    use std::task::{Context, Poll, Waker};
-    let mut cx = Context::from_waker(Waker::noop());
-    let deadline = Instant::now() + WAIT;
     let mut count = 0;
     let mut dropped = 0;
-    loop {
-        assert!(Instant::now() < deadline, "stream failed to close");
-        match Pin::new(&mut *stream).poll_next(&mut cx) {
-            Poll::Ready(Some(block)) => {
-                count += 1;
-                dropped += block.dropped_samples;
-            }
-            Poll::Ready(None) => break,
-            Poll::Pending => std::thread::yield_now(),
-        }
+    for block in crate::stream::test_support::stream_blocks(stream) {
+        count += 1;
+        dropped += block.dropped_samples;
     }
     (count, dropped)
 }

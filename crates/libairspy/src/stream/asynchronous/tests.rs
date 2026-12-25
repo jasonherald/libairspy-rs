@@ -10,30 +10,9 @@ use super::*;
 use crate::TransferError;
 use crate::control::tests::mock_device;
 use crate::reader::SampleBlock;
-use crate::stream::test_support::{WAIT, bounded};
+use crate::stream::test_support::{WAIT, bounded, run};
 use crate::stream::{RxStopReason, TRANSFER_COUNT};
 use crate::transport::mock::{BulkRead, MockTransport, wire};
-
-struct Notify(mpsc::SyncSender<()>);
-
-impl Wake for Notify {
-    fn wake(self: Arc<Self>) {
-        let _ = self.0.try_send(());
-    }
-}
-
-// Poll again only after a wake. A spin loop would hide lost notifications.
-fn run<F: Future + Send>(task: F) -> F::Output {
-    let (tx, wake) = mpsc::sync_channel(1);
-    let waker = Waker::from(Arc::new(Notify(tx)));
-    let mut task = std::pin::pin!(task);
-    loop {
-        if let Poll::Ready(output) = task.as_mut().poll(&mut Context::from_waker(&waker)) {
-            return output;
-        }
-        wake.recv_timeout(WAIT).expect("future woke executor");
-    }
-}
 
 fn pending<F: Future>(task: Pin<&mut F>) {
     assert!(

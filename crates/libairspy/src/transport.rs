@@ -578,6 +578,8 @@ pub(crate) mod mock {
         Paced(Duration),
         /// Offer the test a one-shot sender to release this full buffer.
         Gated(mpsc::Sender<mpsc::Sender<()>>),
+        /// Let the test register a waker before ending the stream.
+        GatedDisconnect(mpsc::Sender<mpsc::Sender<()>>),
         /// A short transfer of this many bytes, including zero.
         Short(usize),
         /// A completed transfer with this error status.
@@ -639,6 +641,7 @@ pub(crate) mod mock {
         startup_pause: Mutex<Option<Pause>>,
         drain_pause: Mutex<Option<Pause>>,
         wait_for_consumer: AtomicBool,
+        callback_started: Mutex<Option<mpsc::Sender<()>>>,
         pub(crate) submitted: AtomicUsize,
         pub(crate) cancelled: AtomicUsize,
         pub(crate) drained: AtomicUsize,
@@ -716,6 +719,14 @@ pub(crate) mod mock {
         pub(crate) fn script_bulk_after_consumer_wait(&self, reads: Vec<BulkRead>) {
             self.script_bulk(reads);
             self.wait_for_consumer.store(true, Ordering::SeqCst);
+        }
+
+        /// Observe callback admission in the next session. Each notification
+        /// also proves that every previous send returned.
+        pub(crate) fn observe_callbacks(&self) -> mpsc::Receiver<()> {
+            let (started, calls) = mpsc::channel();
+            *self.callback_started.lock().expect("mock lock") = Some(started);
+            calls
         }
 
         /// Drain the recorded calls (e.g. to discard construction-time
@@ -817,6 +828,12 @@ pub(crate) mod mock {
             std::thread::sleep(offset.saturating_sub(start.elapsed()));
         }
 
+        fn wait_for_stop(&self, timeout: Duration) {
+            while !timeout.is_zero() && self.shared.running() {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+
         fn record_completion(&mut self, slot: BufferSlot, completion: &Rc<Completion>) {
             if self.drain.is_some() {
                 self.transport.drained.fetch_add(1, Ordering::SeqCst);
@@ -909,6 +926,10 @@ pub(crate) mod mock {
                     buffer.extend_fill(buffer.requested_len(), 0);
                     Ok(())
                 }
+                BulkRead::GatedDisconnect(ready) => {
+                    wait_for_release(&ready);
+                    Err(TransferError::Disconnected)
+                }
                 BulkRead::Short(n) => {
                     buffer.extend_fill(n, 0);
                     Ok(())
@@ -925,9 +946,7 @@ pub(crate) mod mock {
                 }
                 BulkRead::WaitForStop => {
                     self.buffers.push_front((slot, completion));
-                    while !timeout.is_zero() && self.shared.running() {
-                        std::thread::sleep(Duration::from_millis(5));
-                    }
+                    self.wait_for_stop(timeout);
                     return None;
                 }
             };
@@ -1045,6 +1064,9 @@ pub(crate) mod mock {
         ) -> Result<()> {
             if let Some(error) = self.bulk_open_error.lock().expect("mock lock").take() {
                 return Err(error);
+            }
+            if let Some(started) = self.callback_started.lock().expect("mock lock").take() {
+                shared.callback_started.set(started).expect("new session");
             }
             if self.wait_for_consumer.swap(false, Ordering::SeqCst) {
                 shared.queue.wait_for_idle_consumer();
