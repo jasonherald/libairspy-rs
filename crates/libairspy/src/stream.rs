@@ -38,6 +38,12 @@ use crate::error::{Error, Result};
 use crate::transfer::{CTRL_TIMEOUT, NO_WINDEX, VENDOR_OUT_REQUEST_TYPE};
 use crate::transport::UsbTransport;
 
+#[cfg(any(feature = "smol", feature = "tokio"))]
+mod asynchronous;
+#[cfg(any(feature = "smol", feature = "tokio"))]
+pub use asynchronous::AsyncTransferStream;
+#[cfg(any(feature = "smol", feature = "tokio"))]
+pub(crate) use asynchronous::PendingRx;
 mod termination;
 pub(crate) use termination::RxStatus;
 pub use termination::{RxRetryCause, RxStopReason, RxTermination};
@@ -471,6 +477,13 @@ pub(crate) struct StreamWorkers {
 }
 
 impl StreamWorkers {
+    fn stop(self, handle: &dyn UsbTransport) -> Result<()> {
+        self.shared.request_stop();
+        let mode_result = self.shared.stop_receiver(handle);
+        self.shared.shutdown();
+        self.join().and(mode_result)
+    }
+
     fn is_current(&self) -> bool {
         let current = std::thread::current().id();
         [&self.reader, &self.consumer]
@@ -616,20 +629,46 @@ impl Device {
         threads: &impl WorkerSpawner,
     ) -> Result<()> {
         let packing_enabled = self.prepare_rx()?;
-        // Clear the halt between confirmed OFF and RX, before the reader
-        // claims the endpoint (#75). Like C, ignore a failed halt clear.
-        let _ = self.usb_handle().clear_halt(BULK_ENDPOINT);
-        self.rx_off_confirmed = false;
-        let workers = set_receiver_mode(self.usb_handle(), ReceiverMode::Rx)
-            .and_then(|()| self.spawn_workers(callback, packing_enabled, threads))
-            .inspect_err(|_| {
-                // RX may be on even if the status stage or a thread spawn
-                // failed. Record the OFF result and keep the original error.
-                let _ = self.stop_rx();
-            })?;
+        let workers = Self::start_prepared(
+            &self.usb_handle_arc(),
+            self.sample_type(),
+            packing_enabled,
+            callback,
+            threads,
+            &mut self.rx_off_confirmed,
+        )?;
         self.rx_status = Some(Arc::clone(&workers.shared.status));
         self.set_stream_workers(Some(workers));
         Ok(())
+    }
+
+    fn start_prepared(
+        handle: &Arc<dyn UsbTransport>,
+        sample_type: SampleType,
+        packing_enabled: bool,
+        callback: impl FnMut(Transfer<'_>) -> bool + Send + 'static,
+        threads: &impl WorkerSpawner,
+        off_confirmed: &mut bool,
+    ) -> Result<StreamWorkers> {
+        // Clear the halt between confirmed OFF and RX, before the reader
+        // claims the endpoint (#75). Like C, ignore a failed halt clear.
+        let _ = handle.clear_halt(BULK_ENDPOINT);
+        *off_confirmed = false;
+        set_receiver_mode(handle.as_ref(), ReceiverMode::Rx)
+            .and_then(|()| {
+                Self::spawn_workers(
+                    Arc::clone(handle),
+                    sample_type,
+                    callback,
+                    packing_enabled,
+                    threads,
+                )
+            })
+            .inspect_err(|_| {
+                // RX may be on even if the status stage or a thread spawn
+                // failed. Record the OFF result and keep the original error.
+                *off_confirmed = set_receiver_mode(handle.as_ref(), ReceiverMode::Off).is_ok();
+            })
     }
 
     /// Confirm that RX is off and return the packing mode for the next stream.
@@ -648,6 +687,10 @@ impl Device {
     /// Calling this from the callback returns [`Error::Busy`].
     pub fn prepare_rx(&mut self) -> Result<bool> {
         self.iq_samplerates()?;
+        #[cfg(any(feature = "smol", feature = "tokio"))]
+        if self.async_rx.is_some() {
+            self.finish_async_rx_blocking()?;
+        }
         let reaped = self.reap_finished_workers()?;
         if !self.rx_off_confirmed {
             // This OFF still completes teardown of the reaped session.
@@ -663,12 +706,12 @@ impl Device {
 
     /// Start both workers or join any live worker before returning an error.
     fn spawn_workers(
-        &self,
+        reader_handle: Arc<dyn UsbTransport>,
+        sample_type: SampleType,
         callback: impl FnMut(Transfer<'_>) -> bool + Send + 'static,
         packing_enabled: bool,
         threads: &impl WorkerSpawner,
     ) -> Result<StreamWorkers> {
-        let sample_type = self.sample_type();
         let shared = Arc::new(StreamShared::new(SampleQueue::for_streaming(
             packing_enabled,
         )));
@@ -683,7 +726,6 @@ impl Device {
             .map_err(|_| Error::Thread)?;
 
         let reader_shared = Arc::clone(&shared);
-        let reader_handle = self.usb_handle_arc();
         let buffer_size = buffer_size_for(packing_enabled);
         let (ready, startup) = ReaderStartup::channel();
         let reader = threads
@@ -756,6 +798,10 @@ impl Device {
     /// [`Error::StreamingThread`]. A simultaneous OFF failure is preserved
     /// in [`RxTermination::receiver_off_error`]. Retry to confirm OFF.
     pub fn stop_rx(&mut self) -> Result<()> {
+        #[cfg(any(feature = "smol", feature = "tokio"))]
+        if self.async_rx.is_some() {
+            return self.finish_async_rx_blocking();
+        }
         let result = self.stop_and_join();
         self.rx_off_confirmed = result.is_ok();
         result
@@ -774,10 +820,7 @@ impl Device {
         let Some(workers) = self.take_stream_workers() else {
             return set_receiver_mode(self.usb_handle(), ReceiverMode::Off);
         };
-        workers.shared.request_stop();
-        let mode_result = workers.shared.stop_receiver(self.usb_handle());
-        workers.shared.shutdown();
-        workers.join().and(mode_result)
+        workers.stop(self.usb_handle())
     }
 
     /// `airspy_is_streaming`: true while RX is accepting samples.
@@ -791,6 +834,10 @@ impl Device {
 
     /// The reader can still own the bulk endpoint after delivery has ended.
     pub(crate) fn reader_active(&self) -> bool {
+        #[cfg(any(feature = "smol", feature = "tokio"))]
+        if self.async_rx.is_some() {
+            return true;
+        }
         self.stream_workers()
             .and_then(|workers| workers.reader.as_ref())
             .is_some_and(|reader| !reader.is_finished())

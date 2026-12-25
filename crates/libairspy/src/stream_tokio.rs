@@ -70,6 +70,7 @@ impl Device {
     /// [`Device::rx_blocks`], with identical backpressure and drop
     /// accounting. Construction synchronously checks endpoint setup
     /// and propagates [`Device::start_rx`] errors before the first poll.
+    /// Use [`Device::rx_stream_async`] for asynchronous startup and shutdown.
     ///
     /// Enable the `tokio` feature and add `futures-core = "0.3"` to import
     /// the `Stream` trait. This example awaits one block on a configured

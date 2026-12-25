@@ -32,10 +32,9 @@ async-channel = { workspace = true, optional = true }
 
 [features]
 default = []
-# Both adapters forward samples from the driver's consumer thread
-# through a bounded channel. No additional worker pool is needed.
-# Tokio uses tokio::sync::mpsc, smol uses async-channel.
-tokio = ["dep:tokio", "dep:futures-core"]
+# The executor-independent async lifecycle uses async-channel under
+# either feature. The synchronous Tokio constructor keeps its mpsc bridge.
+tokio = ["dep:tokio", "dep:futures-core", "dep:async-channel"]
 smol = ["dep:async-channel", "dep:futures-core"]
 
 [package.metadata.docs.rs]

@@ -9,6 +9,15 @@ by crates.io publishes of `libairspy-rs`.
 
 ## [Unreleased]
 
+### Added
+
+- With either `tokio` or `smol`, `device.rx_stream_async().await` starts
+  RX on a background thread. Use `stream.shutdown().await` to check
+  teardown errors or `device.finish_async_rx().await` after cancellation.
+  The existing constructors still start and stop synchronously. Enabling
+  `tokio` now also enables the `async-channel` dependency
+  ([#116](https://github.com/jasonherald/libairspy-rs/issues/116)).
+
 ## [0.4.3] - 2026-12-23
 
 For an existing compatible 0.4.x requirement, run

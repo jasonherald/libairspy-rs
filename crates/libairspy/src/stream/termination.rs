@@ -45,7 +45,8 @@ pub enum RxRetryCause {
 /// Snapshot of why RX ended and any cleanup problems observed so far.
 /// The reason is stable. Cleanup can finish later, even after an iterator
 /// or stream yields `None`. Inspect again after [`Device::stop_rx`] or
-/// dropping the adapter for the final report.
+/// adapter shutdown for the final report. For `rx_stream_async()`, await
+/// `shutdown()` or, after cancellation, `Device::finish_async_rx()`.
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 pub struct RxTermination {
@@ -128,6 +129,10 @@ impl Device {
     /// ```
     #[must_use]
     pub fn rx_termination(&self) -> Option<RxTermination> {
+        #[cfg(any(feature = "smol", feature = "tokio"))]
+        if let Some(status) = self.async_rx.as_deref().and_then(super::PendingRx::status) {
+            return status.snapshot();
+        }
         self.rx_status.as_ref()?.snapshot()
     }
 }

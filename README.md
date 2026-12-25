@@ -126,6 +126,11 @@ output file.
 
 ### Starting RX
 
+On the development branch, enable either `tokio` or `smol` and use
+[`device.rx_stream_async().await`](crates/libairspy/README.md#async-startup-and-shutdown)
+to keep USB setup and shutdown off the executor. Use
+`stream.shutdown().await` to wait for cleanup and check its result.
+
 `start_rx`, `rx_blocks`, `rx_stream_tokio` and `rx_stream_smol` now
 report endpoint setup errors and immediately visible transfer failures
 to the caller. Startup returns once the reader has queued and checked

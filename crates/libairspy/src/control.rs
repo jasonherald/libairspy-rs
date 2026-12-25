@@ -4,6 +4,20 @@ use crate::commands::{Command, GpioPin, GpioPort};
 use crate::device::Device;
 use crate::error::{Error, Result};
 use crate::transfer::{NO_WINDEX, NO_WVALUE};
+use crate::transport::UsbTransport;
+
+/// IN setters put the value in wIndex and require a one-byte status.
+pub(crate) fn in_setter(handle: &dyn UsbTransport, command: Command, index: u16) -> Result<()> {
+    let mut status = [0u8; 1];
+    let n = crate::transfer::vendor_in(handle, command, NO_WVALUE, index, &mut status)?;
+    if n < status.len() {
+        return Err(Error::TransferLengthMismatch {
+            expected: status.len(),
+            actual: n,
+        });
+    }
+    Ok(())
+}
 
 /// `GAIN_COUNT` (airspy.c) — entries in each composite-gain table.
 const GAIN_COUNT: usize = 22;
@@ -87,15 +101,7 @@ impl Device {
     /// with the value in `wIndex`, `result < 1` mapping to the libusb
     /// error.
     pub(crate) fn in_setter(&self, command: Command, index: u16) -> Result<()> {
-        let mut status = [0u8; 1];
-        let n = self.vendor_in(command, NO_WVALUE, index, &mut status)?;
-        if n < status.len() {
-            return Err(Error::TransferLengthMismatch {
-                expected: status.len(),
-                actual: n,
-            });
-        }
-        Ok(())
+        in_setter(self.usb_handle(), command, index)
     }
 
     fn apply_gain(&self, settings: &[GainSetting]) -> Result<()> {
@@ -208,12 +214,17 @@ impl Device {
     }
 
     /// Toggle 12-bit packed transfers (`airspy_set_packing`). Refused
-    /// with [`Error::Busy`] while streaming, like C.
+    /// with [`Error::Busy`] while streaming or until pending async cleanup
+    /// has been collected with `finish_async_rx().await` or [`Device::stop_rx`].
     ///
     /// The driver sizes buffers on the next [`Device::start_rx`]. If the
     /// command fails, retry the setter or let the next start restore the
     /// unpacked default before it reads any samples.
     pub fn set_packing(&mut self, enabled: bool) -> Result<()> {
+        #[cfg(any(feature = "smol", feature = "tokio"))]
+        if self.async_rx.is_some() {
+            return Err(Error::Busy);
+        }
         if self.is_streaming() {
             return Err(Error::Busy);
         }
