@@ -44,7 +44,9 @@ fn parse_sample_rate(input: &str) -> Result<u32, &'static str> {
     Ok(value)
 }
 
-const LOSS_NOTICE: &str = "Dropped frames are reported on stderr. Any reported loss sets exit status 1 after capture.\n\
+const CAPTURE_NOTICE: &str = "The stop reason is reported on stderr. A clean stop at a limit or by signal returns 0.\n\
+    Setup, RX, output or cleanup failures return 1.\n\
+    Dropped frames are reported on stderr. Any reported loss sets exit status 1 after capture.\n\
     A sample write or finalization taking over one second also sets exit status 1.\n\
     A stalled stderr reader may miss diagnostics.";
 
@@ -54,7 +56,7 @@ const LOSS_NOTICE: &str = "Dropped frames are reported on stderr. Any reported l
 #[command(
     name = "airspy_rx",
     about = "Receive Airspy samples into a file",
-    after_help = LOSS_NOTICE,
+    after_help = CAPTURE_NOTICE,
     disable_help_flag = true
 )]
 pub struct Args {
@@ -170,7 +172,7 @@ pub fn usage() {
     rx_diagnostic!("[-n num_samples]: Number of samples to transfer (default is unlimited)");
     rx_diagnostic!(" Packed RAW (-t 5 -p 1) requires a multiple of 8 samples");
     rx_diagnostic!("[-d]: Verbose mode");
-    rx_diagnostic!("{LOSS_NOTICE}");
+    rx_diagnostic!("{CAPTURE_NOTICE}");
 }
 
 /// The validated capture parameters, C's checked globals after the

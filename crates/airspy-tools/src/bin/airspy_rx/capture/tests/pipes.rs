@@ -10,9 +10,10 @@ use std::time::{Duration, Instant};
 
 use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl, fstat};
 use rustix::io::{Errno, write};
-use rustix::process::{Signal, getpid, kill_process};
 
-use super::super::{FIXTURE_RATE_HZ, FakeRadio, SETTLED_IQ, Script, Step, WAV_HEADER_LEN, record};
+use super::super::{
+    FIXTURE_RATE_HZ, FakeRadio, SETTLED_IQ, Script, Step, WAV_HEADER_LEN, interrupt, record,
+};
 use super::{WATCHDOG, capture_config};
 use crate::{
     Config, DO_EXIT, Destination, install_signal_handler, open_output, wav_header_finalized,
@@ -39,13 +40,6 @@ fn fill(fd: impl AsFd) {
         }
     }
     fcntl_setfl(&fd, flags).expect("restore blocking writes");
-}
-
-fn interrupt() {
-    kill_process(getpid(), Signal::TERM).expect("SIGTERM");
-    while !DO_EXIT.load(Ordering::SeqCst) {
-        std::thread::yield_now();
-    }
 }
 
 fn stall_stderr_and_interrupt() {

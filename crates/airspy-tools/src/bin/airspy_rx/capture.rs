@@ -3,16 +3,21 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use airspy_tools::rx_diagnostic;
 use libairspy_rs::stream::MAX_RX_BACKLOG_BLOCKS;
-use libairspy_rs::{Device, Error};
+use libairspy_rs::{Device, Error, RxStopReason};
 
 use super::{
     Config, Destination, LOOP_SLEEP, RATE_TO_MSPS, RateTracker, RxShared, Transfer,
     finalize_output, frame_unit, on_transfer, print_error, report_capture, writer::Writer,
 };
+
+#[path = "capture/end.rs"]
+mod end;
+use end::ReceiverStop;
+pub(super) use end::StopReason;
 
 /// Discard at least 1/100 s (10 ms) of output frames after setup. On the
 /// R2 the first transfer can include ADC startup and tuner calibration.
@@ -32,7 +37,7 @@ pub(super) trait Radio {
     fn tune(&mut self, hz: u32) -> Result<(), Error>;
     fn bias(&mut self, enabled: bool) -> Result<(), Error>;
     fn streaming(&mut self) -> bool;
-    fn stop(&mut self) -> Result<(), Error>;
+    fn stop(&mut self) -> ReceiverStop;
 }
 
 impl Radio for Device {
@@ -55,8 +60,22 @@ impl Radio for Device {
         self.is_streaming()
     }
 
-    fn stop(&mut self) -> Result<(), Error> {
-        self.stop_rx()
+    fn stop(&mut self) -> ReceiverStop {
+        let stop_error = self.stop_rx().err();
+        // Read the report after the join, when cleanup flags are final.
+        let Some(end) = self.rx_termination() else {
+            return ReceiverStop {
+                stop_error,
+                ..ReceiverStop::default()
+            };
+        };
+        ReceiverStop {
+            reason: Some(end.reason),
+            stop_error,
+            off_error: end.receiver_off_error,
+            worker_panicked: end.worker_panicked,
+            drain_timed_out: end.drain_timed_out,
+        }
     }
 }
 
@@ -76,7 +95,7 @@ impl<R: Radio> Session<R> {
         &mut self,
         config: &Config,
         shared: Arc<Mutex<RxShared>>,
-        started: Instant,
+        elapsed: impl Fn() -> Duration + Send + 'static,
         interrupted: &AtomicBool,
     ) -> Result<(), SetupError> {
         // Unlike airspy_rx.c, tune in confirmed standby before start_rx
@@ -103,7 +122,7 @@ impl<R: Radio> Session<R> {
                     backlog -= 1;
                     return true;
                 }
-                on_transfer(&shared, started, sample_type, packing, &transfer)
+                on_transfer(&shared, elapsed(), sample_type, packing, &transfer)
             })
             .map_err(|err| SetupError::Command("airspy_start_rx()", err))?;
 
@@ -149,7 +168,7 @@ impl<R: Radio> Session<R> {
         }
     }
 
-    fn shutdown(mut self) -> bool {
+    fn shutdown(mut self) -> (Option<RxStopReason>, bool) {
         self.accepting.store(false, Ordering::Release);
         // Retry a failed OFF before stop_rx joins the driver callback.
         // Drop makes one final attempt after stop if both requests failed.
@@ -164,10 +183,8 @@ impl<R: Radio> Session<R> {
         if let Err(err) = &retry {
             print_error("airspy_set_rf_bias(false) retry", err);
         }
-        if let Err(err) = &stop {
-            print_error("airspy_stop_rx()", err);
-        }
-        bias.is_ok() && stop.is_ok()
+        let receiver_ok = stop.report_cleanup();
+        (stop.reason, bias.is_ok() && receiver_ok)
     }
 
     fn disable_bias(&mut self) -> Result<(), Error> {
@@ -228,7 +245,7 @@ fn setup_capture(
     config: &Config,
     rate: u32,
     open: impl FnOnce(&Config) -> Result<Destination, ()>,
-    install_handler: impl FnOnce() -> Result<(), ()>,
+    install_handler: impl FnOnce() -> std::io::Result<()>,
 ) -> Result<Arc<Mutex<RxShared>>, ()> {
     validate_output_rate(config, rate).map_err(|message| rx_diagnostic!("{message}"))?;
 
@@ -237,12 +254,13 @@ fn setup_capture(
     // only sets a flag and cannot cancel a blocking open.
     let output = prepare_output(config, open(config)?, rate)?;
     let shared = Arc::new(Mutex::new(output));
-    rx_diagnostic!("Stop with Ctrl-C");
-    if install_handler().is_err() {
+    if let Err(err) = install_handler() {
         // Replace the WAV placeholder with a valid empty header.
         finalize_output(config, &shared, rate);
+        rx_diagnostic!("Failed to install signal handler: {err}");
         return Err(());
     }
+    rx_diagnostic!("Stop with Ctrl-C");
     Ok(shared)
 }
 
@@ -251,31 +269,46 @@ pub(super) fn record(
     config: &Config,
     rate: u32,
     open: impl FnOnce(&Config) -> Result<Destination, ()>,
-    install_handler: impl FnOnce() -> Result<(), ()>,
+    install_handler: impl FnOnce() -> std::io::Result<()>,
     interrupted: &AtomicBool,
 ) -> i32 {
     let Ok(shared) = setup_capture(config, rate, open, install_handler) else {
         return 1;
     };
+    let started = Instant::now();
+    record_prepared(radio, config, rate, &shared, interrupted, move || {
+        started.elapsed()
+    })
+}
+
+fn record_prepared(
+    radio: impl Radio,
+    config: &Config,
+    rate: u32,
+    shared: &Arc<Mutex<RxShared>>,
+    interrupted: &AtomicBool,
+    elapsed: impl Fn() -> Duration + Clone + Send + 'static,
+) -> i32 {
     let mut session = Session {
         radio,
         accepting: Arc::default(),
         bias_pending: false,
     };
-    let started = Instant::now();
     let setup = if interrupted.load(Ordering::SeqCst) {
         Ok(())
     } else {
-        session.start(config, Arc::clone(&shared), started, interrupted)
+        session.start(config, Arc::clone(shared), elapsed.clone(), interrupted)
     };
     if setup.is_ok() && !interrupted.load(Ordering::SeqCst) {
-        session.stream_loop(&shared, interrupted, frame_unit(config));
+        session.stream_loop(shared, interrupted, frame_unit(config));
     }
 
-    // A signal during teardown must not hide an unexpected stream end.
-    let cancelled = interrupted.load(Ordering::SeqCst);
-    let stopped = session.shutdown();
-    let output_ok = finalize_output(config, &shared, rate);
+    // Freeze both the signal and elapsed time before shutdown. A late
+    // signal or a slow flush must not change the reported stop.
+    let signal = interrupted.load(Ordering::SeqCst);
+    let duration = elapsed();
+    let (receiver, cleanup_ok) = session.shutdown();
+    let output_ok = finalize_output(config, shared, rate);
     if let Err(error) = setup {
         match error {
             SetupError::Command(name, err) => print_error(name, &err),
@@ -283,8 +316,12 @@ pub(super) fn record(
         }
         return 1;
     }
-    let status = report_capture(config, &shared, started, stopped && output_ok, cancelled);
-    rx_diagnostic!("done");
+    let remaining = super::lock_shared(shared).remaining;
+    let reason = StopReason::classify(config, receiver, remaining, signal, output_ok);
+    let status = report_capture(config, shared, duration, reason, cleanup_ok);
+    if status == 0 {
+        rx_diagnostic!("done");
+    }
     status
 }
 

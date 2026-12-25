@@ -3,7 +3,7 @@
 use std::io::{self, Write};
 use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use super::super::prepare_output;
 use super::{FIXTURE_RATE_HZ, SETTLED_IQ, block, capture_config};
@@ -46,7 +46,7 @@ fn start_callback(
     let callback = std::thread::spawn(move || {
         let more = on_transfer(
             &producer,
-            Instant::now(),
+            Duration::ZERO,
             SampleType::Int16Iq,
             false,
             &block(&SETTLED_IQ, 7),

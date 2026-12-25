@@ -36,7 +36,7 @@ fn capture(config: &Config, script: &Script, after_open: impl FnOnce()) -> i32 {
         open_output,
         || {
             after_open();
-            script.step(Handler).then_some(()).ok_or(())
+            script.install_handler()
         },
         &script.interrupted,
     )
@@ -53,7 +53,7 @@ fn record_at_index_zero(config: &Config, selected_hz: u32, script: &Script) -> i
             script.step(Open);
             open_output(config)
         },
-        || script.step(Handler).then_some(()).ok_or(()),
+        || script.install_handler(),
         &script.interrupted,
     )
 }
@@ -269,7 +269,7 @@ fn failed_capture(failure: Failure) -> (Vec<u8>, Script) {
         &config,
         FIXTURE_RATE_HZ,
         |_| Ok(Destination::wav(output)),
-        || script.step(Handler).then_some(()).ok_or(()),
+        || script.install_handler(),
         &script.interrupted,
     );
     assert_eq!(status, 1, "{failure:?}");

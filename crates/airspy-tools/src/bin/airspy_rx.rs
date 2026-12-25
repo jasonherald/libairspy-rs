@@ -1,13 +1,14 @@
 //! Port of `airspy_rx.c`: capture samples to a file (or stdout) with
 //! sample-type, rate, frequency, gain, packing, bias-T, and
-//! sample-count controls, plus SDR#-compatible WAV output. Console
-//! output and the runtime sequence track the C tool so the two can be
-//! diffed; deviations from upstream bugs are documented inline.
+//! sample-count controls, plus SDR#-compatible WAV output. The stop
+//! summary intentionally differs from C. Its main loop can set `do_exit`
+//! at the sample limit and print "User cancel". Here the summary names
+//! the limit and reserves cancellation for a signal.
 
 use std::io::{self, BufWriter, Seek, SeekFrom, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard};
-use std::time::Instant;
+use std::time::Duration;
 
 use airspy_tools::rx::{
     FD_BUFFER_SIZE, RateTracker, apply_byte_budget, extend_sample_bytes, frame_count,
@@ -24,6 +25,7 @@ use libairspy_rs::{Device, Error};
 
 #[path = "airspy_rx/capture.rs"]
 mod capture;
+use capture::StopReason;
 #[path = "airspy_rx/output.rs"]
 mod output;
 #[path = "airspy_rx/writer.rs"]
@@ -79,7 +81,7 @@ fn lock_shared(shared: &Mutex<RxShared>) -> MutexGuard<'_, RxShared> {
 /// budget, and write the block; returning `false` is C's `-1` stop.
 fn on_transfer(
     shared: &Mutex<RxShared>,
-    started: Instant,
+    elapsed: Duration,
     sample_type: SampleType,
     packing: bool,
     transfer: &Transfer<'_>,
@@ -92,9 +94,7 @@ fn on_transfer(
         state.settling_frames = state.settling_frames.saturating_sub(frames);
         return true;
     }
-    state
-        .tracker
-        .on_block(frames, started.elapsed().as_secs_f64());
+    state.tracker.on_block(frames, elapsed.as_secs_f64());
 
     let Some(mut writer) = state.writer.take() else {
         return false;
@@ -443,27 +443,23 @@ fn frame_unit(config: &Config) -> &'static str {
 fn report_capture(
     config: &Config,
     shared: &Mutex<RxShared>,
-    started: Instant,
+    elapsed: Duration,
+    reason: StopReason,
     cleanup_ok: bool,
-    cancelled: bool,
 ) -> i32 {
-    let (total_time, global_average_rate, rate_samples, remaining, dropped) = {
+    let (total_time, global_average_rate, rate_samples, dropped) = {
         let state = lock_shared(shared);
         (
-            started.elapsed().as_secs_f64() - state.tracker.t_start.unwrap_or(0.0),
+            state
+                .tracker
+                .t_start
+                .map_or(0.0, |start| (elapsed.as_secs_f64() - start).max(0.0)),
             state.tracker.global_average_rate,
             state.tracker.rate_samples,
-            state.remaining,
             state.dropped_frames,
         )
     };
-    // Preserve C's cancel text on budget exhaustion. This display decision
-    // is independent of recording loss and cannot override the exit status.
-    if cancelled || (cleanup_ok && remaining == Some(0)) {
-        rx_diagnostic!("\nUser cancel, exiting...");
-    } else {
-        rx_diagnostic!("\nExiting...");
-    }
+    rx_diagnostic!("\n{}", reason.message());
     rx_diagnostic!("Total time: {total_time:5.4} s");
     rx_diagnostic!("Dropped frames ({}): {dropped}", frame_unit(config));
     if dropped != 0 {
@@ -480,52 +476,31 @@ fn report_capture(
             }
         );
     }
-    capture_status(cleanup_ok, remaining, cancelled, dropped)
+    reason.status(cleanup_ok, dropped)
 }
 
 /// The handler only signals the owner. It must not block on diagnostics
 /// or run USB commands. The termination feature also covers TERM and HUP.
-fn install_signal_handler() -> Result<(), ()> {
+fn install_signal_handler() -> io::Result<()> {
     let owner = std::thread::current();
     ctrlc::set_handler(move || {
         DO_EXIT.store(true, Ordering::SeqCst);
         owner.unpark();
     })
-    .map_err(|err| {
-        rx_diagnostic!("Failed to install signal handler: {err}");
-    })
+    .map_err(io::Error::other)
 }
 
 fn run<D: ReceiverSetup + capture::Radio>(
     config: &Config,
     open: impl FnOnce(Option<u64>) -> libairspy_rs::Result<D>,
     output: impl FnOnce(&Config) -> Result<Destination, ()>,
-    handler: impl FnOnce() -> Result<(), ()>,
+    handler: impl FnOnce() -> io::Result<()>,
     interrupted: &AtomicBool,
 ) -> i32 {
     let Ok((device, rate)) = open_configured_device(config, open) else {
         return 1;
     };
     capture::record(device, config, rate, output, handler, interrupted)
-}
-
-/// Normal stops are a signal, the `-n` limit or the WAV size cap.
-/// An open-ended capture has no byte limit and should run until signalled.
-fn capture_status(
-    cleanup_ok: bool,
-    remaining: Option<u64>,
-    exit_requested: bool,
-    dropped: u128,
-) -> i32 {
-    if !cleanup_ok {
-        return 1;
-    }
-    if !exit_requested && remaining != Some(0) {
-        rx_diagnostic!("Capture incomplete: RX stopped unexpectedly");
-        return 1;
-    }
-    // Reaching the byte limit or receiving a signal cannot undo a gap.
-    i32::from(dropped != 0)
 }
 
 /// Flush after RX shutdown and finish WAV on the original open file.
@@ -577,7 +552,7 @@ fn rewrite_wav_header(
 #[cfg(test)]
 mod tests {
     use super::{
-        Args, CaptureStep, Config, Error, RateDevice, SampleType, build_config, capture_status,
+        Args, CaptureStep, Config, Error, RateDevice, SampleType, StopReason, build_config,
         configure_receiver, configure_samplerate, format_samplerate, rewrite_wav_header, run_cli,
         wav_header_placeholder,
     };
@@ -983,29 +958,58 @@ mod tests {
 
     #[test]
     fn unexpected_stop_fails_continuous_and_unfinished_captures() {
-        assert_eq!(capture_status(true, None, false, 0), 1);
-        assert_eq!(capture_status(true, Some(1), false, 0), 1);
+        for remaining in [None, Some(1), Some(0)] {
+            let end = StopReason::classify(&capture_config(&[]), None, remaining, false, true);
+            assert_eq!(end, StopReason::Unexpected(None));
+            assert_eq!(end.status(true, 0), 1);
+        }
     }
 
     #[test]
     fn reaching_sample_count_or_wav_cap_is_successful() {
-        assert_eq!(capture_status(true, Some(0), false, 0), 0);
-        assert_eq!(capture_status(true, Some(0), true, 0), 0);
+        let mut config = capture_config(&["-w", "-n", "1"]);
+        let cap = config.wav_params.max_data_bytes();
+        for (bytes, expected) in [
+            (cap, StopReason::SampleLimit),
+            (cap + 4, StopReason::WavLimit),
+        ] {
+            config.bytes_to_xfer = bytes;
+            for signal in [false, true] {
+                let end = StopReason::classify(
+                    &config,
+                    Some(libairspy_rs::RxStopReason::Callback),
+                    Some(0),
+                    signal,
+                    true,
+                );
+                assert_eq!(end, expected);
+                assert_eq!(end.status(true, 0), 0);
+            }
+        }
     }
 
     #[test]
     fn loss_fails_even_a_completed_or_cancelled_capture() {
-        assert_eq!(capture_status(true, Some(0), false, 1), 1);
-        assert_eq!(capture_status(true, Some(0), true, 1), 1);
-        assert_eq!(capture_status(true, Some(8192), true, 1), 1);
-        assert_eq!(capture_status(true, None, true, 1), 1);
+        for end in [
+            StopReason::SampleLimit,
+            StopReason::WavLimit,
+            StopReason::Cancelled,
+        ] {
+            assert_eq!(end.status(true, 1), 1);
+            assert_eq!(end.status(false, 0), 1);
+        }
     }
 
     #[test]
     fn cancellation_allows_partial_capture_but_never_masks_output_failure() {
-        assert_eq!(capture_status(true, None, true, 0), 0);
-        assert_eq!(capture_status(true, Some(8192), true, 0), 0);
-        assert_eq!(capture_status(false, Some(8192), true, 0), 1);
-        assert_eq!(capture_status(false, Some(0), false, 0), 1);
+        let config = capture_config(&[]);
+        for remaining in [None, Some(8192), Some(0)] {
+            let clean = StopReason::classify(&config, None, remaining, true, true);
+            assert_eq!(clean, StopReason::Cancelled);
+            assert_eq!(clean.status(true, 0), 0);
+            let failed = StopReason::classify(&config, None, remaining, true, false);
+            assert_eq!(failed, StopReason::OutputFailed { signal: true });
+            assert_eq!(failed.status(true, 0), 1);
+        }
     }
 }
