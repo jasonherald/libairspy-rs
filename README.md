@@ -178,6 +178,29 @@ an existing file or FIFO only if it belongs to you or the directory owner.
   The shell opens its own redirects before the tool runs, so
   `-r - > file` cannot protect a previous recording.
 
+### Checking recordings for dropped samples
+
+`airspy_rx` keeps recording after a gap and **exits with status 1 if the
+driver reported any dropped frames**. This applies even when the file
+reaches the requested length, the WAV size limit is reached, or you stop
+with Ctrl-C. The tool keeps the samples it received and finalizes the WAV
+header. It inserts no padding. Only received frames count toward `-n`.
+
+The final summary on stderr includes the total, even when it is zero.
+For example, `Dropped frames (I/Q pairs): 65536` means 65,536 complex
+samples were lost. For real and RAW output the unit is ADC samples,
+including with 12-bit packing. With bias power off, progress messages
+also show the running total after the first loss. With `-b 1`, the tool
+defers the report until after the bias OFF attempts. With `-r -`, stdout
+contains only sample bytes.
+
+This counter covers full blocks the driver discarded when its receive
+queue or buffer pool filled. It counts reports on blocks accepted for
+recording, including the first one and a partially used final block.
+Reports on discarded startup and settling blocks are excluded. USB
+retries, short reads and losses without a later delivered block are
+outside the count, so zero cannot guarantee a gap-free recording.
+
 ### Automatic WAV recordings
 
 `airspy_rx -w` names recordings using the UTC time at setup, the requested

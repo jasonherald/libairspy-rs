@@ -13,6 +13,8 @@ use Step::{Data, Flush, Handler, Header, Off, On, Open, Ready, Start, Stop, Stre
 
 #[path = "tests/command.rs"]
 mod command;
+#[path = "tests/loss.rs"]
+mod loss;
 #[path = "tests/named.rs"]
 mod named;
 #[path = "tests/packed.rs"]
@@ -131,16 +133,17 @@ const SETTLED_IQ: [i16; 2] = [41, -42];
 struct FakeRadio<'a> {
     script: &'a Script,
     deliver: Option<Box<dyn FnOnce(bool) -> bool>>,
-    settled_frames: usize,
+    /// One driver loss report per settled one-frame IQ block.
+    settled_drops: &'static [u64],
     powered: bool,
     checked_ready: bool,
 }
 
-fn block(samples: &[i16]) -> Transfer<'_> {
+fn block(samples: &[i16], dropped_samples: u64) -> Transfer<'_> {
     Transfer {
         samples: Samples::Int16(samples),
         sample_type: SampleType::Int16Iq,
-        dropped_samples: 0,
+        dropped_samples,
     }
 }
 
@@ -149,7 +152,7 @@ impl<'a> FakeRadio<'a> {
         Self {
             script,
             deliver: None,
-            settled_frames: 1,
+            settled_drops: &[0],
             powered: false,
             checked_ready: false,
         }
@@ -172,31 +175,34 @@ impl Radio for FakeRadio<'_> {
         }
         // Deliver enough early callbacks to exceed the settling interval
         // before start returns, even if a worker then fails to start.
+        // Give every discarded block a loss report that must be ignored.
         let early = vec![11; QUEUED_FRAMES * 2];
         for _ in 0..3 {
-            assert!(callback(block(&early)));
+            assert!(callback(block(&early, 1)));
         }
         if !self.script.step(Worker) {
             return Err(Error::StreamingThread);
         }
         let before_power = vec![17; QUEUED_FRAMES * 2];
         let queued = [vec![22; QUEUED_FRAMES * 2], vec![33; QUEUED_FRAMES * 2]];
-        let settled_frames = self.settled_frames;
+        let settled_drops = self.settled_drops;
         self.deliver = Some(Box::new(move |powered| {
             if powered {
                 // The last block includes the tail of the device buffer.
                 for _ in 0..=libairspy_rs::stream::MAX_RX_BACKLOG_BLOCKS {
-                    if !callback(block(&before_power)) {
+                    if !callback(block(&before_power, 1)) {
                         return false;
                     }
                 }
             }
             for samples in &queued {
-                if !callback(block(samples)) {
+                if !callback(block(samples, 1)) {
                     return false;
                 }
             }
-            (0..settled_frames).all(|_| callback(block(&SETTLED_IQ)))
+            settled_drops
+                .iter()
+                .all(|&lost| callback(block(&SETTLED_IQ, lost)))
         }));
         Ok(())
     }
