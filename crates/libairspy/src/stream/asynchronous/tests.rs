@@ -114,11 +114,22 @@ fn cancelled_start_cannot_overlap_a_new_endpoint_or_flash_write() {
         pending(start.as_mut());
         paused.recv_timeout(WAIT).expect("primed");
         drop(start);
+        assert!(device.is_streaming(), "startup still owns the endpoint");
+        assert!(matches!(
+            device.set_sample_type(SampleType::Raw),
+            Err(Error::Busy)
+        ));
         assert!(matches!(device.spiflash_write(0, &[1]), Err(Error::Busy)));
         assert!(matches!(device.set_packing(true), Err(Error::Busy)));
         resume.send(()).expect("cancel startup");
         draining.recv_timeout(WAIT).expect("draining");
         assert!(device.reader_active());
+        assert!(!device.is_streaming(), "delivery has stopped");
+        assert!(matches!(
+            device.set_sample_type(SampleType::Raw),
+            Err(Error::Busy)
+        ));
+        assert!(matches!(device.set_packing(true), Err(Error::Busy)));
         usb.take_recorded();
         usb.script_reads(vec![Ok(vec![0])]);
         device.set_samplerate(0).expect("set rate without clear");
@@ -161,6 +172,80 @@ fn cancelled_shutdown_keeps_the_off_error_for_restart() {
         assert!(matches!(device.spiflash_write(0, &[1]), Err(Error::Busy)));
         assert_eq!(usb.submitted.load(Ordering::SeqCst), TRANSFER_COUNT);
         shutdown(&mut device, &usb);
+    });
+}
+
+#[test]
+fn explicit_stop_retries_uncollected_off_failure_and_preserves_the_report() {
+    bounded(|| {
+        for fail_retry in [false, true] {
+            let (usb, mut device) = mock_device();
+            usb.script_bulk(vec![BulkRead::WaitForStop]);
+            let stream = run(device.rx_stream_async()).expect("start");
+            usb.take_recorded();
+            let retry = if fail_retry {
+                Err(TransferError::Disconnected)
+            } else {
+                Ok(vec![])
+            };
+            usb.script_writes(vec![Err(TransferError::Fault), retry]);
+            drop(stream);
+            let result = device.stop_rx();
+            if fail_retry {
+                assert!(matches!(
+                    result,
+                    Err(Error::Transfer(TransferError::Disconnected))
+                ));
+                assert!(matches!(device.spiflash_write(0, &[1]), Err(Error::Busy)));
+            } else {
+                result.expect("retried OFF");
+            }
+            assert_eq!(device.rx_off_confirmed, !fail_retry);
+            assert!(matches!(
+                device.rx_termination().expect("report").receiver_off_error,
+                Some(Error::Transfer(TransferError::Fault))
+            ));
+            let calls = usb.take_recorded();
+            assert_eq!(calls.len(), 2);
+            assert!(calls.iter().all(|c| c.request == wire::RECEIVER_MODE && c.value == wire::RECEIVER_MODE_OFF));
+        }
+    });
+}
+
+#[test]
+fn device_drop_retries_failed_off_in_background_before_releasing_interface() {
+    bounded(|| {
+        let (usb, mut device) = mock_device();
+        usb.script_bulk(vec![BulkRead::WaitForStop]);
+        let stream = run(device.rx_stream_async()).expect("start");
+        usb.take_recorded();
+        usb.script_writes(vec![Err(TransferError::Fault)]);
+        drop(stream);
+        let deadline = Instant::now() + WAIT;
+        while device.async_rx.as_ref().expect("pending").done.is_empty() {
+            assert!(Instant::now() < deadline, "no OFF result");
+            std::thread::yield_now();
+        }
+        let (retry, resume) = usb.pause_next_control();
+        drop(device);
+        retry.recv_timeout(WAIT).expect("final OFF");
+        assert!(usb.releases.lock().expect("release log").is_empty());
+        resume.send(()).expect("allow release");
+        while usb.releases.lock().expect("release log").is_empty() {
+            assert!(Instant::now() < deadline, "interface never released");
+            std::thread::yield_now();
+        }
+        assert_eq!(
+            *usb.releases.lock().expect("release log"),
+            [(USB_INTERFACE, 2)]
+        );
+        let calls = usb.take_recorded();
+        assert_eq!(calls.len(), 2);
+        assert!(
+            calls
+                .iter()
+                .all(|c| c.request == wire::RECEIVER_MODE && c.value == wire::RECEIVER_MODE_OFF)
+        );
     });
 }
 
@@ -246,6 +331,8 @@ fn implicit_drop_allows_sync_reuse_and_rejects_live_callback() {
         drop(run(device.rx_stream_async()).expect("start"));
         device.prepare_rx().expect("reap async workers");
         assert_eq!(usb.drained.load(Ordering::SeqCst), TRANSFER_COUNT);
+        assert!(!device.is_streaming());
+        device.set_sample_type(SampleType::Raw).expect("idle");
         usb.script_bulk(vec![BulkRead::WaitForStop]);
         device.start_rx(|_| true).expect("sync");
         assert!(matches!(run(device.rx_stream_async()), Err(Error::Busy)));
@@ -265,6 +352,7 @@ fn dropped_stream_unblocks_full_channel_and_retains_drain_timeout() {
         usb.script_bulk(reads);
         usb.script_drain(vec![BulkRead::Timeout]);
         let stream = run(device.rx_stream_async()).expect("start");
+        assert!(stream.device.is_streaming());
         let send = waiting.recv_timeout(WAIT).expect("ninth block");
         let deadline = Instant::now() + WAIT;
         while !stream.rx.is_full() {
@@ -278,6 +366,7 @@ fn dropped_stream_unblocks_full_channel_and_retains_drain_timeout() {
         }
         drop(stream);
         run(device.finish_async_rx()).expect("unblock sender");
+        assert!(!device.is_streaming());
         let end = device.rx_termination().expect("report");
         assert_eq!(end.reason, RxStopReason::Requested);
         assert!(end.drain_timed_out);
@@ -313,15 +402,21 @@ fn no_usb_on_failed_probe_and_unknown_packing_is_retried_off_executor() {
 #[test]
 fn shutdown_reports_reader_panic_and_releases_endpoint() {
     bounded(|| {
-        let (usb, mut device) = mock_device();
-        usb.script_bulk(vec![BulkRead::Unwind]);
-        let mut stream = run(device.rx_stream_async()).expect("start");
-        assert!(run(poll_fn(|cx| Pin::new(&mut stream).poll_next(cx))).is_none());
-        assert!(matches!(
-            run(stream.shutdown()),
-            Err(Error::StreamingThread)
-        ));
-        assert!(device.rx_termination().expect("report").worker_panicked);
-        shutdown(&mut device, &usb);
+        for explicit in [true, false] {
+            let (usb, mut device) = mock_device();
+            usb.script_bulk(vec![BulkRead::Unwind]);
+            let mut stream = run(device.rx_stream_async()).expect("start");
+            assert!(run(poll_fn(|cx| Pin::new(&mut stream).poll_next(cx))).is_none());
+            let result = if explicit {
+                run(stream.shutdown())
+            } else {
+                drop(stream);
+                device.stop_rx()
+            };
+            assert!(matches!(result, Err(Error::StreamingThread)));
+            assert!(device.rx_termination().expect("report").worker_panicked);
+            assert!(!device.rx_off_confirmed);
+            shutdown(&mut device, &usb);
+        }
     });
 }

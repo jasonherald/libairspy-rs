@@ -109,10 +109,7 @@ impl core::fmt::Debug for Device {
         // the output stable and address-free.
         f.debug_struct("Device")
             .field("supported_samplerates", &self.supported_samplerates)
-            .field(
-                "streaming",
-                &self.workers.as_ref().is_some_and(|w| w.shared.running()),
-            )
+            .field("streaming", &self.is_streaming())
             .finish_non_exhaustive()
     }
 }
@@ -195,13 +192,24 @@ impl Device {
     /// buffer (racing any mid-stream change); this port latches the
     /// type when [`Device::start_rx`] runs, so changing it during an
     /// active stream is refused with [`Error::Busy`] rather than
-    /// silently deferred.
+    /// silently deferred. After cancelling an async stream, collect
+    /// pending cleanup before changing the format.
     pub fn set_sample_type(&mut self, sample_type: SampleType) -> Result<()> {
-        if self.is_streaming() {
+        if self.rx_format_busy() {
             return Err(Error::Busy);
         }
         self.sample_type = sample_type;
         Ok(())
+    }
+
+    /// The async owner keeps the latched format until cleanup is collected,
+    /// even after a stop reason has closed sample delivery.
+    pub(crate) fn rx_format_busy(&self) -> bool {
+        #[cfg(any(feature = "smol", feature = "tokio"))]
+        if self.async_rx.is_some() {
+            return true;
+        }
+        self.is_streaming()
     }
 
     /// The currently selected sample format.

@@ -104,19 +104,26 @@ async fn read_one(device: &mut Device) -> Result<(Option<OwnedTransfer>, Option<
 
 Dropping the stream or cancelling startup or shutdown requests background
 cleanup. Call `device.finish_async_rx().await` to collect the result before
-checking the final report, changing packing or performing maintenance.
+checking the final report, changing sample type or packing, or performing
+maintenance. Both format setters stay busy through cleanup even when
+`is_streaming()` already reports that delivery has stopped.
 An immediate async restart waits for that cleanup and returns any pending
-error before attempting another start. Dropping the device during cleanup
-leaves interface release to the background thread.
+error before attempting another start. On failure the owner thread waits
+until you collect the result or drop the device. A synchronous `stop_rx()`
+can collect the failure and retry receiver OFF in one call. Dropping
+the device with cleanup pending delegates the final OFF retry and
+interface release to the background thread.
 
 `rx_stream_tokio()` and `rx_stream_smol()` still block during construction
-and drop. Device open, configuration, `prepare_rx()`, `stop_rx()` and
+and drop. Device open, configuration, `prepare_rx()`, [`stop_rx()`][stop] and
 ordinary device destruction can also block. Keep those operations off
 the executor. Stop a synchronous callback session before switching APIs.
 
 ### Counting lost samples
 
-The iterator and async streams copy blocks into bounded channels. A
+The iterator and async streams allocate and copy a sample vector per
+block so you can keep it after the callback buffer is reused. Use
+`start_rx()` for borrowed samples. The bounded channels limit queue size. A
 full channel stalls the consumer, just like a slow callback. When the
 reader runs out of buffers or queue slots, it discards full blocks and
 reports the loss on the next block it queues. Sum

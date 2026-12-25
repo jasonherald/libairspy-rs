@@ -9,7 +9,7 @@ by crates.io publishes of `libairspy-rs`.
 
 ## [Unreleased]
 
-### Added
+### Async RX startup and shutdown
 
 - With either `tokio` or `smol`, `device.rx_stream_async().await` starts
   RX on a background thread. Use `stream.shutdown().await` to check

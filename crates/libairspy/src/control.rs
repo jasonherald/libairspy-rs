@@ -221,11 +221,7 @@ impl Device {
     /// command fails, retry the setter or let the next start restore the
     /// unpacked default before it reads any samples.
     pub fn set_packing(&mut self, enabled: bool) -> Result<()> {
-        #[cfg(any(feature = "smol", feature = "tokio"))]
-        if self.async_rx.is_some() {
-            return Err(Error::Busy);
-        }
-        if self.is_streaming() {
+        if self.rx_format_busy() {
             return Err(Error::Busy);
         }
         let result = self.in_setter(Command::SetPacking, u16::from(enabled));

@@ -797,10 +797,22 @@ impl Device {
     /// If either worker panicked, both are joined and this returns
     /// [`Error::StreamingThread`]. A simultaneous OFF failure is preserved
     /// in [`RxTermination::receiver_off_error`]. Retry to confirm OFF.
+    /// For pending async cleanup this waits for the result and retries a
+    /// failed OFF. The first error stays in the stream's report.
     pub fn stop_rx(&mut self) -> Result<()> {
         #[cfg(any(feature = "smol", feature = "tokio"))]
         if self.async_rx.is_some() {
-            return self.finish_async_rx_blocking();
+            match self.finish_async_rx_blocking() {
+                Ok(()) => return Ok(()),
+                Err(err @ (Error::Thread | Error::StreamingThread)) => {
+                    // Preserve the worker failure even if OFF succeeds.
+                    let _ = self.stop_and_join();
+                    return Err(err);
+                }
+                // An explicit stop must attempt recovery itself, even
+                // when the pending async owner's OFF already failed.
+                Err(_) => {}
+            }
         }
         let result = self.stop_and_join();
         self.rx_off_confirmed = result.is_ok();
@@ -824,11 +836,16 @@ impl Device {
     }
 
     /// `airspy_is_streaming`: true while RX is accepting samples.
+    /// This also includes pending async startup, which can still enable RX.
     /// A false result can precede callback completion, USB transfer
     /// cleanup and receiver shutdown.
     /// Use [`Device::stop_rx`] to complete teardown.
     #[must_use]
     pub fn is_streaming(&self) -> bool {
+        #[cfg(any(feature = "smol", feature = "tokio"))]
+        if let Some(pending) = &self.async_rx {
+            return pending.running();
+        }
         self.stream_workers().is_some_and(|w| w.shared.running())
     }
 
