@@ -74,7 +74,11 @@
 //! Sum [`stream::Transfer::dropped_samples`] across deliveries to count
 //! reported gaps. A zero count cannot rule out USB errors or loss at shutdown.
 //!
-//! Dropping a pull adapter stops RX and waits for the workers. After a
+//! With either async feature, `device.rx_stream_async().await` starts RX
+//! off the executor. Await `stream.shutdown()` to check cleanup. Drop requests
+//! background cleanup, which `device.finish_async_rx().await` can collect.
+//! The blocking iterator and the runtime-specific constructors still wait
+//! for workers when their adapters are dropped. After a
 //! callback stream, call [`Device::stop_rx`] from the owner. Check
 //! [`Device::rx_termination`] after teardown for the first stop reason
 //! and cleanup failures, even if stopping succeeded. A new successful

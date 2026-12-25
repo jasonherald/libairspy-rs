@@ -31,7 +31,7 @@ const SERIAL_NUMBER_UNUSED: u64 = 0;
 /// USB interface claimed on open and released on close
 /// (`libusb_claim_interface(dev_handle, 0)` in `airspy_open_device`,
 /// `libusb_release_interface(usb_device, 0)` in `airspy_open_exit`).
-const USB_INTERFACE: u8 = 0;
+pub(crate) const USB_INTERFACE: u8 = 0;
 
 /// Map an `airspy_open_sn`-style serial argument to an optional filter:
 /// `SERIAL_NUMBER_UNUSED` (0) means "open the first device".
@@ -73,7 +73,9 @@ fn predates_packing(version: &str) -> bool {
 /// An open Airspy device with interface 0 claimed.
 ///
 /// Dropping the device releases the interface and closes the USB
-/// handle (`airspy_open_exit` semantics). A device with failed rate discovery
+/// handle (`airspy_open_exit` semantics). Drop can block. If cleanup from
+/// `rx_stream_async()` is pending, the RX owner finishes it and releases
+/// the interface in the background. A device with failed rate discovery
 /// cannot start RX. Dropping it skips the automatic receiver OFF request.
 ///
 /// Gain and AGC setters on a shared device wait for each other. A
@@ -84,6 +86,8 @@ pub struct Device {
     handle: Arc<dyn UsbTransport>,
     supported_samplerates: Result<samplerate::SampleRates>,
     workers: Option<StreamWorkers>,
+    #[cfg(any(feature = "smol", feature = "tokio"))]
+    pub(crate) async_rx: Option<Box<crate::stream::PendingRx>>,
     /// Last successfully started session, including after its workers exit.
     pub(crate) rx_status: Option<Arc<RxStatus>>,
     /// Opening a handle cannot rule out RX left on by a previous process.
@@ -105,10 +109,7 @@ impl core::fmt::Debug for Device {
         // the output stable and address-free.
         f.debug_struct("Device")
             .field("supported_samplerates", &self.supported_samplerates)
-            .field(
-                "streaming",
-                &self.workers.as_ref().is_some_and(|w| w.shared.running()),
-            )
+            .field("streaming", &self.is_streaming())
             .finish_non_exhaustive()
     }
 }
@@ -124,6 +125,8 @@ impl Device {
             handle,
             supported_samplerates,
             workers: None,
+            #[cfg(any(feature = "smol", feature = "tokio"))]
+            async_rx: None,
             rx_status: None,
             rx_off_confirmed: false,
             flash_lock: Mutex::new(()),
@@ -155,17 +158,21 @@ impl Device {
         if let Some(enabled) = self.packing_enabled {
             return Ok(enabled);
         }
-        match self.set_packing(false) {
-            Ok(()) => {}
+        Self::restore_unpacked(self.usb_handle())?;
+        self.packing_enabled = Some(false);
+        Ok(false)
+    }
+
+    pub(crate) fn restore_unpacked(handle: &dyn UsbTransport) -> Result<()> {
+        match crate::control::in_setter(handle, crate::commands::Command::SetPacking, 0) {
             Err(Error::Transfer(nusb::transfer::TransferError::Stall))
-                if crate::board::legacy_version_matches(self.usb_handle(), predates_packing)
+                if crate::board::legacy_version_matches(handle, predates_packing)
                     .unwrap_or(false) =>
             {
-                self.packing_enabled = Some(false);
+                Ok(())
             }
-            Err(err) => return Err(err),
+            result => result,
         }
-        Ok(false)
     }
 
     /// Borrow the underlying USB transport; the vendor-request layer
@@ -185,13 +192,24 @@ impl Device {
     /// buffer (racing any mid-stream change); this port latches the
     /// type when [`Device::start_rx`] runs, so changing it during an
     /// active stream is refused with [`Error::Busy`] rather than
-    /// silently deferred.
+    /// silently deferred. After cancelling an async stream, collect
+    /// pending cleanup before changing the format.
     pub fn set_sample_type(&mut self, sample_type: SampleType) -> Result<()> {
-        if self.is_streaming() {
+        if self.rx_format_busy() {
             return Err(Error::Busy);
         }
         self.sample_type = sample_type;
         Ok(())
+    }
+
+    /// The async owner keeps the latched format until cleanup is collected,
+    /// even after a stop reason has closed sample delivery.
+    pub(crate) fn rx_format_busy(&self) -> bool {
+        #[cfg(any(feature = "smol", feature = "tokio"))]
+        if self.async_rx.is_some() {
+            return true;
+        }
+        self.is_streaming()
     }
 
     /// The currently selected sample format.
@@ -216,6 +234,11 @@ impl Device {
 
 impl Drop for Device {
     fn drop(&mut self) {
+        #[cfg(any(feature = "smol", feature = "tokio"))]
+        if let Some(pending) = self.async_rx.take() {
+            pending.close_device();
+            return;
+        }
         // airspy_close stops streaming before airspy_open_exit releases
         // interface 0. release_interface is a no-op for the nusb
         // transport — dropping the Arc'd Interface (with this Device)

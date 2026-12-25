@@ -77,18 +77,54 @@ USB. Running the capture yourself requires an accessible radio.
    [`start_rx`][callback] lends samples to a callback on the consumer
    thread. Keep it short. Copy any samples you need to retain and avoid
    blocking sends or disk I/O. See [callback shutdown](#stopping-callback-streams).
-4. Check [`rx_termination`][termination] after dropping the iterator or
-   stream, or after calling [`stop_rx`][stop] for a callback. A successful
+4. Check [`rx_termination`][termination] after shutdown. A successful
    stop alone cannot tell you whether RX ended early.
 
-For asynchronous delivery, enable the [`tokio`][tokio] or [`smol`][smol]
-feature on `libairspy-rs`. The examples use `futures-core = "0.3"` for
-the `Stream` trait. Your application supplies the executor. Constructing
-and dropping a stream can block even when polling is asynchronous.
+### Async startup and shutdown
+
+Enable either [`tokio`][tokio] or [`smol`][smol]. Both provide
+`device.rx_stream_async().await`. The stream borrows the configured
+device exclusively. A dedicated thread handles USB setup, receiver OFF
+and worker joins. Both features use `async-channel` for this path.
+Your application supplies the executor and `futures-core = "0.3"` for
+the `Stream` trait.
+
+```rust
+use futures_core::Stream;
+use libairspy_rs::{Device, Result, RxTermination, reader::OwnedTransfer};
+use std::{future::poll_fn, pin::Pin};
+
+async fn read_one(device: &mut Device) -> Result<(Option<OwnedTransfer>, Option<RxTermination>)> {
+    let mut stream = device.rx_stream_async().await?;
+    let block = poll_fn(|cx| Pin::new(&mut stream).poll_next(cx)).await;
+    stream.shutdown().await?;
+    Ok((block, device.rx_termination()))
+}
+```
+
+Dropping the stream or cancelling startup or shutdown requests background
+cleanup. Call `device.finish_async_rx().await` to collect the result before
+checking the final report, changing sample type or packing, or performing
+maintenance. Both format setters stay busy through cleanup even when
+`is_streaming()` already reports that delivery has stopped.
+An immediate async restart waits for that cleanup and returns any pending
+error before attempting another start. On failure the owner thread waits
+until you collect the result or drop the device. A synchronous `stop_rx()`
+collects pending cleanup and sends a fresh receiver OFF request, even
+when the background request succeeded. Dropping
+the device with cleanup pending delegates the final OFF retry and
+interface release to the background thread.
+
+`rx_stream_tokio()` and `rx_stream_smol()` still block during construction
+and drop. Device open, configuration, `prepare_rx()`, [`stop_rx()`][stop] and
+ordinary device destruction can also block. Keep those operations off
+the executor. Stop a synchronous callback session before switching APIs.
 
 ### Counting lost samples
 
-The iterator and async streams copy blocks into bounded channels. A
+The iterator and async streams allocate and copy a sample vector per
+block so you can keep it after the callback buffer is reused. Use
+`start_rx()` for borrowed samples. The bounded channels limit queue size. A
 full channel stalls the consumer, just like a slow callback. When the
 reader runs out of buffers or queue slots, it discards full blocks and
 reports the loss on the next block it queues. Sum
@@ -170,7 +206,9 @@ Enabling RX and starting the workers can still fail after preparation.
 
 `start_rx`, `rx_blocks`, `rx_stream_tokio` and `rx_stream_smol`
 wait for the reader to open the bulk endpoint and
-queue 16 transfers. The async constructors do this before the first poll.
+queue 16 transfers. The two runtime-specific constructors do this before
+the first poll. Awaiting `rx_stream_async()` provides the same readiness
+check without blocking the executor on USB.
 Startup checks the initial batch's immediately available completions in
 order and keeps early samples for normal delivery. It does not wait for
 the first block.
@@ -206,7 +244,8 @@ the final stop check after conversion can finish, and a pull adapter can
 still deliver blocks it already received. Starting RX again waits for the
 previous workers to finish.
 
-Drop the adapter or call `device.stop_rx()` after callback streaming, then read
+Await `stream.shutdown()` for `rx_stream_async()`, drop a synchronous
+adapter or call `device.stop_rx()` after callback streaming, then read
 `device.rx_termination()` again for the final `worker_panicked`,
 `receiver_off_error` and
 `drain_timed_out` fields. The first OFF error remains visible even if a
