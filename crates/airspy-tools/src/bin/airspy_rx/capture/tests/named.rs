@@ -18,7 +18,7 @@ fn capture(script: &Script, path: &Path, count: &str, after_open: impl FnOnce())
         crate::open_output,
         || {
             after_open();
-            script.step(Handler).then_some(()).ok_or(())
+            script.install_handler()
         },
         &script.interrupted,
     )

@@ -4,9 +4,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use airspy_tools::wav::WAV_HEADER_LEN;
-use libairspy_rs::{Error, Samples, commands::SampleType};
+use libairspy_rs::{Error, RxStopReason, Samples, commands::SampleType};
 
-use super::{Radio, Session, Transfer, record};
+use super::{Radio, ReceiverStop, Session, Transfer, record};
 use crate::Destination;
 use crate::tests::capture_config;
 use Step::{Data, Flush, Handler, Header, Off, On, Open, Ready, Start, Stop, Stream, Tune, Worker};
@@ -19,6 +19,9 @@ mod loss;
 mod named;
 #[path = "tests/packed.rs"]
 mod packed;
+#[cfg(target_os = "linux")]
+#[path = "tests/reasons.rs"]
+mod reasons;
 #[path = "tests/stall.rs"]
 mod stall;
 #[path = "tests/wav.rs"]
@@ -28,6 +31,22 @@ mod wav_files;
 
 // Simulated output rate shared by the fake radio and WAV assertions.
 const FIXTURE_RATE_HZ: u32 = 6_000_000;
+
+// Called only by isolated children with the actual handler installed.
+#[cfg(target_os = "linux")]
+fn interrupt() {
+    use rustix::process::{Signal, getpid, kill_process};
+
+    let started = Instant::now();
+    kill_process(getpid(), Signal::TERM).expect("SIGTERM");
+    while !crate::DO_EXIT.load(Ordering::SeqCst) {
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "missing SIGTERM"
+        );
+        std::thread::yield_now();
+    }
+}
 
 // At 32 bits per IQ pair, 2^59 pairs overflow a u64 bit counter (#110).
 const FIRST_IQ_BIT_OVERFLOW: &str = "576460752303423488";
@@ -79,6 +98,12 @@ impl Script {
         self.log.lock().expect("log").clone()
     }
 
+    fn install_handler(&self) -> io::Result<()> {
+        self.step(Handler)
+            .then_some(())
+            .ok_or_else(|| io::Error::other("handler unavailable"))
+    }
+
     fn capture(&self, bias: &str, wav: bool) -> i32 {
         let mut config = capture_config(&["-n", "1", "-b", bias]);
         config.receive_wav = wav;
@@ -96,7 +121,7 @@ impl Script {
                     Destination::stream(self.clone())
                 })
             },
-            || self.step(Handler).then_some(()).ok_or(()),
+            || self.install_handler(),
             &self.interrupted,
         )
     }
@@ -138,6 +163,7 @@ struct FakeRadio<'a> {
     /// One driver loss report per settled one-frame IQ block.
     settled_drops: &'static [u64],
     after_delivery: Option<fn()>,
+    end: ReceiverStop,
     powered: bool,
     checked_ready: bool,
 }
@@ -157,6 +183,7 @@ impl<'a> FakeRadio<'a> {
             deliver: None,
             settled_drops: &[0],
             after_delivery: None,
+            end: ReceiverStop::default(),
             powered: false,
             checked_ready: false,
         }
@@ -233,6 +260,9 @@ impl Radio for FakeRadio<'_> {
             && let Some(deliver) = self.deliver.take()
         {
             let running = deliver(self.powered);
+            if !running {
+                self.end.reason.get_or_insert(RxStopReason::Callback);
+            }
             if let Some(action) = self.after_delivery {
                 action();
             }
@@ -241,8 +271,14 @@ impl Radio for FakeRadio<'_> {
         false
     }
 
-    fn stop(&mut self) -> Result<(), Error> {
-        self.script.step(Stop).then_some(()).ok_or(Error::Other)
+    fn stop(&mut self) -> ReceiverStop {
+        if !self.script.step(Stop) {
+            self.end.stop_error = Some(Error::Other);
+        }
+        if self.checked_ready {
+            self.end.reason.get_or_insert(RxStopReason::Requested);
+        }
+        std::mem::take(&mut self.end)
     }
 }
 
@@ -346,7 +382,7 @@ fn setup_failures_replace_the_flushed_wav_placeholder_with_an_empty_header() {
                     std::fs::read(&path).expect("flushed placeholder"),
                     crate::wav_header_placeholder()
                 );
-                script.step(Handler).then_some(()).ok_or(())
+                script.install_handler()
             },
             &script.interrupted,
         );
@@ -410,7 +446,7 @@ fn deliver_raw(
 ) -> bool {
     crate::on_transfer(
         shared,
-        started,
+        started.elapsed(),
         config.sample_type,
         config.packing,
         &Transfer {

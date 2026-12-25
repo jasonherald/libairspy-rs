@@ -178,6 +178,28 @@ an existing file or FIFO only if it belongs to you or the directory owner.
   The shell opens its own redirects before the tool runs, so
   `-r - > file` cannot protect a previous recording.
 
+### Why a capture stopped
+
+`airspy_rx` reports the stop reason on stderr. Check its **exit status**
+before using a recording. Reaching a limit describes why sampling ended.
+Cleanup and recording loss can still affect the result.
+
+| Message | Meaning |
+| --- | --- |
+| `Sample count reached` | The callback reached the requested `-n` count. |
+| `WAV size limit reached` | The WAV size cap ended recording before a larger count, or no count was specified. |
+| `User cancel` | The tool received Ctrl-C or another handled termination signal. |
+| `Capture incomplete` | RX ended unexpectedly, for example after a disconnect or too many USB retries. |
+| `Capture output failed` | A write, flush or finalization failed. |
+
+A clean stop at either limit or by signal returns **0**. A signal may
+leave a shorter recording. Failed setup, unexpected RX termination,
+reported sample loss, output failure or failed cleanup returns **1**.
+This includes a failed receiver or bias OFF request even if a retry
+succeeds. The driver’s first recorded stop reason takes precedence
+when a disconnect, the last block and a signal coincide. Only a
+successful capture ends with `done`.
+
 ### When the output stops draining
 
 `airspy_rx` hands one reusable block to the writer at a time. A slow

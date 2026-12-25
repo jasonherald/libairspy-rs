@@ -7,7 +7,8 @@ use std::time::Instant;
 use super::super::prepare_output;
 use super::{FIXTURE_RATE_HZ, FakeRadio, SETTLED_IQ, Script, Step, capture_config, record};
 use crate::{
-    SampleType, Transfer, finalize_output, on_transfer, open_output_with_stdout, report_capture,
+    SampleType, StopReason, Transfer, finalize_output, on_transfer, open_output_with_stdout,
+    report_capture,
 };
 use libairspy_rs::Samples;
 
@@ -41,7 +42,13 @@ fn check_counts(kind: &str, packing: &str, expected_bytes: usize) {
             samples: samples(sample_type, config.packing),
             dropped_samples,
         };
-        on_transfer(&shared, started, sample_type, config.packing, &transfer)
+        on_transfer(
+            &shared,
+            started.elapsed(),
+            sample_type,
+            config.packing,
+            &transfer,
+        )
     };
     assert!(deliver(999)); // Settling never contributes to the loss total.
     assert!(deliver(32));
@@ -53,7 +60,16 @@ fn check_counts(kind: &str, packing: &str, expected_bytes: usize) {
         assert_eq!(state.dropped_frames, 48);
     }
     assert!(finalize_output(&config, &shared, FIXTURE_RATE_HZ));
-    assert_eq!(report_capture(&config, &shared, started, true, false), 1);
+    assert_eq!(
+        report_capture(
+            &config,
+            &shared,
+            started.elapsed(),
+            StopReason::SampleLimit,
+            true
+        ),
+        1
+    );
     let mut bytes = Vec::new();
     reader.read_to_end(&mut bytes).expect("stdout");
     assert_eq!(bytes, vec![0; expected_bytes], "-t {kind} -p {packing}");

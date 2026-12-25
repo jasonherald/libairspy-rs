@@ -51,7 +51,7 @@ impl ReceiverSetup for FakeRadio<'_> {
     }
 }
 
-fn command(script: &Script) -> i32 {
+pub(super) fn command(script: &Script) -> i32 {
     let args = Args::try_parse_from([
         "airspy_rx",
         "-s",
@@ -87,7 +87,7 @@ fn command(script: &Script) -> i32 {
                     .then(|| Destination::stream(script.clone()))
                     .ok_or(())
             },
-            || script.step(Handler).then_some(()).ok_or(()),
+            || script.install_handler(),
             &script.interrupted,
         )
     })
