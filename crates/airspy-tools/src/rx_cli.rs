@@ -3,6 +3,11 @@
 //! validation section of `main()` — split from the binary so the
 //! whole argument surface is unit-testable.
 
+use std::io::Write;
+use std::sync::OnceLock;
+use std::sync::mpsc::{SyncSender, sync_channel};
+use std::time::Duration;
+
 use clap::Parser;
 use jiff::Timestamp;
 use libairspy_rs::commands::SampleType;
@@ -19,13 +24,44 @@ use crate::wav::WavParams;
 /// `AIRSPY_RX_VERSION` in `airspy_rx.c`.
 pub const AIRSPY_RX_VERSION: &str = "1.0.5 23 April 2016";
 
-/// Best-effort RX diagnostics. A broken stderr must never interrupt power
-/// cleanup or WAV finalization. Only capture and cleanup determine status.
+/// Send one complete RX diagnostic to stderr, including any trailing newline.
+/// Keep a single worker for the CLI's lifetime. A stalled pipe can hold
+/// one message in `write_all` and one in the queue. Further messages are
+/// skipped until the reader catches up. Never touch stderr on the RX owner.
+pub fn diagnostic(message: Vec<u8>) {
+    type Message = (Vec<u8>, SyncSender<()>);
+    static STDERR: OnceLock<Option<SyncSender<Message>>> = OnceLock::new();
+    const DIAGNOSTIC_TIMEOUT: Duration = Duration::from_millis(200);
+
+    let sender = STDERR.get_or_init(|| {
+        let (sender, messages) = sync_channel::<Message>(1);
+        std::thread::Builder::new()
+            .name("airspy-diagnostics".into())
+            .spawn(move || {
+                for (bytes, done) in messages {
+                    let _ = std::io::stderr().write_all(&bytes);
+                    let _ = done.send(());
+                }
+            })
+            .ok()
+            .map(|_| sender)
+    });
+    if let Some(sender) = sender {
+        let (done, written) = sync_channel(1);
+        if sender.try_send((message, done)).is_ok() {
+            let _ = written.recv_timeout(DIAGNOSTIC_TIMEOUT);
+        }
+    }
+}
+
+/// Best-effort RX diagnostics. Only capture and cleanup determine status.
 #[macro_export]
 macro_rules! rx_diagnostic {
     ($($arg:tt)*) => {{
         use std::io::Write as _;
-        let _ = writeln!(std::io::stderr(), $($arg)*);
+        let mut message = Vec::new();
+        let _ = writeln!(&mut message, $($arg)*);
+        $crate::rx_cli::diagnostic(message);
     }};
 }
 
@@ -40,8 +76,9 @@ fn parse_sample_rate(input: &str) -> Result<u32, &'static str> {
     Ok(value)
 }
 
-const LOSS_NOTICE: &str =
-    "Dropped frames are reported on stderr. Any reported loss sets exit status 1 after capture.";
+const LOSS_NOTICE: &str = "Dropped frames are reported on stderr. Any reported loss sets exit status 1 after capture.\n\
+    A sample write or finalization taking over one second also sets exit status 1.\n\
+    A stalled stderr reader may miss diagnostics.";
 
 /// The `airspy_rx` command line — one field per C getopt flag (the
 /// doc comments double as `--help` text).

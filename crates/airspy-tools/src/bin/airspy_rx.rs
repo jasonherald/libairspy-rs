@@ -12,9 +12,11 @@ use std::time::Instant;
 use airspy_tools::rx::{
     FD_BUFFER_SIZE, RateTracker, apply_byte_budget, extend_sample_bytes, frame_count,
 };
-use airspy_tools::rx_cli::{Args, Config, build_config, print_verbose, usage};
+use airspy_tools::rx_cli::{Args, Config, build_config, diagnostic, print_verbose, usage};
 use airspy_tools::rx_diagnostic;
-use airspy_tools::wav::{WavParams, wav_header_finalized, wav_header_placeholder};
+#[cfg(test)]
+use airspy_tools::wav::wav_header_placeholder;
+use airspy_tools::wav::{WavParams, wav_header_finalized};
 use clap::Parser;
 use libairspy_rs::commands::SampleType;
 use libairspy_rs::stream::Transfer;
@@ -24,6 +26,8 @@ use libairspy_rs::{Device, Error};
 mod capture;
 #[path = "airspy_rx/output.rs"]
 mod output;
+#[path = "airspy_rx/writer.rs"]
+mod writer;
 
 /// The `0.000001f` Hz→MSPS factor in the C tool's verbose
 /// `sample_rate -a` print (`airspy_rx.c` `main()`).
@@ -41,13 +45,15 @@ static DO_EXIT: AtomicBool = AtomicBool::new(false);
 
 /// `context() failed: name (code)` — the C error-print pattern.
 fn print_error(context: &str, err: &Error) {
-    let _ = airspy_tools::output::device_error(io::stderr(), context, err);
+    let mut message = Vec::new();
+    let _ = airspy_tools::output::device_error(&mut message, context, err);
+    diagnostic(message);
 }
 
 /// The callback-side state shared with the main loop — C's globals
 /// (`fd`, the rate bookkeeping, `bytes_to_xfer`).
 struct RxShared {
-    destination: Option<Destination>,
+    writer: Option<writer::Writer>,
     tracker: RateTracker,
     /// A capture can span many full-width u64 driver loss reports.
     dropped_frames: u128,
@@ -56,8 +62,6 @@ struct RxShared {
     /// Remaining byte budget: the `-n` limit, the WAV data cap, or
     /// both (minimum).
     remaining: Option<u64>,
-    /// Reused per-block byte buffer.
-    buf: Vec<u8>,
     /// Report output errors only after bias and RX shutdown.
     write_error: Option<std::io::Error>,
 }
@@ -80,9 +84,8 @@ fn on_transfer(
     packing: bool,
     transfer: &Transfer<'_>,
 ) -> bool {
-    let mut state = lock_shared(shared);
-    let state = &mut *state;
     let frames = frame_count(&transfer.samples, sample_type, packing);
+    let mut state = lock_shared(shared);
     // Consume whole blocks, including the one spanning the cutoff. A
     // delayed callback can carry samples acquired well before it ran.
     if state.settling_frames != 0 {
@@ -93,21 +96,29 @@ fn on_transfer(
         .tracker
         .on_block(frames, started.elapsed().as_secs_f64());
 
-    state.buf.clear();
-    extend_sample_bytes(&mut state.buf, &transfer.samples);
-    let bytes_to_write = apply_byte_budget(&mut state.remaining, state.buf.len());
+    let Some(mut writer) = state.writer.take() else {
+        return false;
+    };
+    drop(state);
+    writer.buffer.clear();
+    extend_sample_bytes(&mut writer.buffer, &transfer.samples);
+    let mut state = lock_shared(shared);
+    let bytes_to_write = apply_byte_budget(&mut state.remaining, writer.buffer.len());
     // Loss precedes this block. Count the whole report even when the
     // budget takes only a prefix, but ignore an empty capture (-n 0).
     if bytes_to_write != 0 {
         state.dropped_frames += u128::from(transfer.dropped_samples);
     }
 
-    let Some(destination) = state.destination.as_mut() else {
-        return false;
-    };
-    if let Err(err) = destination.writer().write_all(&state.buf[..bytes_to_write]) {
-        // Recorded so the exit status reflects the truncated capture
-        // (C's write-error stop keeps returning EXIT_SUCCESS).
+    writer.buffer.truncate(bytes_to_write);
+    drop(state);
+    let reply = writer.write_block();
+    let mut state = lock_shared(shared);
+    let result = reply.and_then(|(writer, result)| {
+        state.writer = Some(writer);
+        result
+    });
+    if let Err(err) = result {
         state.write_error = Some(err);
         return false;
     }
@@ -117,7 +128,13 @@ fn on_transfer(
 
 fn main() {
     // Keep Rust's ignored SIGPIPE. A closed pipe must reach bias cleanup.
-    let args = Args::parse();
+    let args = Args::try_parse().unwrap_or_else(|error| {
+        if error.use_stderr() {
+            diagnostic(error.to_string().into_bytes());
+            std::process::exit(error.exit_code());
+        }
+        error.exit()
+    });
     std::process::exit(run_cli(&args, |config| {
         run(
             config,
@@ -469,7 +486,12 @@ fn report_capture(
 /// The handler only signals the owner. It must not block on diagnostics
 /// or run USB commands. The termination feature also covers TERM and HUP.
 fn install_signal_handler() -> Result<(), ()> {
-    ctrlc::set_handler(|| DO_EXIT.store(true, Ordering::SeqCst)).map_err(|err| {
+    let owner = std::thread::current();
+    ctrlc::set_handler(move || {
+        DO_EXIT.store(true, Ordering::SeqCst);
+        owner.unpark();
+    })
+    .map_err(|err| {
         rx_diagnostic!("Failed to install signal handler: {err}");
     })
 }
@@ -508,30 +530,31 @@ fn capture_status(
 
 /// Flush after RX shutdown and finish WAV on the original open file.
 fn finalize_output(config: &Config, shared: &Mutex<RxShared>, wav_sample_per_sec: u32) -> bool {
-    let (destination, write_error) = {
+    let (writer, write_error) = {
         let mut state = lock_shared(shared);
-        (state.destination.take(), state.write_error.take())
+        (state.writer.take(), state.write_error.take())
     };
     let mut ok = write_error.is_none();
     if let Some(err) = write_error {
         rx_diagnostic!("Failed to write file: {}: {err}", config.path);
     }
-    let Some(mut destination) = destination else {
+    let Some(writer) = writer else {
         return false;
     };
-    if let Err(err) = destination.writer().flush() {
+    let result = match writer.finish(config.wav_params, wav_sample_per_sec) {
+        Ok(result) => result,
+        Err(err) => {
+            rx_diagnostic!("Failed to write file: {}: {err}", config.path);
+            return false;
+        }
+    };
+    if let Some(err) = result.flush_error {
         rx_diagnostic!("Failed to write file: {}: {err}", config.path);
         ok = false;
     }
-
-    if let Destination::Wav(buffer) = destination {
-        // After a failed flush, never retry pending sample bytes over
-        // the header on drop. Only describe complete frames on disk.
-        let (mut file, _) = buffer.into_parts();
-        if let Err(err) = rewrite_wav_header(&mut *file, config.wav_params, wav_sample_per_sec) {
-            rx_diagnostic!("Cannot finalize {}: {err}", config.path);
-            ok = false;
-        }
+    if let Some(err) = result.header_error {
+        rx_diagnostic!("Cannot finalize {}: {err}", config.path);
+        ok = false;
     }
     ok
 }

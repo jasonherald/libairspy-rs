@@ -178,6 +178,28 @@ an existing file or FIFO only if it belongs to you or the directory owner.
   The shell opens its own redirects before the tool runs, so
   `-r - > file` cannot protect a previous recording.
 
+### When the output stops draining
+
+`airspy_rx` hands one reusable block to the writer at a time. A slow
+reader can still fill the driver's receive queue and cause dropped
+frames. The tool waits up to **one second per block** and another
+second for finalization, including flushing buffered data and closing
+the output. The same timeout covers the initial WAV header. A broken
+pipe, write failure or timeout returns **status 1** even after Ctrl-C.
+Check the exit status before using a recording. A stalled output can
+leave a partial block or an unfinished WAV header, even when the
+driver reported zero dropped frames.
+
+These limits cover the tool's wait for its writer. A blocked OS write
+can remain in progress until the CLI exits. Opening a FIFO still waits
+for a reader before RX starts, with normal signal handling in effect.
+
+Diagnostics on stderr are best effort. Each message waits at most
+200 ms. If the reader stalls, one message can wait behind the current
+write and further messages may be skipped, including warnings and the
+summary. This does not change the exit status or prevent bias cleanup
+and WAV finalization.
+
 ### Checking recordings for dropped samples
 
 `airspy_rx` keeps recording after a gap and **exits with status 1 if the

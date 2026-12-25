@@ -1,0 +1,192 @@
+//! Run the real signal handler and process exit with a connected pipe
+//! that nobody drains. The parent enforces a deadline even on regression.
+
+use std::fs;
+use std::io;
+use std::os::fd::AsFd;
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
+
+use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl, fstat};
+use rustix::io::{Errno, write};
+use rustix::process::{Signal, getpid, kill_process};
+
+use super::super::{FIXTURE_RATE_HZ, FakeRadio, SETTLED_IQ, Script, Step, WAV_HEADER_LEN, record};
+use super::{WATCHDOG, capture_config};
+use crate::{
+    Config, DO_EXIT, Destination, install_signal_handler, open_output, wav_header_finalized,
+};
+
+const CHILD: &str = "AIRSPY_RX_STALL_TEST_CHILD";
+const PIPE: &str = "AIRSPY_RX_STALL_TEST_PIPE";
+
+fn fill(fd: impl AsFd) {
+    // Only change flags on the dedicated test pipe created by our parent.
+    let inode = fstat(&fd).expect("test pipe").st_ino;
+    assert_eq!(std::env::var(PIPE).expect("parent pipe"), inode.to_string());
+    let flags = fcntl_getfl(&fd).expect("flags");
+    fcntl_setfl(&fd, flags | OFlags::NONBLOCK).expect("nonblocking fill");
+    for chunk in [&[0; 4096][..], &[0][..]] {
+        loop {
+            match write(&fd, chunk) {
+                Ok(n) => assert_ne!(n, 0),
+                Err(err) => {
+                    assert_eq!(err, Errno::AGAIN);
+                    break;
+                }
+            }
+        }
+    }
+    fcntl_setfl(&fd, flags).expect("restore blocking writes");
+}
+
+fn interrupt() {
+    kill_process(getpid(), Signal::TERM).expect("SIGTERM");
+    while !DO_EXIT.load(Ordering::SeqCst) {
+        std::thread::yield_now();
+    }
+}
+
+fn stall_stderr_and_interrupt() {
+    fill(io::stderr());
+    interrupt();
+}
+
+// Signal from inside write, bypassing stdout's line buffering. This
+// exercises a callback in flight as well as the separate final flush.
+struct InterruptingWriter;
+
+impl io::Write for InterruptingWriter {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        interrupt();
+        Ok(write(io::stdout(), bytes)?)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn check_wav(config: &Config) {
+    let wav = fs::read(&config.path).expect("finalized WAV");
+    let (header, data) = wav.split_at(WAV_HEADER_LEN);
+    let expected = wav_header_finalized(wav.len() as u64, &config.wav_params, FIXTURE_RATE_HZ);
+    assert_eq!(header, expected.expect("valid header"));
+    assert_eq!(data, SETTLED_IQ.map(i16::to_le_bytes).as_flattened());
+}
+
+fn check_shutdown(script: &Script, mode: &str) {
+    use Step::{Off, On, Stop, Stream};
+    let steps = script.steps();
+    if mode == "progress" {
+        assert!(steps.ends_with(&[Stream, Stop]));
+    } else if mode == "off-error" {
+        assert!(steps.ends_with(&[On, Stream, Off, Off, Stop, Off]));
+    } else {
+        assert!(steps.ends_with(&[On, Stream, Off, Stop]));
+    }
+    assert_eq!(script.releases.load(Ordering::SeqCst), 1);
+}
+
+fn child(mode: &str) -> i32 {
+    let directory = tempfile::tempdir().expect("capture directory");
+    let bias = if mode == "progress" { "0" } else { "1" };
+    let count = if mode == "stdout" { "1" } else { "2" };
+    let mut config = capture_config(&["-b", bias, "-n", count]);
+    let mut script = Script::default();
+    if mode.starts_with("stdout") {
+        fill(io::stdout());
+    } else {
+        config.receive_wav = true;
+        config.path = directory
+            .path()
+            .join("recording.wav")
+            .to_str()
+            .expect("path")
+            .to_owned();
+        if mode == "off-error" {
+            script.failures = &[Step::Off, Step::Off, Step::Off];
+        }
+    }
+    let mut radio = FakeRadio::new(&script);
+    if config.receive_wav {
+        radio.after_delivery = Some(stall_stderr_and_interrupt);
+    }
+    let status = record(
+        radio,
+        &config,
+        FIXTURE_RATE_HZ,
+        |config| {
+            if mode == "stdout-write" {
+                Ok(Destination::stream(InterruptingWriter))
+            } else {
+                open_output(config)
+            }
+        },
+        install_signal_handler,
+        &DO_EXIT,
+    );
+    check_shutdown(&script, mode);
+    if config.receive_wav {
+        check_wav(&config);
+    }
+    status
+}
+
+fn wait_for_exit(child: &mut Child) {
+    let started = Instant::now();
+    while child.try_wait().expect("child status").is_none() {
+        let timed_out = started.elapsed() > WATCHDOG;
+        if timed_out {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        assert!(!timed_out, "capture waited for a stalled pipe");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn run_child(mode: &str, expected: i32) {
+    let (reader, writer) = io::pipe().expect("stalled pipe");
+    let mut command = Command::new("/proc/self/exe");
+    command
+        .args([
+            "--exact",
+            "capture::tests::stall::pipes::connected_pipes_cannot_hold_up_exit",
+            "--nocapture",
+        ])
+        .env(CHILD, mode)
+        .env(PIPE, fstat(&writer).expect("test pipe").st_ino.to_string());
+    if mode.starts_with("stdout") {
+        command.stdout(writer).stderr(Stdio::piped());
+    } else {
+        command.stderr(writer).stdout(Stdio::null());
+    }
+    let mut process = command.spawn().expect("start capture");
+    drop(command);
+    wait_for_exit(&mut process);
+    let result = process.wait_with_output().expect("child output");
+    assert!(rustix::io::ioctl_fionread(&reader).expect("unread bytes") > 0);
+    let log = String::from_utf8_lossy(&result.stderr);
+    assert_eq!(result.status.code(), Some(expected), "{mode}: {log}");
+    if mode.starts_with("stdout") {
+        assert!(log.contains("recording may be incomplete"), "{log}");
+        if mode == "stdout-write" {
+            assert!(log.contains("User cancel"), "{log}");
+        }
+    }
+}
+
+#[test]
+fn connected_pipes_cannot_hold_up_exit() {
+    if let Ok(mode) = std::env::var(CHILD) {
+        std::process::exit(child(&mode));
+    }
+    // A single frame fits in BufWriter. Only the final flush stalls.
+    run_child("stdout", 1);
+    run_child("stdout-write", 1);
+    run_child("progress", 0);
+    run_child("stderr", 0);
+    run_child("off-error", 1);
+}

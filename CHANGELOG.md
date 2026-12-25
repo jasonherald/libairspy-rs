@@ -33,6 +33,10 @@ by crates.io publishes of `libairspy-rs`.
   for any reported recording loss, even when the requested sample count
   was reached or a signal stopped RX
   ([#120](https://github.com/jasonherald/libairspy-rs/issues/120)).
+- `airspy_rx` now stops with status 1 if a sample write or finalization
+  stalls for one second. A connected but stalled stderr reader can
+  miss diagnostics without preventing bias shutdown, WAV finalization
+  or exit ([#121](https://github.com/jasonherald/libairspy-rs/issues/121)).
 
 ### Development
 

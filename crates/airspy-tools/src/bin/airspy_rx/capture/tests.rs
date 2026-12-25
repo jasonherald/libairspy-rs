@@ -19,6 +19,8 @@ mod loss;
 mod named;
 #[path = "tests/packed.rs"]
 mod packed;
+#[path = "tests/stall.rs"]
+mod stall;
 #[path = "tests/wav.rs"]
 mod wav;
 #[path = "tests/wav_files.rs"]
@@ -135,6 +137,7 @@ struct FakeRadio<'a> {
     deliver: Option<Box<dyn FnOnce(bool) -> bool>>,
     /// One driver loss report per settled one-frame IQ block.
     settled_drops: &'static [u64],
+    after_delivery: Option<fn()>,
     powered: bool,
     checked_ready: bool,
 }
@@ -153,6 +156,7 @@ impl<'a> FakeRadio<'a> {
             script,
             deliver: None,
             settled_drops: &[0],
+            after_delivery: None,
             powered: false,
             checked_ready: false,
         }
@@ -228,7 +232,11 @@ impl Radio for FakeRadio<'_> {
             && !self.script.interrupted.load(Ordering::SeqCst)
             && let Some(deliver) = self.deliver.take()
         {
-            return deliver(self.powered);
+            let running = deliver(self.powered);
+            if let Some(action) = self.after_delivery {
+                action();
+            }
+            return running;
         }
         false
     }
@@ -437,7 +445,7 @@ fn check_packed_raw_settling(started: Instant) {
     let state = crate::lock_shared(&shared);
     assert_eq!(state.remaining, Some(0));
     assert!(state.tracker.t_start.is_some());
-    assert_eq!(state.buf, [33; 12]);
+    assert_eq!(state.writer.as_ref().expect("writer").buffer, [33; 12]);
     assert_eq!(script.steps(), [Data]);
 }
 
