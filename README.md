@@ -33,8 +33,9 @@ all-MIT upstream revision, hence `AND MIT`), airspy-tools are GPL. See
 
 - **Reference behavior.** Test USB requests against the C wire format
   and stock IQ output against golden vectors generated from the C
-  converters (bit-exact for both int16 and float32). Tool output
-  is diffable against the C tools.
+  converters (bit-exact for both int16 and float32). Compare tool output
+  with the C tools, allowing for documented differences such as the
+  [capture stop messages](#why-a-capture-stopped).
 - **More correct than upstream where it matters.** Genuine upstream
   bugs (out-of-bounds accesses, silent numeric truncations, option
   parsing mistakes) are fixed rather than propagated — each deviation
@@ -183,6 +184,12 @@ an existing file or FIFO only if it belongs to you or the directory owner.
 `airspy_rx` reports the stop reason on stderr. Check its **exit status**
 before using a recording. Reaching a limit describes why sampling ended.
 Cleanup and recording loss can still affect the result.
+
+If you compare stderr with the C tool or earlier Rust versions, update
+your expected output for normal completion. The C tool can print
+`User cancel, exiting...` when it reaches `-n`. Earlier Rust versions
+also used that line at the WAV size cap. Rust now names the limit
+that stopped the recording.
 
 | Message | Meaning |
 | --- | --- |

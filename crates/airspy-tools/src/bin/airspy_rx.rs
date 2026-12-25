@@ -1,8 +1,9 @@
 //! Port of `airspy_rx.c`: capture samples to a file (or stdout) with
 //! sample-type, rate, frequency, gain, packing, bias-T, and
-//! sample-count controls, plus SDR#-compatible WAV output. Console
-//! output and the runtime sequence track the C tool so the two can be
-//! diffed; deviations from upstream bugs are documented inline.
+//! sample-count controls, plus SDR#-compatible WAV output. The stop
+//! summary intentionally differs from C. Its main loop can set `do_exit`
+//! at the sample limit and print "User cancel". Here the summary names
+//! the limit and reserves cancellation for a signal.
 
 use std::io::{self, BufWriter, Seek, SeekFrom, Write};
 use std::sync::atomic::{AtomicBool, Ordering};

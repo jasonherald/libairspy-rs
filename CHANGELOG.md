@@ -38,9 +38,10 @@ by crates.io publishes of `libairspy-rs`.
   miss diagnostics without preventing bias shutdown, WAV finalization
   or exit ([#121](https://github.com/jasonherald/libairspy-rs/issues/121)).
 - `airspy_rx` now distinguishes the requested sample count and WAV size
-  limit from a user cancellation. A disconnect, failed receiver OFF,
-  worker panic or USB drain timeout reported by the driver returns
-  status 1 even if the final stop command succeeds
+  limit from a user cancellation. Exact stderr comparisons with the C
+  tool must allow for these new stop messages. The command returns
+  status 1 if the driver reports a disconnect, failed receiver OFF,
+  worker panic or USB drain timeout, even if the final stop succeeds
   ([#140](https://github.com/jasonherald/libairspy-rs/issues/140)).
 
 ### Development
