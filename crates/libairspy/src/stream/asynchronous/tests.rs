@@ -121,7 +121,13 @@ fn cancelled_start_cannot_overlap_a_new_endpoint_or_flash_write() {
         ));
         assert!(matches!(device.spiflash_write(0, &[1]), Err(Error::Busy)));
         assert!(matches!(device.set_packing(true), Err(Error::Busy)));
+        // The reader can start draining as soon as Requested is visible,
+        // before the owner has even submitted OFF. Observe both barriers
+        // before attributing any later control requests to the restart.
+        let (off, acknowledge) = usb.pause_next_control();
         resume.send(()).expect("cancel startup");
+        off.recv_timeout(WAIT).expect("owner sent OFF");
+        acknowledge.send(()).expect("acknowledge OFF");
         draining.recv_timeout(WAIT).expect("draining");
         assert!(device.reader_active());
         assert!(!device.is_streaming(), "delivery has stopped");
@@ -172,6 +178,38 @@ fn cancelled_shutdown_keeps_the_off_error_for_restart() {
         assert!(matches!(device.spiflash_write(0, &[1]), Err(Error::Busy)));
         assert_eq!(usb.submitted.load(Ordering::SeqCst), TRANSFER_COUNT);
         shutdown(&mut device, &usb);
+    });
+}
+
+#[test]
+fn explicit_stop_checks_fresh_off_even_after_successful_background_cleanup() {
+    bounded(|| {
+        let (usb, mut device) = mock_device();
+        usb.script_bulk(vec![BulkRead::WaitForStop]);
+        let stream = run(device.rx_stream_async()).expect("start");
+        usb.take_recorded();
+        usb.script_writes(vec![Ok(vec![]), Err(TransferError::Disconnected)]);
+        drop(stream);
+        assert!(matches!(
+            device.stop_rx(),
+            Err(Error::Transfer(TransferError::Disconnected))
+        ));
+        assert!(matches!(device.spiflash_write(0, &[1]), Err(Error::Busy)));
+        let calls = usb.take_recorded();
+        assert_eq!(calls.len(), 2);
+        assert!(
+            calls
+                .iter()
+                .all(|c| c.request == wire::RECEIVER_MODE && c.value == wire::RECEIVER_MODE_OFF)
+        );
+        // The later, independent confirmation does not rewrite the report.
+        assert!(
+            device
+                .rx_termination()
+                .expect("report")
+                .receiver_off_error
+                .is_none()
+        );
     });
 }
 

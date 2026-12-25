@@ -110,7 +110,8 @@ maintenance. Both format setters stay busy through cleanup even when
 An immediate async restart waits for that cleanup and returns any pending
 error before attempting another start. On failure the owner thread waits
 until you collect the result or drop the device. A synchronous `stop_rx()`
-can collect the failure and retry receiver OFF in one call. Dropping
+collects pending cleanup and sends a fresh receiver OFF request, even
+when the background request succeeded. Dropping
 the device with cleanup pending delegates the final OFF retry and
 interface release to the background thread.
 

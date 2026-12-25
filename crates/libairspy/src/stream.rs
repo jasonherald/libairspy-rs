@@ -797,22 +797,17 @@ impl Device {
     /// If either worker panicked, both are joined and this returns
     /// [`Error::StreamingThread`]. A simultaneous OFF failure is preserved
     /// in [`RxTermination::receiver_off_error`]. Retry to confirm OFF.
-    /// For pending async cleanup this waits for the result and retries a
-    /// failed OFF. The first error stays in the stream's report.
+    /// After collecting pending async cleanup, this sends a fresh OFF even
+    /// if the background OFF succeeded. The stream's report stays intact.
     pub fn stop_rx(&mut self) -> Result<()> {
         #[cfg(any(feature = "smol", feature = "tokio"))]
-        if self.async_rx.is_some() {
-            match self.finish_async_rx_blocking() {
-                Ok(()) => return Ok(()),
-                Err(err @ (Error::Thread | Error::StreamingThread)) => {
-                    // Preserve the worker failure even if OFF succeeds.
-                    let _ = self.stop_and_join();
-                    return Err(err);
-                }
-                // An explicit stop must attempt recovery itself, even
-                // when the pending async owner's OFF already failed.
-                Err(_) => {}
-            }
+        if self.async_rx.is_some()
+            && let Err(err @ (Error::Thread | Error::StreamingThread)) =
+                self.finish_async_rx_blocking()
+        {
+            // A fresh OFF cannot recover a worker failure.
+            let _ = self.stop_and_join();
+            return Err(err);
         }
         let result = self.stop_and_join();
         self.rx_off_confirmed = result.is_ok();
