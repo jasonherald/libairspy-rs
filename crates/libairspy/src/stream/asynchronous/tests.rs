@@ -182,6 +182,45 @@ fn cancelled_shutdown_keeps_the_off_error_for_restart() {
 }
 
 #[test]
+fn owner_releases_session_before_waking_shutdown() {
+    struct CountAtWake(std::sync::Weak<Session>, mpsc::Sender<usize>);
+    impl Wake for CountAtWake {
+        fn wake(self: Arc<Self>) {
+            let _ = self.1.send(self.0.strong_count());
+        }
+    }
+
+    bounded(|| {
+        for fail_off in [false, true] {
+            let (usb, mut device) = mock_device();
+            usb.script_bulk(vec![BulkRead::WaitForStop]);
+            let stream = run(device.rx_stream_async()).expect("start");
+            if fail_off {
+                usb.script_writes(vec![Err(TransferError::Fault)]);
+            }
+            let (draining, resume) = usb.pause_drain();
+            let session = &stream.device.async_rx.as_ref().expect("pending").session;
+            let (tx, count) = mpsc::channel();
+            let waker = Waker::from(Arc::new(CountAtWake(Arc::downgrade(session), tx)));
+            let mut shutdown = Box::pin(stream.shutdown());
+            assert!(
+                shutdown
+                    .as_mut()
+                    .poll(&mut Context::from_waker(&waker))
+                    .is_pending()
+            );
+            draining.recv_timeout(WAIT).expect("draining");
+            resume.send(()).expect("finish");
+            // Only the device's pending result can still hold the session.
+            assert_eq!(count.recv_timeout(WAIT), Ok(1));
+            assert_eq!(run(shutdown).is_err(), fail_off);
+            drop(device);
+            assert_eq!(Arc::strong_count(&usb), 1);
+        }
+    });
+}
+
+#[test]
 fn explicit_stop_checks_fresh_off_even_after_successful_background_cleanup() {
     bounded(|| {
         let (usb, mut device) = mock_device();

@@ -40,7 +40,7 @@ pub(crate) struct PendingRx {
     session: Arc<Session>,
     stop: Sender<()>,
     done: Receiver<Result<()>>,
-    final_off: mpsc::Sender<()>,
+    final_off: mpsc::Sender<Arc<Session>>,
 }
 
 impl PendingRx {
@@ -60,7 +60,8 @@ impl PendingRx {
     pub(crate) fn close_device(self) {
         self.session.release.store(true, Ordering::Release);
         self.stop.close();
-        let _ = self.final_off.send(());
+        // Only an uncollected failure needs the transport back for a retry.
+        let _ = self.final_off.send(self.session);
     }
 }
 
@@ -123,7 +124,7 @@ impl Owner {
         tx: Sender<OwnedTransfer>,
         started: Sender<()>,
         finish: Sender<Result<()>>,
-        close: mpsc::Receiver<()>,
+        close: mpsc::Receiver<Arc<Session>>,
     ) -> Result<()> {
         std::thread::Builder::new()
             .name("airspy-rx-owner".into())
@@ -133,12 +134,15 @@ impl Owner {
                 // for the owner of a failed session to decide on recovery.
                 drop(started);
                 drop(samples);
-                let failed = result.is_err();
+                // A woken caller may immediately drop Device and reopen the
+                // radio. Keep no transport reference across that wakeup.
+                let retry = result.is_err().then_some(close);
+                drop(self);
                 let _ = finish.try_send(result);
-                if failed && close.recv().is_ok() {
+                if let Some(session) = retry.and_then(|close| close.recv().ok()) {
                     // Device was dropped without collecting the failure.
                     // Make its final best-effort OFF here, before release.
-                    let _ = set_receiver_mode(self.session.handle.as_ref(), ReceiverMode::Off);
+                    let _ = set_receiver_mode(session.handle.as_ref(), ReceiverMode::Off);
                 }
             })
             .map_err(|_| Error::Thread)?;
