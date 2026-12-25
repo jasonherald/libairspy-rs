@@ -297,6 +297,9 @@ pub(crate) struct StreamShared {
     receiver_off: Mutex<bool>,
     pub(crate) status: Arc<RxStatus>,
     pub(crate) queue: SampleQueue,
+    /// Optional observation point after the last stop check, before the send.
+    #[cfg(test)]
+    pub(crate) callback_started: std::sync::OnceLock<Sender<()>>,
 }
 
 impl StreamShared {
@@ -309,6 +312,8 @@ impl StreamShared {
             receiver_off: Mutex::new(false),
             status: Arc::default(),
             queue,
+            #[cfg(test)]
+            callback_started: std::sync::OnceLock::new(),
         }
     }
 
@@ -398,6 +403,10 @@ pub(crate) fn run_consumer(
         if !shared.running() {
             shared.queue.recycle(buf);
             break;
+        }
+        #[cfg(test)]
+        if let Some(started) = shared.callback_started.get() {
+            let _ = started.send(());
         }
         // C: dropped_samples = dropped_buffers * sample_count, with
         // the block's own converted count.
@@ -2041,6 +2050,9 @@ mod tests {
         assert!(!device.is_streaming());
     }
 }
+
+#[cfg(test)]
+mod adapters;
 
 #[cfg(test)]
 mod scheduling;
