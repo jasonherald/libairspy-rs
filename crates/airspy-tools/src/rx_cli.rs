@@ -56,11 +56,19 @@ fn frequency_help() -> String {
     )
 }
 
-const CAPTURE_NOTICE: &str = "The stop reason is reported on stderr. A clean stop at a limit or by signal returns 0.\n\
-    Setup, RX, output or cleanup failures return 1.\n\
-    Dropped frames are reported on stderr. Any reported loss sets exit status 1 after capture.\n\
-    A sample write or finalization taking over one second also sets exit status 1.\n\
-    A stalled stderr reader may miss diagnostics.";
+fn capture_notice() -> String {
+    format!(
+        "Choose exactly one output with -r FILE, -r - (stdout) or -w (automatic WAV).\n\
+         Use one preset (-g or -h) or any combination of manual gains (-l, -m, -v).\n\
+         Manual defaults are -l {DEFAULT_LNA_GAIN} -m {DEFAULT_MIXER_GAIN} -v {DEFAULT_VGA_IF_GAIN}. \
+         Do not combine a preset with manual gains.\n\n\
+         The stop reason is reported on stderr. A clean stop at a limit or by signal returns 0.\n\
+         Setup, RX, output or cleanup failures return 1.\n\
+         Dropped frames are reported on stderr. Any reported loss sets exit status 1 after capture.\n\
+         A sample write or finalization taking over one second also sets exit status 1.\n\
+         A stalled stderr reader may miss diagnostics."
+    )
+}
 
 /// The `airspy_rx` command line — one field per C getopt flag (the
 /// doc comments double as `--help` text).
@@ -68,7 +76,7 @@ const CAPTURE_NOTICE: &str = "The stop reason is reported on stderr. A clean sto
 #[command(
     name = "airspy_rx",
     about = "Receive Airspy samples into a file",
-    after_help = CAPTURE_NOTICE,
+    after_help = capture_notice(),
     disable_help_flag = true
 )]
 pub struct Args {
@@ -174,12 +182,12 @@ pub fn usage() {
     rx_diagnostic!("[-l lna_gain]: Set LNA gain, 0-{LNA_GAIN_MAX} (default {DEFAULT_LNA_GAIN})");
     rx_diagnostic!("[-g linearity_gain]: Set linearity simplified gain, 0-{LINEARITY_GAIN_MAX}");
     rx_diagnostic!(
-        "[-h sensivity_gain]: Set sensitivity simplified gain, 0-{SENSITIVITY_GAIN_MAX}"
+        "[-h sensitivity_gain]: Set sensitivity simplified gain, 0-{SENSITIVITY_GAIN_MAX}"
     );
     rx_diagnostic!("[-n num_samples]: Number of samples to transfer (default is unlimited)");
     rx_diagnostic!(" Packed RAW (-t 5 -p 1) requires a multiple of 8 samples");
     rx_diagnostic!("[-d]: Verbose mode");
-    rx_diagnostic!("{CAPTURE_NOTICE}");
+    rx_diagnostic!("{}", capture_notice());
 }
 
 /// The validated capture parameters, C's checked globals after the
@@ -266,20 +274,45 @@ fn explicit_capture_path(
     args: &Args,
     sample_type: Option<SampleType>,
 ) -> Result<Option<String>, String> {
-    if args.receive_wav {
-        if sample_type == Some(SampleType::Raw) {
-            return Err("The RAW sampling mode is not compatible with Wave files".into());
+    match (args.receive_wav, &args.receive_file) {
+        (true, Some(_)) | (false, None) => {
+            Err("argument error: choose exactly one output (-r FILE, -r - or -w)".into())
         }
-        return Ok(None);
-    }
-    match &args.receive_file {
-        Some(p) => Ok(Some(p.clone())),
-        None => Err("error: you shall specify at least -r <with filename> or -w option".into()),
+        (true, None) if sample_type == Some(SampleType::Raw) => {
+            Err("The RAW sampling mode is not compatible with Wave files".into())
+        }
+        (true, None) => Ok(None),
+        (false, Some(path)) => Ok(Some(path.clone())),
     }
 }
 
-/// The bias-T and gain range checks from `airspy_rx.c` `main()`, in
-/// C's order and with C's messages; returns the defaulted values.
+/// Check the flags the user supplied. An explicit zero or default value
+/// still requests manual gain and must never be discarded by a preset.
+fn validate_gain_selection(args: &Args) -> Result<(), String> {
+    let preset = match (args.linearity_gain, args.sensitivity_gain) {
+        (Some(_), Some(_)) => {
+            return Err("argument error: -g and -h are both set (choose one gain preset)".into());
+        }
+        (Some(_), None) => "-g",
+        (None, Some(_)) => "-h",
+        (None, None) => return Ok(()),
+    };
+    for (flag, gain) in [
+        ("-l", args.lna_gain),
+        ("-m", args.mixer_gain),
+        ("-v", args.vga_gain),
+    ] {
+        if gain.is_some() {
+            return Err(format!(
+                "argument error: cannot combine preset {preset} with manual gain {flag}"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Check bias and gain ranges in C's order, then reject conflicting
+/// gain modes. Return the defaulted values.
 fn validate_ranges(args: &Args) -> Result<(u32, u32, u32, u32), String> {
     let biast_val = args.biast.unwrap_or(0);
     if biast_val > BIAST_MAX {
@@ -303,12 +336,7 @@ fn validate_ranges(args: &Args) -> Result<(u32, u32, u32, u32), String> {
     if args.sensitivity_gain.unwrap_or(0) > SENSITIVITY_GAIN_MAX {
         return Err("argument error: sensitivity_gain out of range".into());
     }
-    if args.linearity_gain.is_some() && args.sensitivity_gain.is_some() {
-        return Err(
-            "argument error: linearity_gain and sensitivity_gain are both set (choose only one option)"
-                .into(),
-        );
-    }
+    validate_gain_selection(args)?;
     Ok((biast_val, vga_gain, mixer_gain, lna_gain))
 }
 
@@ -316,7 +344,10 @@ fn validate_ranges(args: &Args) -> Result<(u32, u32, u32, u32), String> {
 /// sample limit in `airspy_rx.c`, the `-n` limit depends on the validated
 /// output format and packing. Only `-w` uses `timestamp` to name the recording.
 ///
-/// Deviation: C's `-b` case sets the *`serial_number`* flag instead of
+/// Unlike C, reject `-w` with `-r` and presets with explicit manual gains.
+/// C silently ignores the path or the individual gains in those cases.
+///
+/// C's `-b` case sets the *`serial_number`* flag instead of
 /// a bias-T flag (a copy-paste bug that makes a bare `-b 1` open
 /// serial number 0); here `-b` only controls the bias tee.
 pub fn build_config(args: &Args, timestamp: Timestamp) -> Result<Config, String> {
@@ -573,7 +604,7 @@ mod tests {
             (&["-w", "-t", "5", "-p", "2"], "RAW sampling mode"),
             (&["-w", "-t", "6", "-p", "2"], "packing out of range"),
             (&["-w", "-t", "6"], "sample_type out of range"),
-            (&[], "you shall specify at least"),
+            (&[], "choose exactly one output"),
             (&["-r", "f", "-p", "2"], "packing out of range"),
             (&["-r", "f", "-t", "6"], "sample_type out of range"),
             (&["-r", "f", "-b", "2"], "biast_val out of range"),
@@ -602,10 +633,60 @@ mod tests {
     }
 
     #[test]
-    fn default_wav_keeps_the_iq_filename_even_with_an_explicit_path() {
+    fn help_explains_output_and_gain_choices_and_manual_defaults() {
+        let help = Args::try_parse_from(["airspy_rx", "--help"])
+            .err()
+            .expect("help")
+            .to_string();
+        for text in [
+            "exactly one output with -r FILE, -r - (stdout) or -w",
+            "one preset (-g or -h) or any combination of manual gains (-l, -m, -v)",
+            "Manual defaults are -l 1 -m 5 -v 5",
+        ] {
+            assert!(help.contains(text), "{help}");
+        }
+    }
+
+    #[test]
+    fn wav_conflicts_with_a_named_file_or_stdout_in_either_order() {
+        for path in ["samples.bin", "-"] {
+            for options in [["-w", "-r", path], ["-r", path, "-w"]] {
+                let error = build_config(&parse(&options), Timestamp::UNIX_EPOCH)
+                    .expect_err("conflicting destinations");
+                assert!(
+                    error.contains("-r") && error.contains("-w"),
+                    "{options:?}: {error}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn presets_conflict_with_each_explicit_manual_gain_in_either_order() {
+        // Zero and values equal to the defaults are explicit requests too.
+        for preset in ["-g", "-h"] {
+            for (manual, default) in [("-l", "1"), ("-m", "5"), ("-v", "5")] {
+                for value in ["0", default, "9"] {
+                    for options in [
+                        ["-r", "-", preset, "0", manual, value],
+                        ["-r", "-", manual, value, preset, "14"],
+                    ] {
+                        let error = build_config(&parse(&options), Timestamp::UNIX_EPOCH)
+                            .expect_err("mixed gain modes");
+                        assert!(
+                            error.contains(preset) && error.contains(manual),
+                            "{options:?}: {error}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn default_wav_keeps_the_iq_filename() {
         let instant = "2026-12-25T10:11:12Z".parse().expect("UTC instant");
-        let config =
-            build_config(&parse(&["-w", "-f", "100", "-r", "ignored"]), instant).expect("config");
+        let config = build_config(&parse(&["-w", "-f", "100"]), instant).expect("config");
         assert!(config.receive_wav);
         assert_eq!(config.path, "AirSpy_20261225_101112Z_100000kHz_IQ.wav");
     }
