@@ -1,7 +1,6 @@
 //! Exercise the capture callback and final diagnostics without a USB device.
 
 use std::io::{self, Read};
-use std::process::Command;
 use std::sync::Mutex;
 use std::time::Instant;
 
@@ -120,6 +119,8 @@ fn record_iq(options: &[&str], drops: &'static [u64], script: &Script) -> i32 {
     )
 }
 
+// Linux runs these same cases in a child to check both diagnostic streams.
+#[cfg_attr(not(target_os = "linux"), test)]
 fn run_summary_cases() {
     // No loss during recording, despite setup, bias drain and settling reports.
     assert_eq!(
@@ -148,6 +149,7 @@ fn run_summary_cases() {
     assert_eq!(record_iq(&["-n", "1"], &[7], &failure), 1);
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn summaries_and_progress_report_loss_on_stderr() {
     // Isolate the process-wide diagnostics from other concurrent tests.
@@ -156,7 +158,8 @@ fn summaries_and_progress_report_loss_on_stderr() {
         run_summary_cases();
         return;
     }
-    let output = Command::new(std::env::current_exe().expect("test binary"))
+    // Run the current binary even if its original path has been replaced.
+    let output = std::process::Command::new("/proc/self/exe")
         .args([
             "--exact",
             "capture::tests::loss::summaries_and_progress_report_loss_on_stderr",
@@ -174,6 +177,7 @@ fn summaries_and_progress_report_loss_on_stderr() {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn check_diagnostics(log: &str) {
     let summaries: Vec<_> = log
         .lines()
