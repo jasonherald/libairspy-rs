@@ -13,6 +13,10 @@ use super::{Destination, WavParams, rewrite_wav_header};
 /// close. Even a final, buffered write to a connected pipe can stall.
 const OUTPUT_TIMEOUT: Duration = Duration::from_secs(1);
 
+/// The producer waits for each reply before sending the next request.
+/// A single slot lets either side send without waiting for the other.
+const HANDOFF_CAPACITY: usize = 1;
+
 pub(super) struct Writer {
     blocks: SyncSender<Request>,
     written: Receiver<io::Result<Vec<u8>>>,
@@ -23,6 +27,49 @@ pub(super) struct Writer {
 enum Request {
     Block(Vec<u8>),
     Finish(WavParams, u32),
+}
+
+struct Worker {
+    destination: Destination,
+    pending: Receiver<Request>,
+    reply: SyncSender<io::Result<Vec<u8>>>,
+    complete: SyncSender<Completion>,
+}
+
+impl Worker {
+    fn spawn(self) -> io::Result<()> {
+        // Joining could block on an OS write. Completion goes through
+        // the bounded reply channels, including during shutdown.
+        std::thread::Builder::new()
+            .name("airspy-output".into())
+            .spawn(move || self.run())
+            .map(drop)
+    }
+
+    fn run(mut self) {
+        if let Err(err) = write_placeholder(&mut self.destination) {
+            let _ = self.reply.send(Err(err));
+            return;
+        }
+        if self.reply.send(Ok(Vec::new())).is_err() {
+            return;
+        }
+        for request in self.pending {
+            match request {
+                Request::Block(block) => {
+                    let result = self.destination.writer().write_all(&block).map(|()| block);
+                    if self.reply.send(result).is_err() {
+                        return;
+                    }
+                }
+                Request::Finish(params, rate) => {
+                    let result = finish(self.destination, params, rate);
+                    let _ = self.complete.send(result);
+                    return;
+                }
+            }
+        }
+    }
 }
 
 pub(super) struct Completion {
@@ -41,36 +88,23 @@ fn wait<T>(reply: &Receiver<T>) -> io::Result<T> {
 }
 
 impl Writer {
-    pub(super) fn start(mut destination: Destination) -> io::Result<Self> {
-        let (blocks, pending) = mpsc::sync_channel(1);
-        let (reply, written) = mpsc::sync_channel(1);
-        let (complete, closed) = mpsc::sync_channel(1);
-        std::thread::Builder::new()
-            .name("airspy-output".into())
-            .spawn(move || {
-                if let Err(err) = write_placeholder(&mut destination) {
-                    let _ = reply.send(Err(err));
-                    return;
-                }
-                if reply.send(Ok(Vec::new())).is_err() {
-                    return;
-                }
-                for request in pending {
-                    match request {
-                        Request::Block(block) => {
-                            let result = destination.writer().write_all(&block).map(|()| block);
-                            if reply.send(result).is_err() {
-                                return;
-                            }
-                        }
-                        Request::Finish(params, rate) => {
-                            // Drop the original output handle before reporting completion.
-                            let _ = complete.send(finish(destination, params, rate));
-                            return;
-                        }
-                    }
-                }
-            })?;
+    pub(super) fn start(destination: Destination) -> io::Result<Self> {
+        Self::start_with(destination, Worker::spawn)
+    }
+
+    fn start_with(
+        destination: Destination,
+        spawn: impl FnOnce(Worker) -> io::Result<()>,
+    ) -> io::Result<Self> {
+        let (blocks, pending) = mpsc::sync_channel(HANDOFF_CAPACITY);
+        let (reply, written) = mpsc::sync_channel(HANDOFF_CAPACITY);
+        let (complete, closed) = mpsc::sync_channel(HANDOFF_CAPACITY);
+        spawn(Worker {
+            destination,
+            pending,
+            reply,
+            complete,
+        })?;
         let buffer = wait(&written)??;
         Ok(Self {
             blocks,
@@ -115,16 +149,53 @@ fn write_placeholder(destination: &mut Destination) -> io::Result<()> {
 
 fn finish(mut destination: Destination, params: WavParams, rate: u32) -> Completion {
     let flush_error = destination.writer().flush().err();
-    let header_error = if let Destination::Wav(buffer) = destination {
-        // Never retry pending sample bytes over the header on drop.
-        // Only describe complete frames on disk.
-        let (mut file, _) = buffer.into_parts();
-        rewrite_wav_header(&mut *file, params, rate).err()
-    } else {
-        None
+    let header_error = match destination {
+        Destination::Stream(stream) => {
+            drop(stream);
+            None
+        }
+        Destination::Wav(buffer) => {
+            // Never retry pending sample bytes over the header on drop.
+            // Only describe complete frames on disk.
+            let (mut file, _) = buffer.into_parts();
+            let error = rewrite_wav_header(&mut *file, params, rate).err();
+            drop(file);
+            error
+        }
     };
     Completion {
         flush_error,
         header_error,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Destination, Writer, io};
+
+    #[test]
+    fn failure_to_spawn_or_report_ready_fails_setup() {
+        let output = || Destination::stream(io::sink());
+        let failed = Writer::start_with(output(), |_| Err(io::ErrorKind::WouldBlock.into()));
+        assert_eq!(
+            failed.err().expect("spawn failure").kind(),
+            io::ErrorKind::WouldBlock
+        );
+        let disconnected = Writer::start_with(output(), |_| Ok(()));
+        assert_eq!(
+            disconnected.err().expect("lost worker").kind(),
+            io::ErrorKind::Other
+        );
+    }
+
+    #[test]
+    fn failed_handoff_after_readiness_stops_recording() {
+        let writer = Writer::start_with(Destination::stream(io::sink()), |worker| {
+            worker.reply.send(Ok(Vec::new())).expect("ready");
+            Ok(())
+        })
+        .expect("ready before disconnect");
+        let failure = writer.write_block().err().expect("lost output worker");
+        assert_eq!(failure.kind(), io::ErrorKind::Other);
     }
 }

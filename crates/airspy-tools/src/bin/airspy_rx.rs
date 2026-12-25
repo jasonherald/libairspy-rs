@@ -336,12 +336,12 @@ impl Destination {
 
 /// Prepare the capture destination. WAV gets a header during setup.
 fn open_output(config: &Config) -> Result<Destination, ()> {
-    open_output_with_stdout(config, std::io::stdout())
+    open_output_with_stdout(config, output::stdout)
 }
 
-fn open_output_with_stdout(
+fn open_output_with_stdout<W: Write + Send + 'static>(
     config: &Config,
-    stdout: impl Write + Send + 'static,
+    stdout: impl FnOnce() -> io::Result<W>,
 ) -> Result<Destination, ()> {
     let report = |err| rx_diagnostic!("Failed to open file: {}: {err}", config.path);
     if config.receive_wav {
@@ -356,7 +356,7 @@ fn open_output_with_stdout(
     if config.path == "-" {
         return Ok(Destination::stream(BufWriter::with_capacity(
             FD_BUFFER_SIZE,
-            stdout,
+            stdout().map_err(report)?,
         )));
     }
     output::open(&config.path)

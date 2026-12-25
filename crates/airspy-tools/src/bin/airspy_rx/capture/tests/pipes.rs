@@ -2,7 +2,7 @@
 //! that nobody drains. The parent enforces a deadline even on regression.
 
 use std::fs;
-use std::io;
+use std::io::{self, Read};
 use std::os::fd::AsFd;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::Ordering;
@@ -89,30 +89,42 @@ fn check_shutdown(script: &Script, mode: &str) {
     assert_eq!(script.releases.load(Ordering::SeqCst), 1);
 }
 
-fn child(mode: &str) -> i32 {
-    let directory = tempfile::tempdir().expect("capture directory");
+fn child_config(mode: &str, directory: &std::path::Path) -> Config {
     let bias = if mode == "progress" { "0" } else { "1" };
-    let count = if mode == "stdout" { "1" } else { "2" };
+    let count = if matches!(mode, "stdout" | "stdout-lock") {
+        "1"
+    } else {
+        "2"
+    };
     let mut config = capture_config(&["-b", bias, "-n", count]);
-    let mut script = Script::default();
     if mode.starts_with("stdout") {
-        fill(io::stdout());
+        if mode != "stdout-lock" {
+            fill(io::stdout());
+        }
     } else {
         config.receive_wav = true;
         config.path = directory
-            .path()
             .join("recording.wav")
             .to_str()
             .expect("path")
             .to_owned();
-        if mode == "off-error" {
-            script.failures = &[Step::Off, Step::Off, Step::Off];
-        }
+    }
+    config
+}
+
+fn child(mode: &str) -> i32 {
+    let directory = tempfile::tempdir().expect("capture directory");
+    let config = child_config(mode, directory.path());
+    let mut script = Script::default();
+    if mode == "off-error" {
+        script.failures = &[Step::Off, Step::Off, Step::Off];
     }
     let mut radio = FakeRadio::new(&script);
     if config.receive_wav {
         radio.after_delivery = Some(stall_stderr_and_interrupt);
     }
+    // The sample worker must not need the global stdout lock to flush.
+    let _guard = (mode == "stdout-lock").then(|| io::stdout().lock());
     let status = record(
         radio,
         &config,
@@ -148,7 +160,7 @@ fn wait_for_exit(child: &mut Child) {
 }
 
 fn run_child(mode: &str, expected: i32) {
-    let (reader, writer) = io::pipe().expect("stalled pipe");
+    let (mut reader, writer) = io::pipe().expect("output pipe");
     let mut command = Command::new("/proc/self/exe");
     command
         .args([
@@ -167,10 +179,15 @@ fn run_child(mode: &str, expected: i32) {
     drop(command);
     wait_for_exit(&mut process);
     let result = process.wait_with_output().expect("child output");
-    assert!(rustix::io::ioctl_fionread(&reader).expect("unread bytes") > 0);
+    let available = rustix::io::ioctl_fionread(&reader).expect("unread bytes");
+    assert!(available > 0);
     let log = String::from_utf8_lossy(&result.stderr);
     assert_eq!(result.status.code(), Some(expected), "{mode}: {log}");
-    if mode.starts_with("stdout") {
+    if mode == "stdout-lock" {
+        let mut bytes = vec![0; usize::try_from(available).expect("pipe capacity")];
+        reader.read_exact(&mut bytes).expect("sample bytes");
+        assert!(bytes.ends_with(SETTLED_IQ.map(i16::to_le_bytes).as_flattened()));
+    } else if mode.starts_with("stdout") {
         assert!(log.contains("recording may be incomplete"), "{log}");
         if mode == "stdout-write" {
             assert!(log.contains("User cancel"), "{log}");
@@ -185,6 +202,7 @@ fn connected_pipes_cannot_hold_up_exit() {
     }
     // A single frame fits in BufWriter. Only the final flush stalls.
     run_child("stdout", 1);
+    run_child("stdout-lock", 0);
     run_child("stdout-write", 1);
     run_child("progress", 0);
     run_child("stderr", 0);

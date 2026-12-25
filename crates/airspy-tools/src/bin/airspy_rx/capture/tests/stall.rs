@@ -118,3 +118,42 @@ fn a_stalled_writer_cannot_lock_statistics_or_queue_more_blocks() {
 fn temporary_backpressure_returns_the_buffer_and_permits_more_samples() {
     pause_writer(true);
 }
+
+struct SlowClose {
+    release: Receiver<()>,
+    closed: SyncSender<()>,
+}
+
+impl Write for SlowClose {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Drop for SlowClose {
+    fn drop(&mut self) {
+        if self.release.recv_timeout(WATCHDOG).is_ok() {
+            let _ = self.closed.send(());
+        }
+    }
+}
+
+#[test]
+fn a_stalled_close_cannot_report_success_or_prevent_shutdown() {
+    let (resume, release) = mpsc::sync_channel(1);
+    let (closed, done) = mpsc::sync_channel(1);
+    let output = Destination::stream(SlowClose { release, closed });
+    let config = capture_config(&["-n", "0"]);
+    let state = prepare_output(&config, output, FIXTURE_RATE_HZ).expect("setup");
+    assert!(!finalize_output(
+        &config,
+        &Mutex::new(state),
+        FIXTURE_RATE_HZ
+    ));
+    resume.send(()).expect("release pending close");
+    done.recv_timeout(WATCHDOG).expect("worker closed output");
+}

@@ -597,7 +597,7 @@ fn stdout_streams_only_settled_iq_and_finishes_power_cleanup() {
         FakeRadio::new(&script),
         &config,
         FIXTURE_RATE_HZ,
-        |config| crate::open_output_with_stdout(config, writer),
+        |config| crate::open_output_with_stdout(config, || Ok(writer)),
         || Ok(()),
         &script.interrupted,
     );
@@ -618,7 +618,7 @@ fn closed_stdout_pipe_reaches_power_cleanup() {
         FakeRadio::new(&script),
         &config,
         FIXTURE_RATE_HZ,
-        |config| crate::open_output_with_stdout(config, writer),
+        |config| crate::open_output_with_stdout(config, || Ok(writer)),
         || Ok(()),
         &script.interrupted,
     );

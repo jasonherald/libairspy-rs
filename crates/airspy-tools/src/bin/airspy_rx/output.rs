@@ -24,6 +24,22 @@ struct NewRecording {
     path: PathBuf,
 }
 
+/// Keep binary samples out of Rust's global line buffer and its exit
+/// cleanup. Duplicate the open handle without changing shared file flags.
+#[cfg(any(unix, windows))]
+pub(super) fn stdout() -> io::Result<File> {
+    #[cfg(unix)]
+    let handle = std::os::fd::AsFd::as_fd(&io::stdout()).try_clone_to_owned()?;
+    #[cfg(windows)]
+    let handle = std::os::windows::io::AsHandle::as_handle(&io::stdout()).try_clone_to_owned()?;
+    Ok(File::from(handle))
+}
+
+#[cfg(not(any(unix, windows)))]
+pub(super) fn stdout() -> io::Result<io::Stdout> {
+    Ok(io::stdout())
+}
+
 pub(super) fn open(name: &str) -> io::Result<impl Write + Send + 'static> {
     let path = Path::new(name);
     match open_existing(path) {
