@@ -83,6 +83,11 @@ knowledge_base:
   opt_out: false
   learnings:
     scope: "local"
+    # Anyone who comments on this public repository can talk to the
+    # reviewer, and a reply can become a learning. Each one waits up
+    # to 30 days, the maximum, to be approved or rejected in the
+    # Learnings dashboard. After that it applies on its own.
+    approval_delay: 30
   issues:
     scope: "local"
   pull_requests:
