@@ -612,6 +612,31 @@ mod tests {
     }
 
     #[test]
+    fn only_compatible_output_and_gain_modes_reach_capture_setup() {
+        for (options, valid) in [
+            (&["-w", "-r", "-"][..], false),
+            (&["-r", "samples.bin", "-w"], false),
+            (&["-w", "-g", "14", "-h", "11"], false),
+            (&["-w", "-g", "14", "-l", "1"], false),
+            (&["-r", "-", "-v", "0", "-h", "0"], false),
+            (&["-w", "-g", "14"], true),
+            (&["-r", "-", "-v", "0"], true),
+            (&["-r", "samples.bin", "-h", "0"], true),
+        ] {
+            let args =
+                Args::try_parse_from(std::iter::once("airspy_rx").chain(options.iter().copied()))
+                    .expect("valid option syntax");
+            let mut started = false;
+            let status = run_cli(&args, |_| {
+                started = true;
+                0
+            });
+            assert_eq!(started, valid, "{options:?}");
+            assert_eq!(status, i32::from(!valid), "{options:?}");
+        }
+    }
+
+    #[test]
     fn capture_setup_checks_the_full_byte_count_even_in_wav_mode() {
         // 2^62 default IQ pairs would require 2^64 bytes.
         let max = u64::MAX / 4;
@@ -635,12 +660,13 @@ mod tests {
     }
 
     pub(super) fn capture_config(options: &[&str]) -> Config {
-        let args = Args::try_parse_from(
-            ["airspy_rx", "-r", "-"]
-                .into_iter()
-                .chain(options.iter().copied()),
-        )
-        .expect("parse");
+        let mut args =
+            Args::try_parse_from(std::iter::once("airspy_rx").chain(options.iter().copied()))
+                .expect("parse");
+        // Default only test fixtures with no requested output to stdout.
+        if !args.receive_wav && args.receive_file.is_none() {
+            args.receive_file = Some("-".into());
+        }
         build_config(&args, jiff::Timestamp::UNIX_EPOCH).expect("configuration")
     }
 
@@ -865,33 +891,40 @@ mod tests {
         for (options, expected) in [
             (
                 &[][..],
-                vec![
-                    BiasOff,
-                    PrepareRx,
-                    Manual {
-                        lna: 1,
-                        mixer: 5,
-                        vga: 5,
-                    },
-                ],
+                Manual {
+                    lna: 1,
+                    mixer: 5,
+                    vga: 5,
+                },
             ),
             (
-                &["-l", "9", "-m", "6", "-v", "10"][..],
-                vec![
-                    BiasOff,
-                    PrepareRx,
-                    Manual {
-                        lna: 9,
-                        mixer: 6,
-                        vga: 10,
-                    },
-                ],
+                &["-m", "0"],
+                Manual {
+                    lna: 1,
+                    mixer: 0,
+                    vga: 5,
+                },
             ),
             (
-                &["-b", "1", "-g", "14"][..],
-                vec![BiasOff, PrepareRx, Linearity(14)],
+                &["-l", "9", "-v", "10"],
+                Manual {
+                    lna: 9,
+                    mixer: 5,
+                    vga: 10,
+                },
             ),
-            (&["-h", "11"][..], vec![BiasOff, PrepareRx, Sensitivity(11)]),
+            (
+                &["-l", "9", "-m", "6", "-v", "10"],
+                Manual {
+                    lna: 9,
+                    mixer: 6,
+                    vga: 10,
+                },
+            ),
+            (&["-b", "1", "-g", "14"], Linearity(14)),
+            (&["-h", "11"], Sensitivity(11)),
+            (&["-g", "0"], Linearity(0)),
+            (&["-h", "0"], Sensitivity(0)),
         ] {
             let mut settings = Vec::new();
             configure_receiver(&capture_config(options), |setting| {
@@ -899,7 +932,7 @@ mod tests {
                 Ok(())
             })
             .expect("configure");
-            assert_eq!(settings, expected);
+            assert_eq!(settings, [BiasOff, PrepareRx, expected], "{options:?}");
         }
     }
 

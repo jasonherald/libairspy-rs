@@ -48,6 +48,12 @@ by crates.io publishes of `libairspy-rs`.
   `97.5e+` previously tuned to 97.5 MHz silently. Help now matches the
   existing limits of 24 MHz inclusive and 1900 MHz exclusive
   ([#136](https://github.com/jasonherald/libairspy-rs/issues/136)).
+- `airspy_rx` now exits with status 1 before opening the radio or output
+  when options conflict. Use either `-w` or `-r`. For preset gain, use
+  `-g` or `-h` and remove all manual gain flags (`-l`, `-m`, `-v`).
+  Earlier versions silently ignored the `-r` destination with `-w`
+  and the manual gains with a preset
+  ([#137](https://github.com/jasonherald/libairspy-rs/issues/137)).
 
 ### Development
 

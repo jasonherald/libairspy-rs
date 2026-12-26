@@ -77,11 +77,18 @@ rates and Tokio features, see the [0.4.0 migration notes](CHANGELOG.md#breaking-
 
 An R2 can retain automatic gain control (AGC) across applications. If
 stations disappear after switching apps, try `device.set_linearity_gain(14)?`
-or add `-g 14` to your `airspy_rx` command. Both the linearity
+or use `-g 14` as your only `airspy_rx` gain option. Both the linearity
 and sensitivity presets disable LNA and mixer AGC. For custom gains,
 `device.set_manual_gain(9, 6, 10)?` selects manual mode and sets the LNA,
 mixer and VGA to the same values as linearity 14.
 See the [R2 measurements](https://github.com/jasonherald/libairspy-rs/issues/73#issuecomment-7873329925).
+
+For `airspy_rx`, choose one preset (`-g` for linearity or `-h` for
+sensitivity) or combine manual gains. Manual mode defaults to LNA
+`-l 1`, mixer `-m 5` and VGA `-v 5`. For example, `-m 0` alone keeps
+the LNA at 1 and VGA at 5. A preset conflicts with any explicit manual
+gain, even zero or the default value. The tool rejects conflicting
+settings before opening the radio.
 
 When threads share a `Device`, gain and AGC setters wait for each
 other. A manual or preset call groups all five requests. Separate
@@ -147,6 +154,11 @@ To stop from a callback, return `false` and let the owner call
 returns `Error::Busy`. See [Stopping callback streams](crates/libairspy/README.md#stopping-callback-streams).
 
 ### Recording to a file
+
+Choose exactly one output for `airspy_rx`. Use `-r FILE` for a named
+recording, `-r -` for stdout or `-w` for an automatically named WAV.
+Combining `-w` and `-r` returns status 1 before opening the radio or
+creating a recording. Earlier versions silently ignored `-r`.
 
 With the 0.4.0 tools, use a fresh filename for `airspy_rx -r`. A failed
 tune or RX startup can truncate an existing recording.
