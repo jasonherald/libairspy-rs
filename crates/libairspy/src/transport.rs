@@ -73,12 +73,37 @@ pub(crate) trait UsbTransport: Send + Sync + std::fmt::Debug {
     fn release_interface(&self, iface: u8) -> Result<()>;
 }
 
-/// Production transport: a claimed `nusb::Interface`.
+/// The three operations on a claimed interface used by [`NusbTransport`].
+/// Keep the raw nusb outcomes here so tests can exercise the adapter's
+/// error and byte-count handling without USB access or dynamic dispatch.
+trait InterfaceIo: Send + Sync {
+    fn send(&self, request: ControlOut<'_>, timeout: Duration) -> ControlResult<()>;
+    fn receive(&self, request: ControlIn, timeout: Duration) -> ControlResult<Vec<u8>>;
+    fn bulk_in(&self, address: u8) -> Result<nusb::Endpoint<Bulk, In>>;
+}
+
+type ControlResult<T> = core::result::Result<T, TransferError>;
+
+impl InterfaceIo for nusb::Interface {
+    fn send(&self, request: ControlOut<'_>, timeout: Duration) -> ControlResult<()> {
+        self.control_out(request, timeout).wait()
+    }
+
+    fn receive(&self, request: ControlIn, timeout: Duration) -> ControlResult<Vec<u8>> {
+        self.control_in(request, timeout).wait()
+    }
+
+    fn bulk_in(&self, address: u8) -> Result<nusb::Endpoint<Bulk, In>> {
+        Ok(self.endpoint::<Bulk, In>(address)?)
+    }
+}
+
+/// Production transport over a claimed `nusb::Interface`.
 ///
 /// `nusb::Interface` is `Send + Sync` and cheap to clone (an `Arc`
 /// internally), but it is not `Debug`, so the impl below is hand-rolled.
-pub(crate) struct NusbTransport {
-    interface: nusb::Interface,
+pub(crate) struct NusbTransport<I = nusb::Interface> {
+    interface: I,
 }
 
 impl NusbTransport {
@@ -88,7 +113,7 @@ impl NusbTransport {
     }
 }
 
-impl std::fmt::Debug for NusbTransport {
+impl<I> std::fmt::Debug for NusbTransport<I> {
     /// Stable, address-free debug output (the `nusb::Interface` Debug
     /// would print internal pointers).
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -96,14 +121,14 @@ impl std::fmt::Debug for NusbTransport {
     }
 }
 
-impl UsbTransport for NusbTransport {
+impl<I: InterfaceIo> UsbTransport for NusbTransport<I> {
     fn write_control(&self, request: ControlOut<'_>, timeout: Duration) -> Result<usize> {
-        self.interface.control_out(request, timeout).wait()?;
+        self.interface.send(request, timeout)?;
         Ok(request.data.len())
     }
 
     fn read_control(&self, request: ControlIn, timeout: Duration) -> Result<Vec<u8>> {
-        Ok(self.interface.control_in(request, timeout).wait()?)
+        self.interface.receive(request, timeout).map_err(Into::into)
     }
 
     fn clear_halt(&self, endpoint: u8) -> Result<()> {
@@ -119,7 +144,7 @@ impl UsbTransport for NusbTransport {
         // is active, including during cancellation and drain, and
         // `start_rx` clears between the receiver-mode OFF/RX commands,
         // before the reader thread is spawned.
-        let mut ep = self.interface.endpoint::<Bulk, In>(endpoint)?;
+        let mut ep = self.interface.bulk_in(endpoint)?;
         ep.clear_halt().wait()?;
         Ok(())
     }
@@ -131,7 +156,7 @@ impl UsbTransport for NusbTransport {
         buffer_size: usize,
         startup: &mut ReaderStartup,
     ) -> Result<()> {
-        let mut ep = self.interface.endpoint::<Bulk, In>(endpoint)?;
+        let mut ep = self.interface.bulk_in(endpoint)?;
         run_bulk_pool(&mut ep, shared, buffer_size, startup)
     }
 
@@ -377,6 +402,9 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod adapter_tests;
 
 #[cfg(test)]
 pub(crate) mod mock;
