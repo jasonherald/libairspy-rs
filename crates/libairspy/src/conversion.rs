@@ -217,6 +217,14 @@ mod tests {
     use crate::stream::PACKED_BUFFER_SIZE;
     use crate::test_vectors::{SCENARIOS, Vectors, load_scenario};
 
+    // Keep the test expectations independent of the Rust unpacker.
+    // airspy.c unpack_samples reads uint32_t words and advances j by 8.
+    const WIRE_WORD_BYTES: usize = size_of::<u32>();
+    const WIRE_WORD_BITS: usize = u32::BITS as usize;
+    const SAMPLES_PER_GROUP: usize = 8;
+    // SAMPLE_RESOLUTION in airspy.c.
+    const ADC_SAMPLE_BITS: usize = 12;
+
     #[test]
     fn packed_raw_keeps_every_byte_and_reports_only_decodable_samples() {
         // Distinct bytes expose reordering and partial-word truncation.
@@ -226,8 +234,8 @@ mod tests {
             let bytes = &input[..len];
             let (raw, count) = convert_block(SampleType::Raw, true, bytes, &mut scratch);
             assert!(matches!(raw, Samples::Raw(data) if data == bytes));
-            // Only full 32-bit wire words contribute bits to 12-bit samples.
-            assert_eq!(count, (len / 4) * 32 / 12, "{len} bytes");
+            let bits = (len / WIRE_WORD_BYTES) * WIRE_WORD_BITS;
+            assert_eq!(count, bits / ADC_SAMPLE_BITS, "{len} bytes");
             let (samples, decoded) =
                 convert_block(SampleType::Uint16Real, true, bytes, &mut scratch);
             assert_eq!(count, decoded, "{len} bytes");
@@ -353,7 +361,7 @@ mod tests {
         expected: &Vectors,
         range: std::ops::Range<usize>,
     ) {
-        assert_eq!(count, range.len() / 2, "IQ halves the sample count");
+        assert_eq!(count, range.len() / IQ_COMPONENTS, "IQ pair count");
         match (format, samples) {
             (SampleType::Int16Iq, Samples::Int16(out)) => {
                 assert_eq!(out, &expected.int16[range.clone()], "samples {range:?}");
@@ -375,9 +383,8 @@ mod tests {
     #[test]
     fn packed_iq_matches_c_across_blocks_with_incomplete_trailing_words() {
         // Each C reference block contains 2048 ADC samples (test-data/README.md).
-        // airspy.c unpack_samples decodes eight samples per packed group.
         const BLOCK: usize = 2048;
-        const FRAGMENT: [u8; 3] = [0x5a, 0xff, 0x81];
+        const FRAGMENT: [u8; WIRE_WORD_BYTES - 1] = [0x5a, 0xff, 0x81];
         for name in SCENARIOS {
             let v = load_scenario(name);
             assert_eq!(v.input.len() % BLOCK, 0);
@@ -385,7 +392,7 @@ mod tests {
                 let mut int = Scratch::default();
                 let mut float = Scratch::default();
                 for (block, words) in v.input.chunks(BLOCK).enumerate() {
-                    let (groups, rest) = words.as_chunks::<8>();
+                    let (groups, rest) = words.as_chunks::<SAMPLES_PER_GROUP>();
                     assert_eq!(rest, []);
                     let mut bytes: Vec<_> = groups.iter().copied().flat_map(pack_group).collect();
                     bytes.extend_from_slice(&FRAGMENT[..tail]);
