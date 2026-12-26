@@ -6,7 +6,7 @@ use std::time::Instant;
 use clap::Parser;
 
 use super::super::prepare_output;
-use super::{FIXTURE_RATE_HZ, capture_config, deliver_raw};
+use super::{FIXTURE_RATE_HZ, capture_config, deliver_raw, start_file};
 use crate::{Args, Config, finalize_output, open_output, run_cli};
 
 // airspy.c: airspy_set_packing selects 6144 * 24 bytes per USB transfer.
@@ -54,6 +54,7 @@ fn capture(mut config: Config, blocks: &[&[u8]]) -> Vec<u8> {
     let writer = open_output(&config).expect("open output");
     let state = prepare_output(&config, writer, FIXTURE_RATE_HZ).expect("prepare");
     let shared = Mutex::new(state);
+    start_file(&shared);
     let started = Instant::now();
     let deliver = |bytes: &[u8]| deliver_raw(&shared, started, &config, bytes);
     assert!(deliver(&vec![0; BLOCK_BYTES])); // settling

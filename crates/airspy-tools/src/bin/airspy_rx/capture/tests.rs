@@ -156,12 +156,59 @@ impl Write for Script {
 // The markers make even a one-frame capture sensitive to stale samples.
 const QUEUED_FRAMES: usize = 32_768;
 const SETTLED_IQ: [i16; 2] = [41, -42];
+const STARTING_IQ: [i16; 2] = [28, -29];
+
+/// Longest wait for the output worker before a test gives up.
+const WATCHDOG: Duration = Duration::from_secs(5);
+
+/// A live radio streams on while the output worker truncates or creates a
+/// file. This script is finite. Stretch its settling interval one frame at
+/// a time instead, so that no scripted block arrives before the file is ready.
+fn stream_until_ready(
+    output: &Mutex<crate::RxShared>,
+    callback: &mut impl FnMut(Transfer<'_>) -> bool,
+) -> bool {
+    let started = Instant::now();
+    loop {
+        let state = crate::lock_shared(output);
+        if state.output_ready() {
+            return true;
+        }
+        assert!(state.settling_frames > 1, "settling ended before the file");
+        drop(state);
+        assert!(started.elapsed() < WATCHDOG, "the file never became ready");
+        if !callback(block(&STARTING_IQ, 1)) {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// For tests that call the callback with an exact list of blocks: have
+/// the worker start a regular file first, as earlier samples would have.
+fn start_file(shared: &Mutex<crate::RxShared>) {
+    let started = Instant::now();
+    loop {
+        let mut state = crate::lock_shared(shared);
+        state.start_output().expect("start the file");
+        if state.output_ready() {
+            return;
+        }
+        drop(state);
+        assert!(started.elapsed() < WATCHDOG, "the file never became ready");
+        std::thread::yield_now();
+    }
+}
 
 struct FakeRadio<'a> {
     script: &'a Script,
     deliver: Option<Box<dyn FnOnce(bool) -> bool>>,
     /// One driver loss report per settled one-frame IQ block.
     settled_drops: &'static [u64],
+    /// The capture's own state, for a radio that outlasts a file start.
+    output: Option<Arc<Mutex<crate::RxShared>>>,
+    /// Runs once settling is over, just before the first recorded block.
+    before_settled: Option<Box<dyn FnOnce()>>,
     after_delivery: Option<fn()>,
     end: ReceiverStop,
     powered: bool,
@@ -182,6 +229,8 @@ impl<'a> FakeRadio<'a> {
             script,
             deliver: None,
             settled_drops: &[0],
+            output: None,
+            before_settled: None,
             after_delivery: None,
             end: ReceiverStop::default(),
             powered: false,
@@ -217,6 +266,8 @@ impl Radio for FakeRadio<'_> {
         let before_power = vec![17; QUEUED_FRAMES * 2];
         let queued = [vec![22; QUEUED_FRAMES * 2], vec![33; QUEUED_FRAMES * 2]];
         let settled_drops = self.settled_drops;
+        let output = self.output.clone();
+        let before_settled = self.before_settled.take();
         self.deliver = Some(Box::new(move |powered| {
             if powered {
                 // The last block includes the tail of the device buffer.
@@ -226,10 +277,20 @@ impl Radio for FakeRadio<'_> {
                     }
                 }
             }
-            for samples in &queued {
-                if !callback(block(samples, 1)) {
-                    return false;
-                }
+            let [first, last] = &queued;
+            if !callback(block(first, 1)) {
+                return false;
+            }
+            if let Some(output) = &output
+                && !stream_until_ready(output, &mut callback)
+            {
+                return false;
+            }
+            if !callback(block(last, 1)) {
+                return false;
+            }
+            if let Some(check) = before_settled {
+                check();
             }
             settled_drops
                 .iter()

@@ -2,25 +2,47 @@
 
 use std::fs;
 use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
+use super::super::{prepare_output, record_prepared, setup_capture};
 use super::Step::{Handler, Off, On, Ready, Start, Stop, Stream, Tune, Worker};
-use super::{FIXTURE_RATE_HZ, FakeRadio, SETTLED_IQ, Script, capture_config, record};
+use super::{FIXTURE_RATE_HZ, FakeRadio, SETTLED_IQ, Script, block, capture_config};
+use crate::{SampleType, finalize_output, on_transfer};
 
 const ORIGINAL: &[u8] = b"existing capture";
 
 fn capture(script: &Script, path: &Path, count: &str, after_open: impl FnOnce()) -> i32 {
+    capture_checked(script, path, count, after_open, || {})
+}
+
+/// The same steps as `record`, with a radio that follows the output.
+fn capture_checked(
+    script: &Script,
+    path: &Path,
+    count: &str,
+    after_open: impl FnOnce(),
+    before_settled: impl FnOnce() + 'static,
+) -> i32 {
     let mut config = capture_config(&["-n", count, "-b", "1"]);
     config.path = path.to_str().expect("fixture path").to_owned();
-    record(
-        FakeRadio::new(script),
+    let Ok(shared) = setup_capture(&config, FIXTURE_RATE_HZ, crate::open_output, || {
+        after_open();
+        script.install_handler()
+    }) else {
+        return 1;
+    };
+    let mut radio = FakeRadio::new(script);
+    radio.output = Some(Arc::clone(&shared));
+    radio.before_settled = Some(Box::new(before_settled));
+    let started = Instant::now();
+    record_prepared(
+        radio,
         &config,
         FIXTURE_RATE_HZ,
-        crate::open_output,
-        || {
-            after_open();
-            script.install_handler()
-        },
+        &shared,
         &script.interrupted,
+        move || started.elapsed(),
     )
 }
 
@@ -65,6 +87,48 @@ fn failures_before_recording_leave_the_requested_path_untouched() {
                 "{steps:?}"
             );
         }
+    }
+}
+
+#[test]
+fn the_file_is_ready_before_the_first_recorded_block_arrives() {
+    for existing in [true, false] {
+        let dir = tempfile::tempdir().expect("capture directory");
+        let path = dir.path().join("samples");
+        if existing {
+            fs::write(&path, ORIGINAL).expect("original");
+        }
+        let started = path.clone();
+        // Truncating or creating within the first write would hold up the
+        // callback for as long as replacing a large recording takes.
+        let check = move || assert_eq!(fs::read(&started).expect("started file"), b"");
+        assert_eq!(
+            capture_checked(&Script::default(), &path, "1", || {}, check),
+            0
+        );
+        assert_eq!(
+            fs::read(&path).expect("IQ"),
+            SETTLED_IQ.map(i16::to_le_bytes).as_flattened()
+        );
+    }
+}
+
+#[test]
+fn an_empty_capture_never_starts_the_file() {
+    for existing in [true, false] {
+        let dir = tempfile::tempdir().expect("capture directory");
+        let path = dir.path().join("samples");
+        if existing {
+            fs::write(&path, ORIGINAL).expect("original");
+        }
+        assert_eq!(capture(&Script::default(), &path, "0", || {}), 0);
+        if existing {
+            assert_eq!(fs::read(&path).expect("original"), ORIGINAL);
+        }
+        assert_eq!(
+            dir.path().read_dir().expect("files").count(),
+            usize::from(existing)
+        );
     }
 }
 
@@ -197,6 +261,29 @@ fn concurrent_creation_fails_capture_and_cleans_up_power() {
     assert!(script.steps().ends_with(&[On, Stream, Off, Stop]));
     assert_eq!(fs::read(&path).expect("other writer"), ORIGINAL);
     assert_eq!(dir.path().read_dir().expect("files").count(), 1);
+}
+
+#[test]
+fn a_start_that_fails_as_rx_ends_still_fails_the_capture() {
+    let dir = tempfile::tempdir().expect("capture directory");
+    let path = dir.path().join("samples");
+    let mut config = capture_config(&["-n", "1"]);
+    config.path = path.to_str().expect("fixture path").to_owned();
+    let output = crate::open_output(&config).expect("open");
+    let state = prepare_output(&config, output, FIXTURE_RATE_HZ).expect("setup");
+    let shared = Mutex::new(state);
+    fs::write(&path, ORIGINAL).expect("other writer");
+    // The only block asks the worker for the file. RX then ends, so no
+    // later callback can pick up the refusal.
+    assert!(on_transfer(
+        &shared,
+        Duration::ZERO,
+        SampleType::Int16Iq,
+        false,
+        &block(&SETTLED_IQ, 0),
+    ));
+    assert!(!finalize_output(&config, &shared, FIXTURE_RATE_HZ));
+    assert_eq!(fs::read(&path).expect("other writer"), ORIGINAL);
 }
 
 #[test]
