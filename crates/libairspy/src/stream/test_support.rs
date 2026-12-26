@@ -3,6 +3,14 @@ use crate::Device;
 use std::sync::mpsc;
 use std::time::Duration;
 
+// Independent of the driver geometry. In airspy.c, airspy_open_init
+// and airspy_set_packing select the transfer sizes. consumer_threadproc
+// converts bytes to ADC samples and halves that count for I/Q pairs.
+pub(super) const UNPACKED_ADC_SAMPLES: u64 = 262_144 / 2;
+pub(super) const PACKED_ADC_SAMPLES: u64 = (6_144 * 24 / 2) * 4 / 3;
+pub(super) const UNPACKED_IQ_PAIRS: u64 = UNPACKED_ADC_SAMPLES / 2;
+pub(super) const PACKED_IQ_PAIRS: u64 = PACKED_ADC_SAMPLES / 2;
+
 impl SampleQueue {
     /// Used before the first transfer, while the queue is still empty.
     pub(crate) fn wait_for_idle_consumer(&self) {

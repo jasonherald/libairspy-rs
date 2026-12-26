@@ -46,8 +46,10 @@ fn callback_unwind_is_distinct_from_returning_false_or_a_later_stop() {
             .expect("start");
         wait_for_reader_exit(&device);
         assert_eq!(report(&device).reason, RxStopReason::ConsumerPanicked);
-        let _ = device.stop_rx();
-        assert_eq!(report(&device).reason, RxStopReason::ConsumerPanicked);
+        assert!(matches!(device.stop_rx(), Err(Error::StreamingThread)));
+        let end = report(&device);
+        assert_eq!(end.reason, RxStopReason::ConsumerPanicked);
+        assert_eq!(end.dropped_samples, Some(0));
     });
 }
 

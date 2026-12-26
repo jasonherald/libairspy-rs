@@ -20,6 +20,11 @@ by crates.io publishes of `libairspy-rs`.
 
 ### RX buffering
 
+- After shutdown, `Device::rx_termination()` reports the run's total
+  `dropped_samples` in I/Q pairs or ADC samples. This includes overruns
+  without a later callback. The field is `None` until the workers join.
+  The total already includes each delivered block's loss report
+  ([#227](https://github.com/jasonherald/libairspy-rs/issues/227)).
 - Documented the existing capacity of eight queued blocks plus one held
   by the consumer. Rust can absorb one more block during a callback stall
   than upstream C. The next block queued after a loss reports the number

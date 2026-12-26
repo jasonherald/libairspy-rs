@@ -63,6 +63,17 @@ pub struct RxTermination {
     pub receiver_off_error: Option<Error>,
     /// Waiting for a cancelled USB transfer timed out during cleanup.
     pub drain_timed_out: bool,
+    /// Samples lost to a full RX ring or exhausted buffer pool over this
+    /// entire run. `None` until the workers join. After shutdown, `Some(0)`
+    /// means the driver observed no such overrun. Saturates at `u64::MAX`.
+    ///
+    /// Counts I/Q pairs for IQ formats and ADC samples for real and RAW,
+    /// including packed input. This includes all
+    /// [callback deltas](super::Transfer::dropped_samples) plus losses
+    /// with no later delivery. Do not add the deltas again.
+    /// Short USB transfers, USB errors, queued samples skipped on shutdown
+    /// and samples discarded by the application are outside this count.
+    pub dropped_samples: Option<u64>,
 }
 
 /// Only this small record survives the workers. Keeping the sample queue
@@ -73,6 +84,7 @@ pub(crate) struct RxStatus {
     worker_panicked: AtomicBool,
     receiver_off_error: OnceLock<Error>,
     drain_timed_out: AtomicBool,
+    dropped_samples: OnceLock<u64>,
 }
 
 impl RxStatus {
@@ -97,12 +109,17 @@ impl RxStatus {
         self.drain_timed_out.store(true, Ordering::Release);
     }
 
+    pub(super) fn finish_loss_count(&self, total: u64) {
+        let _ = self.dropped_samples.set(total);
+    }
+
     fn snapshot(&self) -> Option<RxTermination> {
         Some(RxTermination {
             reason: *self.reason.get()?,
             worker_panicked: self.worker_panicked.load(Ordering::Acquire),
             receiver_off_error: self.receiver_off_error.get().cloned(),
             drain_timed_out: self.drain_timed_out.load(Ordering::Acquire),
+            dropped_samples: self.dropped_samples.get().copied(),
         })
     }
 }
@@ -114,8 +131,9 @@ impl Device {
     /// Returns `None` before the first successful start and while that
     /// stream has no recorded stop cause. The first cause wins if stops
     /// race. Cleanup and buffered delivery can still be in progress.
-    /// [`Device::stop_rx`] preserves the report. A successful new start
-    /// replaces it, and a failed start returns its own error directly.
+    /// After [`Device::stop_rx`] joins the workers, read the report again for
+    /// [`RxTermination::dropped_samples`]. The report survives repeated stops
+    /// and failed starts. A successful new start replaces it.
     ///
     /// ```no_run
     /// use libairspy_rs::{Device, RxStopReason, TransferError};

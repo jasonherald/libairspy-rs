@@ -12,6 +12,31 @@ pub(crate) use packed::{unpack_samples, unpacked_sample_count};
 /// airspy.c).
 const IQ_COMPONENTS: usize = 2;
 
+/// Count complete ADC samples without decoding or allocating a block.
+const fn adc_sample_count(packing_enabled: bool, bytes: usize) -> usize {
+    if packing_enabled {
+        unpacked_sample_count(bytes)
+    } else {
+        bytes / size_of::<u16>()
+    }
+}
+
+/// Losses can precede the first callback or outlast the last one. Use
+/// the latched stream format to count even blocks we never convert.
+pub(crate) const fn samples_per_block(
+    sample_type: SampleType,
+    packing_enabled: bool,
+    bytes: usize,
+) -> u64 {
+    let words = adc_sample_count(packing_enabled, bytes);
+    let count = if sample_type.is_iq() {
+        words / IQ_COMPONENTS
+    } else {
+        words
+    };
+    count as u64
+}
+
 /// `SAMPLE_SHIFT` (airspy.c): `SAMPLE_ENCAPSULATION (16) -
 /// SAMPLE_RESOLUTION (12)`.
 const SAMPLE_SHIFT: i32 = 4;
@@ -75,11 +100,7 @@ impl Scratch {
         packing_enabled: bool,
         buffer_len: usize,
     ) -> Self {
-        let word_count = if packing_enabled {
-            unpacked_sample_count(buffer_len)
-        } else {
-            buffer_len / 2
-        };
+        let word_count = adc_sample_count(packing_enabled, buffer_len);
         let mut scratch = Self::default();
         if packing_enabled {
             scratch.unpacked.reserve(word_count);
@@ -112,11 +133,7 @@ pub(crate) fn convert_block<'a>(
     if matches!(sample_type, SampleType::Raw) {
         // Preserve every RAW byte, including any incomplete final word.
         // Report the decodable count (98,304 per 147,456-byte packed block).
-        let count = if packing_enabled {
-            unpacked_sample_count(bytes.len())
-        } else {
-            bytes.len() / 2
-        };
+        let count = adc_sample_count(packing_enabled, bytes.len());
         return (Samples::Raw(bytes), count);
     }
     let words_len = prepare_words(packing_enabled, bytes, scratch);

@@ -24,21 +24,21 @@
 //!     const BLOCKS: usize = 8;
 //!     let mut count = 0;
 //!     let mut received = 0;
-//!     let mut dropped = 0;
 //!     for block in radio.rx_blocks()?.take(BLOCKS) {
 //!         let SampleBlock::Int16(iq) = block.samples else {
 //!             return Err("unexpected sample format".into());
 //!         };
 //!         count += 1;
 //!         received += iq.len() / 2;
-//!         dropped += block.dropped_samples;
 //!     }
 //!
 //!     // Iterator drop joins the workers. Check OFF explicitly as well.
 //!     let stopped = radio.stop_rx();
-//!     println!("{serial:016X} at {rate_hz} Hz: {received} IQ pairs, {dropped} reported lost");
-//!     println!("RX termination: {:?}", radio.rx_termination());
+//!     let end = radio.rx_termination().ok_or("missing RX report")?;
+//!     println!("RX termination: {end:?}");
 //!     stopped?;
+//!     let lost = end.dropped_samples.ok_or("RX workers still running")?;
+//!     println!("{serial:016X} at {rate_hz} Hz: {received} IQ pairs, {lost} lost to overruns");
 //!     if count != BLOCKS {
 //!         return Err("RX ended before the requested block count".into());
 //!     }
@@ -71,8 +71,10 @@
 //! [`Device::start_rx`] lends samples to a callback on the consumer thread.
 //! [`Device::rx_blocks`] and the optional `tokio` and `smol` streams deliver
 //! owned copies over bounded channels. A slow consumer can fill the ring.
-//! Sum [`stream::Transfer::dropped_samples`] across deliveries to count
-//! reported gaps. A zero count cannot rule out USB errors or loss at shutdown.
+//! [`stream::Transfer::dropped_samples`] reports gaps before each delivery.
+//! After shutdown, [`RxTermination::dropped_samples`] includes those gaps
+//! and any final overrun with no subsequent delivery. Use that total once.
+//! A zero count cannot rule out USB errors or losses in application queues.
 //!
 //! With either async feature, `device.rx_stream_async().await` starts RX
 //! off the executor. Await `stream.shutdown()` to check cleanup. Drop requests

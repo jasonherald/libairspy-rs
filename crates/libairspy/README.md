@@ -136,11 +136,20 @@ queueing delay. USB transfers and adapter channels have separate limits.
 If the callback holds block 1, the reader can queue blocks 2–9. If the
 queue stays full through block 12, it discards blocks 10–12 and keeps
 the earlier blocks in order. If space opens for block 13, that block
-reports all three losses. Sum
-[`dropped_samples`][drops] across deliveries. For IQ, count one sample
-per I/Q pair. For real or RAW, count ADC samples, even with 12-bit
-packing. Short USB reads, transfer errors and gaps without a later
-delivery are outside this counter.
+reports all three losses in [`Transfer::dropped_samples`][drops]. If the
+stream stops before block 13 arrives, the callbacks report zero loss.
+
+After shutdown, read `device.rx_termination()` before starting another run.
+Its `dropped_samples` field is `None` until the workers join. In both
+examples the final total is three blocks, or `Some(196_608)` I/Q pairs
+for unpacked IQ. This includes losses attached to queued blocks that never
+reached the callback. **Do not add callback counts to this total.**
+
+Both counters use I/Q pairs for IQ and ADC samples for real or RAW,
+including 12-bit packing. Only full blocks discarded because the ring
+or buffer pool filled count as overruns. Short USB reads, transfer errors,
+queued samples skipped during shutdown and application queue losses are
+separate. A total of `Some(0)` cannot guarantee a gap-free recording.
 
 ### Manual gain
 
@@ -256,8 +265,8 @@ previous workers to finish.
 Await `stream.shutdown()` for `rx_stream_async()`, drop a synchronous
 adapter or call `device.stop_rx()` after callback streaming, then read
 `device.rx_termination()` again for the final `worker_panicked`,
-`receiver_off_error` and
-`drain_timed_out` fields. The first OFF error remains visible even if a
+`receiver_off_error`, `drain_timed_out` and `dropped_samples` fields.
+The first OFF error remains visible even if a
 retry succeeds. If `prepare_rx()` joins the previous stream, its OFF
 confirmation also counts as cleanup for that stream. A successful new
 start clears the previous report.

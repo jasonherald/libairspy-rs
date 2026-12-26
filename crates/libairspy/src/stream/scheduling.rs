@@ -1,6 +1,6 @@
 //! Exercise the production RX workers with a timed mock endpoint.
 
-use super::test_support::{WAIT, bounded};
+use super::test_support::{UNPACKED_ADC_SAMPLES, WAIT, bounded};
 use super::{BUFFER_SIZE, Device, RxStopReason, SampleType, Samples};
 use crate::transport::mock::{BulkRead, MockTransport};
 use std::sync::{Arc, mpsc};
@@ -35,10 +35,7 @@ mod tests {
         assert!(pressure.dropped > 0, "pause did not produce a loss report");
     }
 
-    fn check_saturation(sample_type: SampleType, samples_per_block: u64) {
-        let (transport, mut device) = crate::control::tests::mock_device();
-        device.set_sample_type(sample_type).expect("sample type");
-        let (notify, gates) = mpsc::channel();
+    fn saturation_script(notify: mpsc::Sender<mpsc::Sender<()>>) -> Vec<BulkRead> {
         // Keep these IDs independent of the implementation's queue size.
         let mut reads = vec![BulkRead::Fill(1), BulkRead::GatedFill(2, notify.clone())];
         reads.extend((3..=12).map(BulkRead::Fill));
@@ -47,7 +44,14 @@ mod tests {
             BulkRead::Fill(14),
             BulkRead::WaitForStop,
         ]);
-        transport.script_bulk(reads);
+        reads
+    }
+
+    fn check_saturation(sample_type: SampleType, samples_per_block: u64) {
+        let (transport, mut device) = crate::control::tests::mock_device();
+        device.set_sample_type(sample_type).expect("sample type");
+        let (notify, gates) = mpsc::channel();
+        transport.script_bulk(saturation_script(notify));
 
         let (send, received) = mpsc::channel();
         let (resume, pause) = mpsc::channel();
@@ -88,14 +92,13 @@ mod tests {
         expect_block(13, 3); // Blocks 10–12 were discarded.
         expect_block(14, 0);
         device.stop_rx().expect("stop RX");
+        let end = device.rx_termination().expect("joined");
+        assert_eq!(end.dropped_samples, Some(3 * samples_per_block));
     }
 
     #[test]
     fn callback_holds_block_one_while_two_through_nine_queue_in_order() {
-        // In airspy.c, airspy_open_init sets a 262,144-byte buffer. consumer_threadproc
-        // counts one ADC sample per two bytes for unpacked RAW.
-        const RAW_SAMPLES_PER_BLOCK: u64 = 262_144 / 2;
-        bounded(|| check_saturation(SampleType::Raw, RAW_SAMPLES_PER_BLOCK));
+        bounded(|| check_saturation(SampleType::Raw, UNPACKED_ADC_SAMPLES));
     }
 
     #[test]
