@@ -551,7 +551,16 @@ fn run<D: ReceiverSetup + capture::Radio>(
 }
 
 /// Flush after RX shutdown and finish WAV on the original open file.
-fn finalize_output(config: &Config, shared: &Mutex<RxShared>, wav_sample_per_sec: u32) -> bool {
+///
+/// `stop` is the capture's stop flag, once a handler is there to set it.
+/// A regular file may then take as long to close as its filesystem needs,
+/// under the rules of `writer::wait_for_file`.
+fn finalize_output(
+    config: &Config,
+    shared: &Mutex<RxShared>,
+    wav_sample_per_sec: u32,
+    stop: Option<&AtomicBool>,
+) -> bool {
     let (writer, write_error) = {
         let mut state = lock_shared(shared);
         (state.writer.take(), state.write_error.take())
@@ -563,7 +572,14 @@ fn finalize_output(config: &Config, shared: &Mutex<RxShared>, wav_sample_per_sec
     let Some(writer) = writer else {
         return false;
     };
-    let result = match writer.finish(config.wav_params, wav_sample_per_sec) {
+    let announce = || {
+        rx_diagnostic!(
+            "Still waiting for {} to close. \
+             Ctrl-C ends the wait and can leave the recording incomplete.",
+            config.path
+        );
+    };
+    let result = match writer.finish(config.wav_params, wav_sample_per_sec, stop, announce) {
         Ok(result) => result,
         Err(err) => {
             rx_diagnostic!("Failed to write file: {}: {err}", config.path);

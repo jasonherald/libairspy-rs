@@ -5,10 +5,11 @@ use std::sync::Mutex;
 use std::time::Instant;
 
 use super::super::prepare_output;
-use super::{FIXTURE_RATE_HZ, FakeRadio, SETTLED_IQ, Script, Step, capture_config, record};
+use super::{
+    FIXTURE_RATE_HZ, FakeRadio, SETTLED_IQ, Script, Step, capture_config, finalize, record,
+};
 use crate::{
-    SampleType, StopReason, Transfer, finalize_output, on_transfer, open_output_with_stdout,
-    report_capture,
+    SampleType, StopReason, Transfer, on_transfer, open_output_with_stdout, report_capture,
 };
 use libairspy_rs::Samples;
 
@@ -59,7 +60,7 @@ fn check_counts(kind: &str, packing: &str, expected_bytes: usize) {
         assert_eq!(state.remaining, Some(0));
         assert_eq!(state.dropped_frames, 48);
     }
-    assert!(finalize_output(&config, &shared, FIXTURE_RATE_HZ));
+    assert!(finalize(&config, &shared, FIXTURE_RATE_HZ));
     assert_eq!(
         report_capture(
             &config,

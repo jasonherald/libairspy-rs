@@ -2,6 +2,7 @@
 //! operation on the driver callback or the thread responsible for bias OFF.
 
 use std::io::{self, Write};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::time::Duration;
 
@@ -9,9 +10,16 @@ use airspy_tools::wav::wav_header_placeholder;
 
 use super::{Destination, WavParams, rewrite_wav_header};
 
-/// Allow a full reporting interval for one block or the final flush and
-/// close. Even a final, buffered write to a connected pipe can stall.
+/// Allow a full reporting interval for one block, and for the final
+/// flush and close of a pipe, FIFO, device or stdout. Even a final,
+/// buffered write to a connected pipe can stall. `airspy_rx.c` has no
+/// limit, so a reader that stops draining holds it for good. A regular
+/// file is closed under [`wait_for_file`] instead.
 const OUTPUT_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// How often a regular file that is slow to close checks for a stop
+/// request.
+const STOP_POLL: Duration = Duration::from_millis(100);
 
 /// The producer waits for each reply before sending the next block.
 /// A single slot lets either side send without waiting for the other.
@@ -27,6 +35,8 @@ pub(super) struct Writer {
     closed: Receiver<Completion>,
     pub(super) buffer: Vec<u8>,
     start: Start,
+    /// Closing waits on a filesystem, and on no reader.
+    regular_file: bool,
 }
 
 /// Only a regular file has work left once samples flow.
@@ -100,14 +110,61 @@ pub(super) struct Completion {
     pub(super) header_error: Option<io::Error>,
 }
 
+/// Wait up to `limit` for the worker's reply. `None` means that the
+/// worker needs longer.
+fn poll<T>(reply: &Receiver<T>, limit: Duration) -> io::Result<Option<T>> {
+    match reply.recv_timeout(limit) {
+        Ok(reply) => Ok(Some(reply)),
+        Err(mpsc::RecvTimeoutError::Timeout) => Ok(None),
+        Err(mpsc::RecvTimeoutError::Disconnected) => Err(io::Error::other("output worker stopped")),
+    }
+}
+
 fn wait<T>(reply: &Receiver<T>) -> io::Result<T> {
-    reply.recv_timeout(OUTPUT_TIMEOUT).map_err(|err| match err {
-        mpsc::RecvTimeoutError::Timeout => io::Error::new(
+    poll(reply, OUTPUT_TIMEOUT)?.ok_or_else(|| {
+        io::Error::new(
             io::ErrorKind::TimedOut,
             "output stalled for one second, recording may be incomplete",
-        ),
-        mpsc::RecvTimeoutError::Disconnected => io::Error::other("output worker stopped"),
+        )
     })
+}
+
+/// Wait for a regular file to close, for as long as its filesystem needs.
+///
+/// Nothing drains a regular file, so a slow close is no stalled reader.
+/// It can outlast [`OUTPUT_TIMEOUT`] with every sample written. btrfs
+/// flushes a file on close after it was truncated, and a network
+/// filesystem sends its cached data then. A close also queues behind the
+/// truncation of a large recording.
+///
+/// Once the wait has lasted as long as a stream may take, `announce`
+/// tells the user. Only then is `stop` cleared. Whatever set it until
+/// then was about the capture, or came before anybody could have read
+/// the notice. From then on `stop` is read every [`STOP_POLL`], and a
+/// new stop request ends the wait. A mount that never answers must not
+/// leave the tool unstoppable.
+///
+/// `fclose` in `airspy_rx.c` has no limit either. There a second Ctrl-C
+/// changes nothing, because its handler only sets `do_exit` again.
+fn wait_for_file<T>(
+    reply: &Receiver<T>,
+    announce: impl FnOnce(),
+    stop: &AtomicBool,
+) -> io::Result<T> {
+    if let Some(reply) = poll(reply, OUTPUT_TIMEOUT)? {
+        return Ok(reply);
+    }
+    announce();
+    stop.store(false, Ordering::SeqCst);
+    while !stop.load(Ordering::SeqCst) {
+        if let Some(reply) = poll(reply, STOP_POLL)? {
+            return Ok(reply);
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::Interrupted,
+        "stopped waiting for the file to close, recording may be incomplete",
+    ))
 }
 
 impl Writer {
@@ -127,6 +184,7 @@ impl Writer {
         } else {
             Start::Done
         };
+        let regular_file = matches!(destination, Destination::File(_) | Destination::Wav(_));
         spawn(Worker {
             destination,
             pending,
@@ -140,6 +198,7 @@ impl Writer {
             closed,
             buffer,
             start,
+            regular_file,
         })
     }
 
@@ -190,9 +249,21 @@ impl Writer {
         Ok((self, result))
     }
 
-    pub(super) fn finish(self, params: WavParams, rate: u32) -> io::Result<Completion> {
+    /// Flush and close the destination. A regular file is waited for as
+    /// [`wait_for_file`] describes. Without `stop` nobody can end that
+    /// wait, so the file gets the limit of a stream.
+    pub(super) fn finish(
+        self,
+        params: WavParams,
+        rate: u32,
+        stop: Option<&AtomicBool>,
+        announce: impl FnOnce(),
+    ) -> io::Result<Completion> {
         self.send(Request::Finish(params, rate))?;
-        let completion = wait(&self.closed)?;
+        let completion = match stop {
+            Some(stop) if self.regular_file => wait_for_file(&self.closed, announce, stop)?,
+            _ => wait(&self.closed)?,
+        };
         // RX can end before the callback picks up a failed file start.
         // The worker replied to the start before it took this request.
         if matches!(self.start, Start::Requested)
@@ -243,10 +314,14 @@ fn finish(mut destination: Destination, params: WavParams, rate: u32) -> Complet
 #[cfg(test)]
 mod tests {
     use std::io::Write;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
 
-    use super::{Destination, Request, WavParams, Writer, io, wait};
+    use super::{Completion, Destination, Request, WavParams, Worker, Writer, io, wait};
     use crate::{DeferredFile, SampleType};
+
+    const WATCHDOG: Duration = Duration::from_secs(5);
 
     /// A regular file that only notes what the worker did to it.
     struct Journal(Arc<Mutex<Vec<&'static str>>>);
@@ -314,6 +389,85 @@ mod tests {
         assert!(completion.flush_error.is_none());
         assert!(completion.header_error.is_none());
         assert_eq!(*journal.lock().expect("journal"), ["begin", "flush"]);
+    }
+
+    /// A writer for a regular file whose worker is parked. Nothing
+    /// answers a request until the test does.
+    fn parked_file() -> (Writer, Worker) {
+        let mut parked = None;
+        let writer = Writer::start_with(Destination::file(Journal(Arc::default())), |worker| {
+            worker.reply.send(Ok(Vec::new())).expect("ready");
+            parked = Some(worker);
+            Ok(())
+        })
+        .expect("ready");
+        (writer, parked.expect("parked worker"))
+    }
+
+    #[test]
+    fn a_file_is_waited_for_until_a_stop_request_follows_the_notice() {
+        let (writer, parked) = parked_file();
+        // Ctrl-C ended the capture. That request is not about the file.
+        let stop = AtomicBool::new(true);
+        let announced = AtomicBool::new(false);
+        let failure = std::thread::scope(|scope| {
+            // Told that the tool is waiting, the user asks again.
+            scope.spawn(|| {
+                let started = Instant::now();
+                while stop.load(Ordering::SeqCst) {
+                    assert!(started.elapsed() < WATCHDOG, "the notice never came");
+                    std::thread::yield_now();
+                }
+                stop.store(true, Ordering::SeqCst);
+            });
+            writer.finish(
+                WavParams::for_sample_type(SampleType::Int16Iq),
+                0,
+                Some(&stop),
+                || announced.store(true, Ordering::SeqCst),
+            )
+        })
+        .err()
+        .expect("stopped waiting");
+        assert_eq!(failure.kind(), io::ErrorKind::Interrupted);
+        assert!(announced.load(Ordering::SeqCst));
+        drop(parked);
+    }
+
+    #[test]
+    fn a_stop_request_while_the_notice_is_written_does_not_end_the_wait() {
+        let (writer, parked) = parked_file();
+        let stop = AtomicBool::new(false);
+        let closed = writer.finish(
+            WavParams::for_sample_type(SampleType::Int16Iq),
+            0,
+            Some(&stop),
+            || {
+                // Nobody has read the notice yet. Then the file closes.
+                stop.store(true, Ordering::SeqCst);
+                let done = Completion {
+                    flush_error: None,
+                    header_error: None,
+                };
+                parked.complete.send(done).expect("close");
+            },
+        );
+        assert!(closed.is_ok(), "{:?}", closed.err());
+    }
+
+    #[test]
+    fn a_worker_lost_while_a_file_closes_fails_instead_of_waiting_forever() {
+        let (writer, parked) = parked_file();
+        let failure = writer
+            .finish(
+                WavParams::for_sample_type(SampleType::Int16Iq),
+                0,
+                Some(&AtomicBool::new(false)),
+                || drop(parked),
+            )
+            .err()
+            .expect("lost output worker");
+        assert_eq!(failure.kind(), io::ErrorKind::Other);
     }
 
     #[test]

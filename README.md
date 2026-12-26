@@ -195,11 +195,14 @@ larger file could fail the capture at the one-second output limit
 ([#232](https://github.com/jasonherald/libairspy-rs/issues/232)).
 
 Some filesystems also flush a truncated file when it is closed. On
-btrfs, closing the new recording after it replaced a 16 GiB file
-sometimes took longer than the
-[one-second finalization limit](#when-the-output-stops-draining).
-The recording was complete, but the tool returned status 1. A fresh
-filename avoids both delays.
+btrfs, closing a recording that had replaced an earlier one took up to
+3.6 seconds in the minutes after a 16 GiB file had been replaced or
+deleted. The tool
+[waits for the file](#when-the-output-stops-draining). Through 0.4.4
+it gave up after one second and returned status 1, although the
+recording was complete
+([#239](https://github.com/jasonherald/libairspy-rs/issues/239)).
+A fresh filename avoids both delays.
 
 - An existing regular file is truncated **in place**. Links and
   permissions are preserved. A capture that ends during settling or a
@@ -266,20 +269,48 @@ ignored, as in the C tool. A script's shell ignores SIGINT for each
 background job (`airspy_rx … &`). Ctrl-C ends the script, and the
 capture must not carry on recording without it.
 
+Once the tool says that it is still waiting for a recording to close,
+the same signals end that wait instead. See
+[When the output stops draining](#when-the-output-stops-draining).
+
 ### When the output stops draining
 
 `airspy_rx` hands one reusable block to the writer at a time. A slow
 reader can still fill the driver's receive queue and cause dropped
-frames. The tool waits up to **one second per block** and another
-second for finalization, including flushing buffered data and closing
-the output. The same timeout covers the initial WAV header. Truncating
-or creating a named file has no timeout of its own, because nothing is
-recorded until it finishes. Stopping the capture during that step still
-allows only the one second for finalization. A broken
-pipe, write failure or timeout returns **status 1** even after Ctrl-C.
-Check the exit status before using a recording. A stalled output can
-leave a partial block or an unfinished WAV header, even when the
-driver reported zero dropped frames.
+frames. The tool waits up to **one second per block**. The same
+timeout covers the initial WAV header. Truncating or creating a named
+file has no timeout of its own, because nothing is recorded until it
+finishes.
+
+Finalization flushes buffered data and closes the output. A pipe, a
+FIFO, a device and stdout get **one second** for it. A reader that
+stopped draining could otherwise hold the tool forever. Stdout has
+this limit even when it is redirected to a file.
+
+A named recording or an automatic WAV file gets as long as its
+filesystem needs. Closing one can take seconds with every sample
+written. btrfs flushes a file as it closes after it replaced an
+earlier recording, and a network filesystem sends its cached data
+then. A capture that is stopped while the tool still truncates a
+large recording ends like any other: with status 0 and an empty file,
+once the filesystem is done. Through 0.4.4 these files had the
+one-second limit too
+([#239](https://github.com/jasonherald/libairspy-rs/issues/239)).
+
+After one second the tool prints `Still waiting for FILE to close`.
+From then on Ctrl-C, or another
+[signal that stops a capture](#signals-that-stop-a-capture), ends the
+wait and the tool returns status 1. A request before that message
+changes nothing, so stopping a capture twice in a row cannot cut the
+close short. A stalled stderr reader can delay or lose the message, as
+described below. The tool then honours a stop request once it has
+tried to print it. The C tool waits without a limit, and no further
+Ctrl-C ends its wait.
+
+A broken pipe, write failure or timeout returns **status 1** even
+after Ctrl-C. Check the exit status before using a recording. A
+stalled output can leave a partial block or an unfinished WAV header,
+even when the driver reported zero dropped frames.
 
 These limits cover the tool's wait for its writer. A blocked OS write
 can remain in progress until the CLI exits. Opening a FIFO still waits

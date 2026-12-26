@@ -272,7 +272,7 @@ fn setup_capture(
     let shared = Arc::new(Mutex::new(output));
     if let Err(err) = install_handler() {
         // Replace the WAV placeholder with a valid empty header.
-        finalize_output(config, &shared, rate);
+        finalize_output(config, &shared, rate, None);
         rx_diagnostic!("Failed to install signal handler: {err}");
         return Err(());
     }
@@ -324,7 +324,7 @@ fn record_prepared(
     let signal = interrupted.load(Ordering::SeqCst);
     let duration = elapsed();
     let (receiver, cleanup_ok) = session.shutdown();
-    let output_ok = finalize_output(config, shared, rate);
+    let output_ok = finalize_output(config, shared, rate, Some(&**interrupted));
     if let Err(error) = setup {
         match error {
             SetupError::Command(name, err) => print_error(name, &err),

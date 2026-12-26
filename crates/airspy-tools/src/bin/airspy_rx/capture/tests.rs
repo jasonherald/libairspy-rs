@@ -54,6 +54,11 @@ fn stop_with(signal: rustix::process::Signal) {
     }
 }
 
+/// Finalize the output of a capture that has no stop handler.
+fn finalize(config: &crate::Config, shared: &Mutex<crate::RxShared>, rate: u32) -> bool {
+    crate::finalize_output(config, shared, rate, None)
+}
+
 // At 32 bits per IQ pair, 2^59 pairs overflow a u64 bit counter (#110).
 const FIRST_IQ_BIT_OVERFLOW: &str = "576460752303423488";
 

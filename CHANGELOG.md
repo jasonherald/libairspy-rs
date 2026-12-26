@@ -23,6 +23,21 @@ by crates.io publishes of `libairspy-rs`.
   a stop request that arrives before the first samples
   ([#232](https://github.com/jasonherald/libairspy-rs/issues/232)).
 
+### Closing a recording
+
+- `airspy_rx` now waits for a named recording or an automatic WAV file
+  to close for as long as its filesystem needs. It used to allow one
+  second, then report `output stalled for one second` and return
+  status 1 with every sample on disk. On btrfs that could happen
+  whenever the recording replaced an existing file, because btrfs
+  flushes such a file as it closes. Stopping a capture while a large
+  recording was still being truncated failed the same way. It now ends
+  with status 0 and an empty file. After one second the tool prints
+  `Still waiting for FILE to close`. From then on a stop request ends
+  the wait with status 1, so a filesystem that never answers cannot
+  hold the tool. Pipes, FIFOs, devices and stdout keep the one-second
+  limit ([#239](https://github.com/jasonherald/libairspy-rs/issues/239)).
+
 ### Inherited signal settings
 
 - `nohup airspy_rx` now keeps recording after its terminal closes. The

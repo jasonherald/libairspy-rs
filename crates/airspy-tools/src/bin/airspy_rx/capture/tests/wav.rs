@@ -9,11 +9,11 @@ use libairspy_rs::{Samples, commands::SampleType, stream::Transfer};
 
 use super::super::prepare_output;
 use super::{
-    FIXTURE_RATE_HZ, FakeRadio, SETTLED_IQ, Script, WAV_HEADER_LEN, capture_config, record,
-    start_file,
+    FIXTURE_RATE_HZ, FakeRadio, SETTLED_IQ, Script, WAV_HEADER_LEN, capture_config, finalize,
+    record, start_file,
 };
 use crate::tests::scripted_selection;
-use crate::{Destination, StopReason, apply_byte_budget, finalize_output, wav_header_placeholder};
+use crate::{Destination, StopReason, apply_byte_budget, wav_header_placeholder};
 
 // The real-mode converter in airspy.c delivers (ADC - 2048) << 4
 // for INT16_REAL and the original ADC words for UINT16_REAL.
@@ -52,7 +52,7 @@ fn record_adc(options: &[&str]) -> Vec<u8> {
         config.packing,
         &transfer
     ));
-    assert!(finalize_output(&config, &shared, rate));
+    assert!(finalize(&config, &shared, rate));
     fs::read(path).expect("recording")
 }
 
@@ -128,7 +128,7 @@ fn truncated_wav_fails_even_on_cancellation_and_keeps_the_original_bytes() {
         let output = prepare_output(&config, writer, FIXTURE_RATE_HZ).expect("setup");
         let original = vec![0x5a; len];
         fs::write(&path, &original).expect("truncate");
-        let ok = finalize_output(&config, &Mutex::new(output), FIXTURE_RATE_HZ);
+        let ok = finalize(&config, &Mutex::new(output), FIXTURE_RATE_HZ);
         let end = StopReason::classify(&config, None, Some(0), true, ok);
         assert_eq!(end.status(true, 0), 1, "{len} bytes");
         assert_eq!(fs::read(&path).expect("original file"), original);
