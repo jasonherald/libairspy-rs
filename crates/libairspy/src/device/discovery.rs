@@ -347,7 +347,7 @@ mod tests {
     }
 
     #[test]
-    fn unfiltered_open_preserves_the_first_open_or_claim_error() {
+    fn unfiltered_open_and_inventory_preserve_the_first_open_or_claim_error() {
         let busy = MockCandidate {
             busy: true,
             ..MockCandidate::default()
@@ -360,7 +360,15 @@ mod tests {
             Device::open_matching([Ok(&busy), Err(Error::Other)], None),
             Err(Error::Busy)
         ));
-        assert_eq!(busy.claims.get(), 2);
+        assert!(matches!(
+            Device::available([Err(Error::Other), Ok(&busy)]),
+            Err(Error::Other)
+        ));
+        assert!(matches!(
+            Device::available([Ok(&busy), Err(Error::Other)]),
+            Err(Error::Busy)
+        ));
+        assert_eq!(busy.claims.get(), 4);
         assert_eq!(busy.reads.get(), 0);
     }
 
@@ -373,12 +381,19 @@ mod tests {
         };
         let last = MockCandidate::default();
         let scan = [Err(Error::Other), Ok(&first), Ok(&busy), Ok(&last)];
+        // Each item pulled from the real scan opens a USB device, even
+        // before a claim. Counting claims alone misses eager opens.
+        let opens = Cell::new(0);
+        let scan = scan.into_iter().inspect(|_| opens.set(opens.get() + 1));
         let mut devices = Device::available(scan).expect("at least one radio");
+        assert_eq!(opens.get(), 2);
         assert_eq!(first.claims.get(), 1);
         let _one = devices.next().expect("first radio");
+        assert_eq!(opens.get(), 2);
         assert_eq!(busy.claims.get(), 0);
         assert_eq!(last.claims.get(), 0);
         let _two = devices.next().expect("last radio");
+        assert_eq!(opens.get(), 4);
         assert!(devices.next().is_none());
         for radio in [&first, &busy, &last] {
             assert_eq!(radio.claims.get(), 1);
@@ -389,6 +404,18 @@ mod tests {
             Device::available::<&MockCandidate>([]),
             Err(Error::NotFound)
         ));
+    }
+
+    #[test]
+    fn dropping_inventory_leaves_later_radios_unopened() {
+        let first = MockCandidate::default();
+        let later = MockCandidate::default();
+        let mut scan = [Ok(&first), Ok(&later)].into_iter();
+        let mut devices = Device::available(&mut scan).expect("first radio");
+        let _one = devices.next().expect("first radio");
+        drop(devices);
+        assert_eq!(scan.len(), 1);
+        assert_eq!(later.claims.get(), 0);
     }
 
     #[test]

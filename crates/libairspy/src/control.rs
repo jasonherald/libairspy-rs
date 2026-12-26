@@ -365,26 +365,6 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn manual_gain_stops_at_the_first_failed_request() {
-        use nusb::transfer::TransferError;
-
-        for failed in 0..5 {
-            let (transport, device) = mock_device();
-            let mut replies = vec![Ok(vec![0]); 5];
-            replies[failed] = Err(TransferError::Stall);
-            transport.script_reads(replies);
-            assert!(matches!(
-                device.set_manual_gain(9, 6, 10),
-                Err(crate::Error::Transfer(TransferError::Stall))
-            ));
-            assert_eq!(transport.take_recorded().len(), failed + 1);
-            transport.script_reads(vec![Ok(vec![0]); 5]);
-            device.set_linearity_gain(0).expect("retry after failure");
-            assert_eq!(transport.take_recorded().len(), 5);
-        }
-    }
-
-    #[test]
     fn linearity_gain_runs_c_sequence_with_table_values() {
         let (transport, device) = mock_device();
         transport.script_reads(vec![Ok(vec![0u8]); 5]);

@@ -362,6 +362,18 @@ exits with status 1 even if a retry succeeds.
 killed. Applications using the library still control power explicitly
 with `Device::set_rf_bias`.
 
+## Release checks
+
+CI checks that the workspace dependency matches the driver version
+and that the CLI stays unpublished. Before tagging, use
+Python 3.11 or newer to check the proposed tag, then build and verify
+the package locally. Replace `vX.Y.Z` with the intended tag.
+
+```sh
+AIRSPY_RELEASE_TAG=vX.Y.Z python3 -B scripts/test_release.py
+cargo package --locked -p libairspy-rs
+```
+
 ## Building
 
 The minimum supported Rust version is 1.95. For development, rustup uses
