@@ -59,13 +59,20 @@ the blocking, callback, Tokio and smol examples for this checkout.
 
 ```toml
 [dependencies]
-libairspy-rs = "0.4.3"
+libairspy-rs = "0.4.4"
 ```
 
 For an existing compatible 0.4.x requirement, run
-`cargo update -p libairspy-rs --precise 0.4.3` to update the lockfile.
+`cargo update -p libairspy-rs --precise 0.4.4` to update the lockfile.
 
-**Upgrading to 0.4.3** — If you save and restore R820T registers, keep
+**Upgrading to 0.4.4** — After shutdown, check the total dropped samples
+in the [RX termination report](crates/libairspy/README.md#why-rx-ended).
+The `airspy_rx` tool now exits with status 1 for reported sample loss,
+even when it finishes writing the recording. See the
+[0.4.4 release notes](CHANGELOG.md#044---2026-12-26) for other changes
+that affect capture scripts.
+
+**Upgrading from 0.4.0–0.4.2** — If you save and restore R820T registers, keep
 status registers 0–4 out of the write loop. Only write registers 5–31.
 Check the [release notes](CHANGELOG.md#043---2026-12-23) for changes to
 USB error reporting and duplicate serial handling.
@@ -134,7 +141,7 @@ output file.
 
 ### Starting RX
 
-On the development branch, enable either `tokio` or `smol` and use
+Since 0.4.4, you can enable either `tokio` or `smol` and use
 [`device.rx_stream_async().await`](crates/libairspy/README.md#async-startup-and-shutdown)
 to keep USB setup and shutdown off the executor. Use
 `stream.shutdown().await` to wait for cleanup and check its result.
