@@ -275,8 +275,11 @@ fn explicit_capture_path(
     sample_type: Option<SampleType>,
 ) -> Result<Option<String>, String> {
     match (args.receive_wav, &args.receive_file) {
-        (true, Some(_)) | (false, None) => {
-            Err("argument error: choose exactly one output (-r FILE, -r - or -w)".into())
+        (false, None) => {
+            Err("error: you shall specify at least -r <with filename> or -w option".into())
+        }
+        (true, Some(_)) => {
+            Err("argument error: cannot combine -w with -r (choose one output)".into())
         }
         (true, None) if sample_type == Some(SampleType::Raw) => {
             Err("The RAW sampling mode is not compatible with Wave files".into())
@@ -291,7 +294,10 @@ fn explicit_capture_path(
 fn validate_gain_selection(args: &Args) -> Result<(), String> {
     let preset = match (args.linearity_gain, args.sensitivity_gain) {
         (Some(_), Some(_)) => {
-            return Err("argument error: -g and -h are both set (choose one gain preset)".into());
+            return Err(
+                "argument error: linearity_gain and sensitivity_gain are both set (choose only one option)"
+                    .into(),
+            );
         }
         (Some(_), None) => "-g",
         (None, Some(_)) => "-h",
@@ -604,7 +610,6 @@ mod tests {
             (&["-w", "-t", "5", "-p", "2"], "RAW sampling mode"),
             (&["-w", "-t", "6", "-p", "2"], "packing out of range"),
             (&["-w", "-t", "6"], "sample_type out of range"),
-            (&[], "choose exactly one output"),
             (&["-r", "f", "-p", "2"], "packing out of range"),
             (&["-r", "f", "-t", "6"], "sample_type out of range"),
             (&["-r", "f", "-b", "2"], "biast_val out of range"),
@@ -613,7 +618,6 @@ mod tests {
             (&["-r", "f", "-l", "15"], "lna_gain out of range"),
             (&["-r", "f", "-g", "22"], "linearity_gain out of range"),
             (&["-r", "f", "-h", "22"], "sensitivity_gain out of range"),
-            (&["-r", "f", "-g", "1", "-h", "1"], "both set"),
         ];
         for (argv, expected) in cases {
             let err = build_config(&parse(argv), Timestamp::UNIX_EPOCH).expect_err(expected);
@@ -630,6 +634,24 @@ mod tests {
             build_config(&parse(&["-r", "f", "-b", "1"]), Timestamp::UNIX_EPOCH).expect("config");
         assert!(config.biast);
         assert_eq!(config.serial_number, None);
+    }
+
+    #[test]
+    fn missing_output_and_competing_presets_keep_c_diagnostics() {
+        let error = build_config(&parse(&[]), Timestamp::UNIX_EPOCH).expect_err("missing output");
+        assert_eq!(
+            error,
+            "error: you shall specify at least -r <with filename> or -w option"
+        );
+        for presets in [["-g", "1", "-h", "1"], ["-h", "0", "-g", "0"]] {
+            let options = [&["-r", "-"][..], &presets].concat();
+            let error = build_config(&parse(&options), Timestamp::UNIX_EPOCH)
+                .expect_err("competing presets");
+            assert_eq!(
+                error,
+                "argument error: linearity_gain and sensitivity_gain are both set (choose only one option)"
+            );
+        }
     }
 
     #[test]
