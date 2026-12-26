@@ -12,7 +12,7 @@ use crate::control::tests::mock_device;
 use crate::reader::SampleBlock;
 use crate::stream::test_support::{WAIT, bounded, run};
 use crate::stream::{RxStopReason, TRANSFER_COUNT};
-use crate::transport::mock::{BulkRead, MockTransport, wire};
+use crate::transport::mock::{BulkRead, MockTransport, WriteCompletion::Full, wire};
 
 fn pending<F: Future>(task: Pin<&mut F>) {
     assert!(
@@ -206,7 +206,7 @@ fn explicit_stop_checks_fresh_off_even_after_successful_background_cleanup() {
         usb.script_bulk(vec![BulkRead::WaitForStop]);
         let stream = run(device.rx_stream_async()).expect("start");
         usb.take_recorded();
-        usb.script_writes(vec![Ok(vec![]), Err(TransferError::Disconnected)]);
+        usb.script_writes(vec![Ok(Full), Err(TransferError::Disconnected)]);
         drop(stream);
         assert!(matches!(
             device.stop_rx(),
@@ -242,7 +242,7 @@ fn explicit_stop_retries_uncollected_off_failure_and_preserves_the_report() {
             let retry = if fail_retry {
                 Err(TransferError::Disconnected)
             } else {
-                Ok(vec![])
+                Ok(Full)
             };
             usb.script_writes(vec![Err(TransferError::Fault), retry]);
             drop(stream);

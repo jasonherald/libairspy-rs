@@ -60,6 +60,10 @@ by crates.io publishes of `libairspy-rs`.
 - Updated the development toolchain to Rust 1.101.0 and refreshed the
   workspace dependencies, including `nusb` 0.2.10. The minimum supported
   Rust version remains 1.95.
+- The driver and mock now use the same typed USB control requests.
+  Tests check the fields against independent wire values and mark
+  simulated write counts that `nusb` cannot report
+  ([#148](https://github.com/jasonherald/libairspy-rs/issues/148)).
 
 ## [0.4.3] - 2026-12-23
 

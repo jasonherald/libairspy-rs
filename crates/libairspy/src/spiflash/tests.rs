@@ -1,6 +1,6 @@
 use super::*;
 use crate::control::tests::mock_device;
-use crate::transport::mock::wire;
+use crate::transport::mock::{WriteCompletion::SyntheticLength, wire};
 use nusb::transfer::TransferError;
 
 mod session;
@@ -210,7 +210,7 @@ fn unsupported_sector_command_does_not_fall_back_to_firmware_erase() {
 fn short_flash_transfers_remain_errors_without_retries() {
     let (transport, device) = idle_device();
     transport.script_reads(vec![Ok(vec![1])]);
-    transport.script_writes(vec![Ok(vec![1])]);
+    transport.script_writes(vec![Ok(SyntheticLength(1))]);
     let mut buf = [0; 2];
     for result in [
         device.spiflash_read(0, &mut buf),

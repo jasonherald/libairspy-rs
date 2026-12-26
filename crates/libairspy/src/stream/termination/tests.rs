@@ -4,7 +4,7 @@ use crate::control::tests::mock_device;
 use crate::stream::test_support::{WAIT, bounded, wait_for_reader_exit};
 use crate::stream::{BUFFER_SIZE, RAW_BUFFER_COUNT};
 use crate::transport::MAX_BULK_RETRIES;
-use crate::transport::mock::{BulkRead, MockTransport};
+use crate::transport::mock::{BulkRead, MockTransport, WriteCompletion::Full};
 use std::time::Instant;
 
 fn report(device: &Device) -> RxTermination {
@@ -112,7 +112,7 @@ fn cleanup_failures_never_replace_the_transfer_error() {
         let (transport, mut device) = mock_device();
         transport.script_drain(vec![BulkRead::Timeout]);
         transport.script_bulk(vec![BulkRead::Fail(TransferError::Stall)]);
-        transport.script_writes(vec![Ok(vec![]), Ok(vec![]), Err(TransferError::Fault)]);
+        transport.script_writes(vec![Ok(Full), Ok(Full), Err(TransferError::Fault)]);
         device.start_rx(|_| true).expect("start");
         wait_for_reader_exit(&device);
         device.stop_rx().expect("retry OFF");
@@ -172,7 +172,7 @@ fn unrelated_off_and_failed_start_do_not_change_a_finished_report() {
         assert!(report(&device).receiver_off_error.is_none());
         // Successful preflight, then both RX and its rollback fail.
         transport.script_writes(vec![
-            Ok(vec![]),
+            Ok(Full),
             Err(TransferError::Fault),
             Err(TransferError::Stall),
         ]);
@@ -339,7 +339,7 @@ fn smol_zero_reported_loss_can_accompany_a_disconnect_and_off_failure() {
             BulkRead::FailAfterDelivery(TransferError::Disconnected),
         ]);
         // Initial OFF and RX succeed. Fail the first OFF during teardown.
-        transport.script_writes(vec![Ok(vec![]), Ok(vec![]), Err(TransferError::Fault)]);
+        transport.script_writes(vec![Ok(Full), Ok(Full), Err(TransferError::Fault)]);
         let mut stream = device.rx_stream_smol().expect("smol");
         assert_eq!(drain_stream(&mut stream), (1, 0));
         drop(stream);
@@ -390,7 +390,7 @@ fn dropping_an_adapter_reports_requested_and_keeps_off_errors() {
         bounded(move || {
             let (transport, mut device) = mock_device();
             transport.script_bulk(vec![BulkRead::WaitForStop]);
-            transport.script_writes(vec![Ok(vec![]), Ok(vec![]), Err(TransferError::Fault)]);
+            transport.script_writes(vec![Ok(Full), Ok(Full), Err(TransferError::Fault)]);
             run(&mut device).expect("start and drop");
             let end = report(&device);
             assert_eq!(end.reason, RxStopReason::Requested);
