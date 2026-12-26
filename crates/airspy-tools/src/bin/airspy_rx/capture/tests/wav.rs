@@ -10,6 +10,7 @@ use libairspy_rs::{Samples, commands::SampleType, stream::Transfer};
 use super::super::prepare_output;
 use super::{
     FIXTURE_RATE_HZ, FakeRadio, SETTLED_IQ, Script, WAV_HEADER_LEN, capture_config, record,
+    start_file,
 };
 use crate::tests::scripted_selection;
 use crate::{Destination, StopReason, apply_byte_budget, finalize_output, wav_header_placeholder};
@@ -43,6 +44,7 @@ fn record_adc(options: &[&str]) -> Vec<u8> {
     let mut output = prepare_output(&config, writer, rate).expect("setup");
     output.settling_frames = 0;
     let shared = Mutex::new(output);
+    start_file(&shared);
     assert!(!crate::on_transfer(
         &shared,
         Duration::ZERO,

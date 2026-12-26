@@ -1,6 +1,7 @@
 //! Ownership of RX and bias power in the capture tool. The library
 //! leaves bias control entirely to the application.
 
+use std::ops::Deref;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -79,6 +80,12 @@ impl Radio for Device {
     }
 }
 
+/// A handle to the stop flag that the RX callback can keep, such as a
+/// `&'static AtomicBool` or an `Arc<AtomicBool>`.
+pub(super) trait StopFlag: Deref<Target = AtomicBool> + Clone + Send + 'static {}
+
+impl<T: Deref<Target = AtomicBool> + Clone + Send + 'static> StopFlag for T {}
+
 struct Session<R: Radio> {
     radio: R,
     accepting: Arc<AtomicBool>,
@@ -96,7 +103,7 @@ impl<R: Radio> Session<R> {
         config: &Config,
         shared: Arc<Mutex<RxShared>>,
         elapsed: impl Fn() -> Duration + Send + 'static,
-        interrupted: &AtomicBool,
+        interrupted: &impl StopFlag,
     ) -> Result<(), SetupError> {
         // Unlike airspy_rx.c, tune in confirmed standby before start_rx
         // can queue any sample transfers. The firmware saves priv->freq and
@@ -110,7 +117,9 @@ impl<R: Radio> Session<R> {
 
         let (sample_type, packing) = (config.stream_sample_type(), config.packing);
         let accepting = Arc::clone(&self.accepting);
+        let stopping = interrupted.clone();
         let mut backlog = if config.biast { BIAS_DRAIN_BLOCKS } else { 0 };
+        let mut started = false;
         self.radio
             .start(move |transfer| {
                 if !accepting.load(Ordering::Acquire) {
@@ -122,6 +131,13 @@ impl<R: Radio> Session<R> {
                     backlog -= 1;
                     return true;
                 }
+                // After a stop request the owner closes the gate only
+                // once it wakes. A block in flight until then must not
+                // start the output.
+                if !started && stopping.load(Ordering::SeqCst) {
+                    return true;
+                }
+                started = true;
                 on_transfer(&shared, elapsed(), sample_type, packing, &transfer)
             })
             .map_err(|err| SetupError::Command("airspy_start_rx()", err))?;
@@ -270,7 +286,7 @@ pub(super) fn record(
     rate: u32,
     open: impl FnOnce(&Config) -> Result<Destination, ()>,
     install_handler: impl FnOnce() -> std::io::Result<()>,
-    interrupted: &AtomicBool,
+    interrupted: &impl StopFlag,
 ) -> i32 {
     let Ok(shared) = setup_capture(config, rate, open, install_handler) else {
         return 1;
@@ -286,7 +302,7 @@ fn record_prepared(
     config: &Config,
     rate: u32,
     shared: &Arc<Mutex<RxShared>>,
-    interrupted: &AtomicBool,
+    interrupted: &impl StopFlag,
     elapsed: impl Fn() -> Duration + Clone + Send + 'static,
 ) -> i32 {
     let mut session = Session {

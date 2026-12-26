@@ -1,11 +1,14 @@
 //! Output setup for `airspy_rx -r`. Open before installing the signal
-//! handler or enabling bias, but wait for settled data to start recording.
+//! handler or enabling bias. Truncate or create a regular file only once
+//! RX delivers samples, ahead of the first sample recorded.
 
 use std::fs::File;
 use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 
 use airspy_tools::rx::FD_BUFFER_SIZE;
+
+use super::{DeferredFile, Destination};
 
 /// Bound the fallback walk for missing targets using Linux's
 /// `MAXSYMLINKS` from `include/linux/namei.h`.
@@ -40,7 +43,16 @@ pub(super) fn stdout() -> io::Result<io::Stdout> {
     Ok(io::stdout())
 }
 
-pub(super) fn open(name: &str) -> io::Result<impl Write + Send + 'static> {
+/// Only a regular file has anything left to start once samples flow.
+/// FIFOs and devices stream as opened.
+pub(super) fn open(name: &str) -> io::Result<Destination> {
+    Ok(match open_path(name)? {
+        Output::Streaming(writer) => Destination::stream(writer),
+        file => Destination::file(file),
+    })
+}
+
+fn open_path(name: &str) -> io::Result<Output> {
     let path = Path::new(name);
     match open_existing(path) {
         Err(err) if err.kind() == io::ErrorKind::NotFound => prepare_new(path.to_owned()),
@@ -169,7 +181,7 @@ fn check_directory(parent: &Path, directory: Option<&File>) -> io::Result<()> {
     let flags = AtFlags::empty();
     if let Some(handle) = directory {
         // Check write and search permission on the same directory we
-        // will use for exclusive creation at the first settled write.
+        // will use for exclusive creation once samples flow.
         accessat(handle, ".", access, flags)?;
         verify_opened(&parent.metadata()?, &handle.metadata()?)?;
     } else {
@@ -239,7 +251,7 @@ fn open_directory(parent: &Path) -> io::Result<Option<File>> {
 
 impl NewRecording {
     // Create only the final component relative to the directory checked
-    // before RX. A rename during settling cannot redirect the samples.
+    // before RX. A rename during startup cannot redirect the samples.
     fn create(self) -> io::Result<File> {
         #[cfg(unix)]
         if let Some(directory) = self.directory {
@@ -261,17 +273,10 @@ impl Output {
     }
 }
 
-impl Write for Output {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        if bytes.is_empty() {
-            return Ok(0);
-        }
-        if let Self::Streaming(writer) = self {
-            return writer.write(bytes);
-        }
-        // Only the first nonempty, post-settling write starts recording.
-        // A failed transition must never let a retry skip these checks.
-        let mut file = match std::mem::replace(self, Self::Failed) {
+impl DeferredFile for Output {
+    /// A failed transition must never let a retry skip these checks.
+    fn begin(&mut self) -> io::Result<()> {
+        let file = match std::mem::replace(self, Self::Failed) {
             Self::Existing(file) => {
                 // Keep permissions, hard links and the original handle.
                 // From here on, an I/O error can leave a partial recording.
@@ -283,9 +288,22 @@ impl Write for Output {
                 return Err(io::Error::other("capture output failed"));
             }
         };
-        file.write_all(bytes)?;
         *self = Self::streaming(file);
-        Ok(bytes.len())
+        Ok(())
+    }
+}
+
+impl Write for Output {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if bytes.is_empty() {
+            return Ok(0);
+        }
+        match self {
+            Self::Streaming(writer) => writer.write(bytes),
+            // Only the start may truncate or create the file. A write
+            // that did so would hold up the RX callback.
+            _ => Err(io::Error::other("capture output has not started")),
+        }
     }
 
     fn flush(&mut self) -> io::Result<()> {
@@ -301,6 +319,62 @@ impl Write for Output {
 mod tests {
     use std::fs;
     use std::io::Write;
+
+    use crate::DeferredFile;
+
+    #[test]
+    fn nothing_but_the_start_truncates_the_open_handle() {
+        let dir = tempfile::tempdir().expect("capture directory");
+        let path = dir.path().join("samples");
+        let link = dir.path().join("link");
+        fs::write(&path, b"prior capture").expect("original");
+        fs::hard_link(&path, &link).expect("link");
+        let mut output = super::open_path(path.to_str().expect("fixture path")).expect("open");
+        assert_eq!(output.write(&[]).expect("empty write"), 0);
+        output.flush().expect("early flush");
+        // A write must never pay for the truncation, or skip it.
+        assert!(output.write_all(b"one").is_err());
+        assert_eq!(fs::read(&link).expect("original"), b"prior capture");
+        output.begin().expect("start");
+        assert_eq!(fs::read(&link).expect("truncated"), b"");
+        output.write_all(b"one").expect("first block");
+        output.flush().expect("first flush");
+        output.write_all(b"two").expect("second block");
+        output.flush().expect("flush");
+        assert_eq!(fs::read(&link).expect("recording"), b"onetwo");
+    }
+
+    #[test]
+    fn nothing_but_the_start_creates_a_new_file() {
+        let dir = tempfile::tempdir().expect("capture directory");
+        let path = dir.path().join("samples");
+        let mut output = super::open_path(path.to_str().expect("fixture path")).expect("open");
+        output.flush().expect("early flush");
+        assert!(output.write_all(b"first").is_err());
+        assert_eq!(dir.path().read_dir().expect("files").count(), 0);
+        output.begin().expect("start");
+        assert_eq!(fs::read(&path).expect("created"), b"");
+        output.write_all(b"first").expect("first block");
+        output.flush().expect("first flush");
+        output.write_all(b"second").expect("second block");
+        output.flush().expect("flush");
+        assert_eq!(fs::read(&path).expect("recording"), b"firstsecond");
+    }
+
+    #[test]
+    fn a_failed_start_cannot_be_retried_over_another_file() {
+        let dir = tempfile::tempdir().expect("capture directory");
+        let path = dir.path().join("samples");
+        let mut output = super::open_path(path.to_str().expect("fixture path")).expect("open");
+        fs::write(&path, b"concurrent").expect("other recording");
+        assert_eq!(
+            output.begin().expect_err("collision").kind(),
+            std::io::ErrorKind::AlreadyExists
+        );
+        assert!(output.begin().is_err());
+        assert!(output.write_all(b"one").is_err());
+        assert_eq!(fs::read(&path).expect("other recording"), b"concurrent");
+    }
 
     #[cfg(target_os = "linux")]
     #[test]
@@ -345,38 +419,6 @@ mod tests {
         assert_eq!(dir.path().read_dir().expect("files").count(), 1);
     }
 
-    #[test]
-    fn only_the_first_nonempty_write_truncates_the_open_handle() {
-        let dir = tempfile::tempdir().expect("capture directory");
-        let path = dir.path().join("samples");
-        let link = dir.path().join("link");
-        fs::write(&path, b"prior capture").expect("original");
-        fs::hard_link(&path, &link).expect("link");
-        let mut output = super::open(path.to_str().expect("fixture path")).expect("open");
-        assert_eq!(output.write(&[]).expect("empty write"), 0);
-        output.flush().expect("early flush");
-        assert_eq!(fs::read(&link).expect("original"), b"prior capture");
-        output.write_all(b"one").expect("first block");
-        assert_eq!(fs::read(&link).expect("first block"), b"one");
-        output.write_all(b"two").expect("second block");
-        output.flush().expect("flush");
-        assert_eq!(fs::read(&link).expect("recording"), b"onetwo");
-    }
-
-    #[test]
-    fn first_write_creates_a_new_file_and_later_blocks_keep_the_handle() {
-        let dir = tempfile::tempdir().expect("capture directory");
-        let path = dir.path().join("samples");
-        let mut output = super::open(path.to_str().expect("fixture path")).expect("open");
-        output.flush().expect("early flush");
-        assert_eq!(dir.path().read_dir().expect("files").count(), 0);
-        output.write_all(b"first").expect("create");
-        assert_eq!(fs::read(&path).expect("first block"), b"first");
-        output.write_all(b"second").expect("continue");
-        output.flush().expect("flush");
-        assert_eq!(fs::read(&path).expect("recording"), b"firstsecond");
-    }
-
     #[cfg(unix)]
     #[test]
     fn path_only_creation_also_protects_a_competing_file() {
@@ -406,8 +448,12 @@ mod tests {
         let path = dir.path().join("samples");
         fs::set_permissions(dir.path(), fs::Permissions::from_mode(OWNER_WRITE_SEARCH))
             .expect("write and search");
-        let result = super::open(path.to_str().expect("fixture path"))
-            .and_then(|mut output| output.write_all(b"data"));
+        let result =
+            super::open_path(path.to_str().expect("fixture path")).and_then(|mut output| {
+                output.begin()?;
+                output.write_all(b"data")?;
+                output.flush()
+            });
         fs::set_permissions(dir.path(), fs::Permissions::from_mode(OWNER_FULL_ACCESS))
             .expect("restore listing");
         result.expect("capture without listing");
@@ -422,8 +468,8 @@ mod tests {
         let ordinary = dir.path().join("ordinary");
         let path = dir.path().join("samples");
         fs::File::create(&ordinary).expect("ordinary file");
-        let mut output = super::open(path.to_str().expect("fixture path")).expect("open");
-        output.write_all(b"data").expect("create");
+        let mut output = super::open_path(path.to_str().expect("fixture path")).expect("open");
+        output.begin().expect("create");
         assert_eq!(
             path.metadata().expect("samples").permissions().mode(),
             ordinary.metadata().expect("ordinary").permissions().mode()
@@ -438,26 +484,16 @@ mod tests {
         let saved = dir.path().join("saved");
         let path = active.join("samples");
         fs::create_dir(&active).expect("original directory");
-        let mut output = super::open(path.to_str().expect("fixture path")).expect("open");
+        let mut output = super::open_path(path.to_str().expect("fixture path")).expect("open");
         fs::rename(&active, &saved).expect("rotate directory");
         fs::create_dir(&active).expect("replacement directory");
-        output.write_all(b"data").expect("create");
+        output.begin().expect("create");
+        output.write_all(b"data").expect("samples");
         output.flush().expect("flush");
         assert!(!path.exists());
         assert_eq!(
             fs::read(saved.join("samples")).expect("original directory"),
             b"data"
         );
-    }
-
-    #[test]
-    fn failed_creation_cannot_be_retried_over_another_file() {
-        let dir = tempfile::tempdir().expect("capture directory");
-        let path = dir.path().join("samples");
-        let mut output = super::open(path.to_str().expect("fixture path")).expect("open");
-        fs::write(&path, b"concurrent").expect("other recording");
-        assert!(output.write_all(b"one").is_err());
-        assert!(output.write_all(b"two").is_err());
-        assert_eq!(fs::read(&path).expect("other recording"), b"concurrent");
     }
 }

@@ -80,7 +80,7 @@ fn capture_notice() -> String {
     disable_help_flag = true
 )]
 pub struct Args {
-    /// Record to a file (truncate on first settled write) or stdout (-)
+    /// Record to a file (truncate once samples arrive) or stdout (-)
     #[arg(short = 'r', value_name = "filename")]
     pub receive_file: Option<String>,
 
@@ -155,9 +155,7 @@ pub struct Args {
 pub fn usage() {
     rx_diagnostic!("airspy_rx v{AIRSPY_RX_VERSION}");
     rx_diagnostic!("Usage:");
-    rx_diagnostic!(
-        "-r <filename>: Record to a file (truncate on first settled write) or stdout (-)"
-    );
+    rx_diagnostic!("-r <filename>: Record to a file (truncate once samples arrive) or stdout (-)");
     rx_diagnostic!("-w Write a WAV file with a UTC timestamp and _IQ.wav or _REAL.wav suffix");
     rx_diagnostic!(" IQ recordings keep the SDR# filename format");
     rx_diagnostic!(

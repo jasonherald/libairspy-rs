@@ -68,6 +68,23 @@ struct RxShared {
     write_error: Option<std::io::Error>,
 }
 
+impl RxShared {
+    /// Start a regular file on the output worker, or check on it. An
+    /// empty capture (-n 0) leaves the destination untouched.
+    /// Neither call waits.
+    fn start_output(&mut self) -> io::Result<()> {
+        match &mut self.writer {
+            Some(writer) if self.remaining != Some(0) => writer.poll_begin(),
+            _ => Ok(()),
+        }
+    }
+
+    /// Whether the next settled block can be written.
+    fn output_ready(&self) -> bool {
+        self.remaining == Some(0) || self.writer.as_ref().is_none_or(writer::Writer::begun)
+    }
+}
+
 /// Lock the shared state, recovering from a poisoned mutex (a panic
 /// on the consumer thread already stops the stream).
 fn lock_shared(shared: &Mutex<RxShared>) -> MutexGuard<'_, RxShared> {
@@ -88,9 +105,18 @@ fn on_transfer(
 ) -> bool {
     let frames = frame_count(&transfer.samples, sample_type, packing);
     let mut state = lock_shared(shared);
+    // Samples are flowing, so a regular file can now be truncated or
+    // created. That runs on the output worker and is never awaited here:
+    // replacing a large recording outlasts the driver's queue.
+    if let Err(err) = state.start_output() {
+        state.write_error = Some(err);
+        return false;
+    }
     // Consume whole blocks, including the one spanning the cutoff. A
     // delayed callback can carry samples acquired well before it ran.
-    if state.settling_frames != 0 {
+    // Keep discarding until the file is ready. Loss reported before
+    // then precedes the recording.
+    if state.settling_frames != 0 || !state.output_ready() {
         state.settling_frames = state.settling_frames.saturating_sub(frames);
         return true;
     }
@@ -141,7 +167,7 @@ fn main() {
             airspy_tools::open_device,
             open_output,
             install_signal_handler,
-            &DO_EXIT,
+            &&DO_EXIT,
         )
     }));
 }
@@ -312,14 +338,27 @@ fn open_configured_device<D: ReceiverSetup>(
 trait WavFile: Write + Seek + Send {}
 impl<T: Write + Seek + Send> WavFile for T {}
 
+// A failed tune or RX startup must leave an earlier recording alone.
+// A regular file is opened during setup and started once samples flow.
+trait DeferredFile: Write + Send {
+    /// Truncate the existing file or create the new one. Called on the
+    /// output worker, at most once and before any sample is written.
+    fn begin(&mut self) -> io::Result<()>;
+}
+
 enum Destination {
     Stream(Box<dyn Write + Send>),
+    File(Box<dyn DeferredFile>),
     Wav(BufWriter<Box<dyn WavFile>>),
 }
 
 impl Destination {
     fn stream(writer: impl Write + Send + 'static) -> Self {
         Self::Stream(Box::new(writer))
+    }
+
+    fn file(file: impl DeferredFile + 'static) -> Self {
+        Self::File(Box::new(file))
     }
 
     fn wav(file: impl WavFile + 'static) -> Self {
@@ -329,7 +368,15 @@ impl Destination {
     fn writer(&mut self) -> &mut dyn Write {
         match self {
             Self::Stream(writer) => writer.as_mut(),
+            Self::File(file) => file.as_mut(),
             Self::Wav(writer) => writer,
+        }
+    }
+
+    fn begin(&mut self) -> io::Result<()> {
+        match self {
+            Self::File(file) => file.begin(),
+            Self::Stream(_) | Self::Wav(_) => Ok(()),
         }
     }
 }
@@ -359,9 +406,7 @@ fn open_output_with_stdout<W: Write + Send + 'static>(
             stdout().map_err(report)?,
         )));
     }
-    output::open(&config.path)
-        .map(Destination::stream)
-        .map_err(report)
+    output::open(&config.path).map_err(report)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -495,7 +540,7 @@ fn run<D: ReceiverSetup + capture::Radio>(
     open: impl FnOnce(Option<u64>) -> libairspy_rs::Result<D>,
     output: impl FnOnce(&Config) -> Result<Destination, ()>,
     handler: impl FnOnce() -> io::Result<()>,
-    interrupted: &AtomicBool,
+    interrupted: &impl capture::StopFlag,
 ) -> i32 {
     let Ok((device, rate)) = open_configured_device(config, open) else {
         return 1;

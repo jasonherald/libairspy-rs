@@ -3,11 +3,11 @@
 use std::io::{self, Write};
 use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use super::super::prepare_output;
 use super::{FIXTURE_RATE_HZ, SETTLED_IQ, block, capture_config};
-use crate::{Destination, SampleType, finalize_output, on_transfer};
+use crate::{DeferredFile, Destination, SampleType, finalize_output, lock_shared, on_transfer};
 
 #[cfg(target_os = "linux")]
 #[path = "pipes.rs"]
@@ -156,4 +156,90 @@ fn a_stalled_close_cannot_report_success_or_prevent_shutdown() {
     ));
     resume.send(()).expect("release pending close");
     done.recv_timeout(WATCHDOG).expect("worker closed output");
+}
+
+/// A regular file whose truncation or creation takes as long as the test
+/// holds it, like replacing a recording of several gigabytes.
+struct SlowStart {
+    entered: SyncSender<()>,
+    resume: Receiver<()>,
+    recorded: Arc<Mutex<Vec<u8>>>,
+    started: bool,
+}
+
+impl Write for SlowStart {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if !self.started {
+            return Err(io::Error::other("samples written before the file started"));
+        }
+        self.recorded
+            .lock()
+            .expect("recording")
+            .extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl DeferredFile for SlowStart {
+    fn begin(&mut self) -> io::Result<()> {
+        self.entered.try_send(()).expect("one start");
+        self.resume.recv_timeout(WATCHDOG).expect("release start");
+        self.started = true;
+        Ok(())
+    }
+}
+
+#[test]
+fn a_slow_file_start_costs_the_recording_no_samples() {
+    let (entered, starting) = mpsc::sync_channel(1);
+    let (release, resume) = mpsc::sync_channel(1);
+    let recorded = Arc::new(Mutex::new(Vec::new()));
+    let file = Destination::file(SlowStart {
+        entered,
+        resume,
+        recorded: Arc::clone(&recorded),
+        started: false,
+    });
+    let config = capture_config(&["-n", "1"]);
+    let mut state = prepare_output(&config, file, FIXTURE_RATE_HZ).expect("setup");
+    // Each one-frame block then spans the whole settling interval.
+    state.settling_frames = 1;
+    let shared = Mutex::new(state);
+    let deliver = |dropped_samples| {
+        on_transfer(
+            &shared,
+            Duration::ZERO,
+            SampleType::Int16Iq,
+            false,
+            &block(&SETTLED_IQ, dropped_samples),
+        )
+    };
+
+    // The first samples start the file on the worker. Nothing waits here.
+    assert!(deliver(1));
+    starting
+        .recv_timeout(WATCHDOG)
+        .expect("file start requested");
+    // Settling is over and the file is not ready. A callback that waited
+    // would overrun the driver, as these loss reports pretend it did.
+    assert!(deliver(2));
+    assert!(deliver(3));
+    assert!(recorded.lock().expect("recording").is_empty());
+
+    release.send(()).expect("finish start");
+    // A live radio keeps streaming until a block reaches the ready file.
+    let waiting = Instant::now();
+    while deliver(0) {
+        assert!(waiting.elapsed() < WATCHDOG, "file never became ready");
+        std::thread::yield_now();
+    }
+    assert_eq!(lock_shared(&shared).dropped_frames, 0);
+    assert_eq!(
+        *recorded.lock().expect("recording"),
+        SETTLED_IQ.map(i16::to_le_bytes).as_flattened()
+    );
 }

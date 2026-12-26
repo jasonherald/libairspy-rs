@@ -171,29 +171,49 @@ With the 0.4.0 tools, use a fresh filename for `airspy_rx -r`. A failed
 tune or RX startup can truncate an existing recording.
 
 Since 0.4.1, `airspy_rx -r <file>` leaves the destination
-untouched until the first nonempty write after settling. Use a fresh
-filename to keep a previous recording even if capture starts successfully.
+untouched until RX delivers samples. By then tuning, RX startup and
+any bias request have succeeded. A stop request that arrives before
+those samples also leaves it untouched. Use a fresh filename to keep a
+previous recording even if capture starts successfully.
 Choose a directory you control. Keep its path and symlinks stable
-until the first settled write. On Unix the tool holds the original
-directory open when possible, so rotating it during startup leaves
-the recording in that directory. On platforms without a usable
-directory handle, creation uses the saved path at the first write.
+until the tool has truncated or created the file. On Unix the tool
+holds the original directory open when possible, so rotating it during
+startup leaves the recording in that directory. On platforms without a
+usable directory handle, the tool resolves the saved path when it
+creates the file.
 In a group- or world-writable sticky directory on Linux, the tool opens
 an existing file or FIFO only if it belongs to you or the directory owner.
 
-- An existing regular file is truncated **in place** when that write
-  begins. Links and permissions are preserved. A write error can leave
-  an empty or partial recording. A later disconnect or shutdown failure
-  keeps the samples already written and returns status 1.
+The tool truncates or creates the file while it discards the first
+blocks for settling. It records only once the file is ready, so a slow
+start delays the recording instead of interrupting it. Replacing a
+recording of several gigabytes can take a second or two. Through 0.4.4
+this step ran inside the first write. There it dropped samples, and a
+larger file could fail the capture at the one-second output limit
+([#232](https://github.com/jasonherald/libairspy-rs/issues/232)).
+
+Some filesystems also flush a truncated file when it is closed. On
+btrfs, closing the new recording after it replaced a 16 GiB file
+sometimes took longer than the
+[one-second finalization limit](#when-the-output-stops-draining).
+The recording was complete, but the tool returned status 1. A fresh
+filename avoids both delays.
+
+- An existing regular file is truncated **in place**. Links and
+  permissions are preserved. A capture that ends during settling or a
+  write error can leave an empty or partial recording. A later
+  disconnect or shutdown failure keeps the samples already written and
+  returns status 1.
 - For a new file, the tool checks directory access before starting RX.
   It creates no temporary file, so a directory can allow new recordings
   while forbidding deletion. The tool creates the recording exclusively
-  on the first settled write. That write can still fail because of a
+  once samples arrive. Creation can still fail because of a
   quota, a creation policy or a permission change. A file created during
   setup wins the name and the capture fails.
   A symlink to a missing file stays in place. Unix file permissions
-  follow the usual umask and directory defaults. A write error can
-  leave an empty or partial file.
+  follow the usual umask and directory defaults. A capture that ends
+  during settling or a write error can leave an empty or partial file.
+- An empty capture (`-n 0`) never truncates or creates the file.
 - Use `-r -` for stdout. FIFOs and devices still stream directly.
   The shell opens its own redirects before the tool runs, so
   `-r - > file` cannot protect a previous recording.
@@ -232,7 +252,10 @@ successful capture ends with `done`.
 reader can still fill the driver's receive queue and cause dropped
 frames. The tool waits up to **one second per block** and another
 second for finalization, including flushing buffered data and closing
-the output. The same timeout covers the initial WAV header. A broken
+the output. The same timeout covers the initial WAV header. Truncating
+or creating a named file has no timeout of its own, because nothing is
+recorded until it finishes. Stopping the capture during that step still
+allows only the one second for finalization. A broken
 pipe, write failure or timeout returns **status 1** even after Ctrl-C.
 Check the exit status before using a recording. A stalled output can
 leave a partial block or an unfinished WAV header, even when the
@@ -267,7 +290,8 @@ contains only sample bytes.
 This counter covers full blocks the driver discarded when its receive
 queue or buffer pool filled. It counts reports on blocks accepted for
 recording, including the first one and a partially used final block.
-Reports on discarded startup and settling blocks are excluded. USB
+Reports on blocks discarded during startup and settling, or while a
+named file is truncated or created, are excluded. USB
 retries, short reads and losses without a later delivered block are
 outside the count, so zero cannot guarantee a gap-free recording.
 
@@ -346,6 +370,8 @@ depending on packing. The default `-b 0` skips this extra drain.
 With either bias setting, the tool then discards whole blocks covering
 at least 10 ms at the selected output rate. This includes the block
 that crosses the cutoff, even if delivery was delayed.
+With `-r <file>` it keeps discarding until the file has been truncated
+or created.
 Only subsequent blocks contribute to `-n`, rate statistics and WAV data.
 At 10 MSPS IQ the settling interval uses two unpacked or three packed blocks.
 The interval covers the startup transient measured on an R2 with rc10-6.
