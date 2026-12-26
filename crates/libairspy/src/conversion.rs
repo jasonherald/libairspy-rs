@@ -215,16 +215,19 @@ mod tests {
     use super::packed::pack_group;
     use super::*;
     use crate::stream::PACKED_BUFFER_SIZE;
-    use crate::test_vectors::load_scenario;
+    use crate::test_vectors::{SCENARIOS, Vectors, load_scenario};
 
     #[test]
     fn packed_raw_keeps_every_byte_and_reports_only_decodable_samples() {
-        let input = [0xa5; 63];
+        // Distinct bytes expose reordering and partial-word truncation.
+        let input: Vec<u8> = (0..63).collect();
         let mut scratch = Scratch::for_stream(SampleType::Uint16Real, true, input.len());
         for len in 0..=input.len() {
             let bytes = &input[..len];
             let (raw, count) = convert_block(SampleType::Raw, true, bytes, &mut scratch);
             assert!(matches!(raw, Samples::Raw(data) if data == bytes));
+            // Only full 32-bit wire words contribute bits to 12-bit samples.
+            assert_eq!(count, (len / 4) * 32 / 12, "{len} bytes");
             let (samples, decoded) =
                 convert_block(SampleType::Uint16Real, true, bytes, &mut scratch);
             assert_eq!(count, decoded, "{len} bytes");
@@ -343,6 +346,62 @@ mod tests {
         assert_eq!(out, &v.int16[..2048], "golden-vector mismatch");
     }
 
+    #[track_caller]
+    fn assert_iq_block(
+        format: SampleType,
+        (samples, count): (Samples<'_>, usize),
+        expected: &Vectors,
+        range: std::ops::Range<usize>,
+    ) {
+        assert_eq!(count, range.len() / 2, "IQ halves the sample count");
+        match (format, samples) {
+            (SampleType::Int16Iq, Samples::Int16(out)) => {
+                assert_eq!(out, &expected.int16[range.clone()], "samples {range:?}");
+            }
+            (SampleType::Float32Iq, Samples::Float32(out)) => {
+                assert_eq!(out.len(), range.len());
+                for (index, got) in range.zip(out) {
+                    assert_eq!(
+                        got.to_bits(),
+                        expected.float[index].to_bits(),
+                        "sample {index}"
+                    );
+                }
+            }
+            _ => unreachable!("unexpected output for {format:?}"),
+        }
+    }
+
+    #[test]
+    fn packed_iq_matches_c_across_blocks_with_incomplete_trailing_words() {
+        // Each C reference block contains 2048 ADC samples (test-data/README.md).
+        // airspy.c unpack_samples decodes eight samples per packed group.
+        const BLOCK: usize = 2048;
+        const FRAGMENT: [u8; 3] = [0x5a, 0xff, 0x81];
+        for name in SCENARIOS {
+            let v = load_scenario(name);
+            assert_eq!(v.input.len() % BLOCK, 0);
+            for tail in 0..=FRAGMENT.len() {
+                let mut int = Scratch::default();
+                let mut float = Scratch::default();
+                for (block, words) in v.input.chunks(BLOCK).enumerate() {
+                    let (groups, rest) = words.as_chunks::<8>();
+                    assert_eq!(rest, []);
+                    let mut bytes: Vec<_> = groups.iter().copied().flat_map(pack_group).collect();
+                    bytes.extend_from_slice(&FRAGMENT[..tail]);
+                    let start = block * BLOCK;
+                    for (format, scratch) in [
+                        (SampleType::Int16Iq, &mut int),
+                        (SampleType::Float32Iq, &mut float),
+                    ] {
+                        let output = convert_block(format, true, &bytes, scratch);
+                        assert_iq_block(format, output, &v, start..start + BLOCK);
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn dispatch_iq_matches_c_across_blocks_and_restarts() {
         for (format, name) in [
@@ -358,21 +417,8 @@ mod tests {
                 let mut scratch = Scratch::for_stream(format, false, words * 2);
                 for (block, input) in bytes.chunks(words * 2).enumerate() {
                     let start = block * words;
-                    let range = start..start + words;
-                    let (samples, count) = convert_block(format, false, input, &mut scratch);
-                    assert_eq!(count, words / 2, "IQ halves the sample count");
-                    match (format, samples) {
-                        (SampleType::Int16Iq, Samples::Int16(out)) => {
-                            assert_eq!(out, &v.int16[range], "block {block} of {words} words");
-                        }
-                        (SampleType::Float32Iq, Samples::Float32(out)) => {
-                            assert_eq!(out.len(), words);
-                            for (i, (got, want)) in out.iter().zip(&v.float[range]).enumerate() {
-                                assert_eq!(got.to_bits(), want.to_bits(), "sample {}", start + i);
-                            }
-                        }
-                        _ => unreachable!("unexpected output for {format:?}"),
-                    }
+                    let output = convert_block(format, false, input, &mut scratch);
+                    assert_iq_block(format, output, &v, start..start + words);
                 }
             }
         }
