@@ -6,8 +6,8 @@ use std::time::Instant;
 use clap::Parser;
 
 use super::super::prepare_output;
-use super::{FIXTURE_RATE_HZ, capture_config, deliver_raw, start_file};
-use crate::{Args, Config, finalize_output, open_output, run_cli};
+use super::{FIXTURE_RATE_HZ, capture_config, deliver_raw, finalize, start_file};
+use crate::{Args, Config, open_output, run_cli};
 
 // airspy.c: airspy_set_packing selects 6144 * 24 bytes per USB transfer.
 const BLOCK_BYTES: usize = 6144 * 24;
@@ -66,7 +66,7 @@ fn capture(mut config: Config, blocks: &[&[u8]]) -> Vec<u8> {
         crate::lock_shared(&shared).remaining,
         config.limit_num_samples.then_some(0)
     );
-    assert!(finalize_output(&config, &shared, FIXTURE_RATE_HZ));
+    assert!(finalize(&config, &shared, FIXTURE_RATE_HZ));
     std::fs::read(path).expect("packed capture")
 }
 

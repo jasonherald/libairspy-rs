@@ -8,12 +8,11 @@ use std::sync::Mutex;
 use super::super::{prepare_output, validate_output_rate};
 use super::Step::{Handler, Off, Open, Stop};
 use super::{
-    FIXTURE_RATE_HZ, FakeRadio, SETTLED_IQ, Script, WAV_HEADER_LEN, capture_config, record,
+    FIXTURE_RATE_HZ, FakeRadio, SETTLED_IQ, Script, WAV_HEADER_LEN, capture_config, finalize,
+    record,
 };
 use crate::tests::{assert_wav_rates, scripted_selection};
-use crate::{
-    Config, Destination, finalize_output, open_output, wav_header_finalized, wav_header_placeholder,
-};
+use crate::{Config, Destination, open_output, wav_header_finalized, wav_header_placeholder};
 
 // A replacement large enough to pass both the header and alignment checks.
 const ONE_FRAME_FILE: usize = WAV_HEADER_LEN + size_of_val(&SETTLED_IQ);
@@ -194,10 +193,10 @@ fn finalization_consumes_the_output_and_cannot_reopen_a_reused_name() {
     let writer = open_output(&config).expect("open WAV");
     let state = prepare_output(&config, writer, FIXTURE_RATE_HZ).expect("prepare WAV");
     let shared = Mutex::new(state);
-    assert!(finalize_output(&config, &shared, FIXTURE_RATE_HZ));
+    assert!(finalize(&config, &shared, FIXTURE_RATE_HZ));
     fs::rename(&config.path, dir.path().join("saved.wav")).expect("move closed WAV");
     fs::write(&config.path, OTHER).expect("reuse filename");
-    assert!(!finalize_output(&config, &shared, FIXTURE_RATE_HZ));
+    assert!(!finalize(&config, &shared, FIXTURE_RATE_HZ));
     assert_eq!(
         fs::read(&config.path).expect("preserved replacement"),
         OTHER

@@ -4,14 +4,15 @@
 use std::io;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use libairspy_rs::{Error, RxRetryCause, RxStopReason, TransferError};
 
 use super::super::{record_prepared, setup_capture};
+use super::stall::{SlowClose, announced};
 use super::{
-    FIXTURE_RATE_HZ, FakeRadio, SETTLED_IQ, Script, Step, capture_config, command, interrupt,
-    record, stop_with,
+    FIXTURE_RATE_HZ, FakeRadio, SETTLED_IQ, Script, Step, WATCHDOG, capture_config, command,
+    interrupt, record, stop_with,
 };
 use crate::test_signals::{rerun, signal_bits, signal_set};
 use crate::{DO_EXIT, Destination, install_signal_handler, lock_shared};
@@ -88,6 +89,52 @@ fn wav_limit() -> i32 {
     )
 }
 
+/// Record to a regular file that takes as long to close as `close` runs.
+/// Ctrl-C ends the capture, before the tool has said anything about the
+/// file.
+fn slow_file(close: impl FnOnce() + Send + 'static) -> i32 {
+    let script = Script::default();
+    let mut config = capture_config(&[]);
+    config.path = "recording.iq".into();
+    let shared = setup_capture(
+        &config,
+        FIXTURE_RATE_HZ,
+        |_| Ok(Destination::file(SlowClose::new(close))),
+        install_signal_handler,
+    )
+    .expect("file setup");
+    let mut radio = FakeRadio::new(&script);
+    radio.output = Some(Arc::clone(&shared));
+    radio.after_delivery = Some(|| stop_with(Signal::INT));
+    let started = Instant::now();
+    record_prepared(
+        radio,
+        &config,
+        FIXTURE_RATE_HZ,
+        &shared,
+        &&DO_EXIT,
+        move || started.elapsed(),
+    )
+}
+
+/// The file closes once the tool has said that it is waiting.
+fn slow_close() -> i32 {
+    slow_file(|| {
+        announced(&DO_EXIT);
+    })
+}
+
+/// The file never closes. Told that the tool is waiting, the user asks
+/// again.
+fn stuck_close() -> i32 {
+    slow_file(|| {
+        if announced(&DO_EXIT) {
+            kill_process(getpid(), Signal::INT).expect("SIGINT");
+        }
+        std::thread::sleep(WATCHDOG);
+    })
+}
+
 fn receiver_failure(case: &str) -> i32 {
     let mut script = Script::default();
     if case == "race" {
@@ -130,6 +177,8 @@ fn run(case: &str) -> i32 {
         "sigint" => return signalled(|| stop_with(Signal::INT)),
         "sighup" => return signalled(|| stop_with(Signal::HUP)),
         "nohup" => return hangup_under_nohup(),
+        "closing" => return slow_close(),
+        "stuck" => return stuck_close(),
         _ => return receiver_failure(case),
     };
     command::command(&Script {
@@ -163,7 +212,7 @@ fn check_inheriting(ignored: &str, case: &str, status: i32, messages: &[&str]) {
     }
     assert_eq!(
         log.contains("User cancel"),
-        matches!(case, "sigterm" | "sigint" | "sighup"),
+        matches!(case, "sigterm" | "sigint" | "sighup" | "closing" | "stuck"),
         "{case}: {log}"
     );
     assert_eq!(
@@ -240,4 +289,20 @@ fn capture_exit_status_and_messages() {
     for case in ["write", "flush"] {
         check(case, 1, &["Failed to write file", "Capture output failed"]);
     }
+}
+
+#[test]
+fn a_file_that_is_slow_to_close_holds_the_exit_until_asked_to_stop() {
+    const NOTICE: &str = "Still waiting for recording.iq to close";
+    // The request that ended the capture changes nothing for the file.
+    check("closing", 0, &[NOTICE, "User cancel, exiting..."]);
+    check(
+        "stuck",
+        1,
+        &[
+            NOTICE,
+            "Failed to write file: recording.iq: stopped waiting for the file to close",
+            "User cancel requested, capture output failed",
+        ],
+    );
 }

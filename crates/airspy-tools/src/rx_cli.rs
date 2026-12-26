@@ -65,7 +65,10 @@ fn capture_notice() -> String {
          The stop reason is reported on stderr. A clean stop at a limit or by signal returns 0.\n\
          Setup, RX, output or cleanup failures return 1.\n\
          Dropped frames are reported on stderr. Any reported loss sets exit status 1 after capture.\n\
-         A sample write or finalization taking over one second also sets exit status 1.\n\
+         A sample write taking over one second also sets exit status 1.\n\
+         So does closing a pipe, FIFO, device or stdout that takes as long.\n\
+         A named file or WAV may take longer to close. Once the tool says so, Ctrl-C ends the wait\n\
+         with status 1.\n\
          A stalled stderr reader may miss diagnostics."
     )
 }

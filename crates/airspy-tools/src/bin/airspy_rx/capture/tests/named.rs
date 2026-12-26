@@ -7,8 +7,10 @@ use std::time::{Duration, Instant};
 
 use super::super::{prepare_output, record_prepared, setup_capture};
 use super::Step::{Handler, Off, On, Ready, Start, Stop, Stream, Tune, Worker};
-use super::{FIXTURE_RATE_HZ, FakeRadio, SETTLED_IQ, Script, block, capture_config, record};
-use crate::{SampleType, finalize_output, on_transfer};
+use super::{
+    FIXTURE_RATE_HZ, FakeRadio, SETTLED_IQ, Script, block, capture_config, finalize, record,
+};
+use crate::{SampleType, on_transfer};
 
 const ORIGINAL: &[u8] = b"existing capture";
 
@@ -319,7 +321,7 @@ fn a_start_that_fails_as_rx_ends_still_fails_the_capture() {
         false,
         &block(&SETTLED_IQ, 0),
     ));
-    assert!(!finalize_output(&config, &shared, FIXTURE_RATE_HZ));
+    assert!(!finalize(&config, &shared, FIXTURE_RATE_HZ));
     assert_eq!(fs::read(&path).expect("other writer"), ORIGINAL);
 }
 

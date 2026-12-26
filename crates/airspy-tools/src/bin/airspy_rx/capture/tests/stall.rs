@@ -1,12 +1,15 @@
 //! Exercise a blocked write with an independent observer of the callback.
 
 use std::io::{self, Write};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use super::super::prepare_output;
-use super::{FIXTURE_RATE_HZ, SETTLED_IQ, block, capture_config};
+use super::{
+    FIXTURE_RATE_HZ, FakeRadio, SETTLED_IQ, Script, Step, block, capture_config, finalize, record,
+};
 use crate::{DeferredFile, Destination, SampleType, finalize_output, lock_shared, on_transfer};
 
 #[cfg(target_os = "linux")]
@@ -90,7 +93,7 @@ fn pause_writer(recover: bool) {
     );
     callback.join().expect("join callback");
     check_result(&shared, recover);
-    assert_eq!(finalize_output(&config, &shared, FIXTURE_RATE_HZ), recover);
+    assert_eq!(finalize(&config, &shared, FIXTURE_RATE_HZ), recover);
     if !recover {
         release.send(()).expect("release after failure");
     }
@@ -119,14 +122,25 @@ fn temporary_backpressure_returns_the_buffer_and_permits_more_samples() {
     pause_writer(true);
 }
 
-struct SlowClose {
-    release: Receiver<()>,
-    closed: SyncSender<()>,
+/// An output in memory that takes as long to close as `close` runs, on
+/// the output worker.
+pub(super) struct SlowClose {
+    bytes: io::Cursor<Vec<u8>>,
+    close: Option<Box<dyn FnOnce() + Send>>,
+}
+
+impl SlowClose {
+    pub(super) fn new(close: impl FnOnce() + Send + 'static) -> Self {
+        Self {
+            bytes: io::Cursor::default(),
+            close: Some(Box::new(close)),
+        }
+    }
 }
 
 impl Write for SlowClose {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        Ok(bytes.len())
+        self.bytes.write(bytes)
     }
 
     fn flush(&mut self) -> io::Result<()> {
@@ -134,28 +148,151 @@ impl Write for SlowClose {
     }
 }
 
+impl io::Seek for SlowClose {
+    fn seek(&mut self, to: io::SeekFrom) -> io::Result<u64> {
+        self.bytes.seek(to)
+    }
+}
+
+impl DeferredFile for SlowClose {
+    fn begin(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 impl Drop for SlowClose {
     fn drop(&mut self) {
-        if self.release.recv_timeout(WATCHDOG).is_ok() {
-            let _ = self.closed.send(());
+        if let Some(close) = self.close.take() {
+            close();
         }
     }
 }
 
-#[test]
-fn a_stalled_close_cannot_report_success_or_prevent_shutdown() {
+/// The tool clears the stop flag as it announces that a file is slow to
+/// close. Wait for that, as somebody who reads the notice would.
+pub(super) fn announced(stop: &AtomicBool) -> bool {
+    let started = Instant::now();
+    while stop.load(Ordering::SeqCst) {
+        if started.elapsed() > WATCHDOG {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    true
+}
+
+/// A close that stays blocked until the test sends on `resume`. `done`
+/// then tells that the worker finished it.
+fn blocked_close() -> (impl FnOnce() + Send, SyncSender<()>, Receiver<()>) {
     let (resume, release) = mpsc::sync_channel(1);
     let (closed, done) = mpsc::sync_channel(1);
-    let output = Destination::stream(SlowClose { release, closed });
+    let close = move || {
+        if release.recv_timeout(WATCHDOG).is_ok() {
+            let _ = closed.send(());
+        }
+    };
+    (close, resume, done)
+}
+
+#[test]
+fn a_stalled_close_cannot_report_success_or_prevent_shutdown() {
+    let (close, resume, done) = blocked_close();
+    let output = Destination::stream(SlowClose::new(close));
     let config = capture_config(&["-n", "0"]);
     let state = prepare_output(&config, output, FIXTURE_RATE_HZ).expect("setup");
+    // A reader that stopped draining gets one second and no notice. The
+    // request that stopped the capture stays as it was.
+    let stop = AtomicBool::new(true);
     assert!(!finalize_output(
         &config,
         &Mutex::new(state),
-        FIXTURE_RATE_HZ
+        FIXTURE_RATE_HZ,
+        Some(&stop)
     ));
+    assert!(stop.load(Ordering::SeqCst));
     resume.send(()).expect("release pending close");
     done.recv_timeout(WATCHDOG).expect("worker closed output");
+}
+
+/// Finalize a regular file that closes only after the tool has announced
+/// the wait, which it does once a stream's limit has passed.
+fn close_after_the_notice(options: &[&str], open: impl FnOnce(SlowClose) -> Destination) {
+    // Ctrl-C ended the capture. That request is not about the file.
+    let stop = Arc::new(AtomicBool::new(true));
+    let (closed, done) = mpsc::sync_channel(1);
+    let notice = Arc::clone(&stop);
+    let file = SlowClose::new(move || {
+        let _ = closed.send(announced(&notice));
+    });
+    let config = capture_config(options);
+    let state = prepare_output(&config, open(file), FIXTURE_RATE_HZ).expect("setup");
+    assert!(finalize_output(
+        &config,
+        &Mutex::new(state),
+        FIXTURE_RATE_HZ,
+        Some(&stop)
+    ));
+    assert!(done.recv_timeout(WATCHDOG).expect("worker closed the file"));
+}
+
+#[test]
+fn a_recording_that_is_slow_to_close_still_succeeds() {
+    close_after_the_notice(&["-n", "0"], Destination::file);
+}
+
+#[test]
+fn a_wav_file_that_is_slow_to_close_still_succeeds() {
+    close_after_the_notice(&["-w", "-n", "0"], Destination::wav);
+}
+
+#[test]
+fn a_stop_request_after_the_notice_ends_the_wait_for_a_file() {
+    // Ctrl-C ended the capture. That request is not about the file.
+    let stop = Arc::new(AtomicBool::new(true));
+    let asked_again = Arc::new(AtomicBool::new(false));
+    let (close, resume, done) = blocked_close();
+    let (user, asked) = (Arc::clone(&stop), Arc::clone(&asked_again));
+    let file = Destination::file(SlowClose::new(move || {
+        // The filesystem never answers. Told so, the user asks again.
+        if announced(&user) {
+            asked.store(true, Ordering::SeqCst);
+            user.store(true, Ordering::SeqCst);
+        }
+        close();
+    }));
+    let config = capture_config(&["-n", "0"]);
+    let state = prepare_output(&config, file, FIXTURE_RATE_HZ).expect("setup");
+    assert!(!finalize_output(
+        &config,
+        &Mutex::new(state),
+        FIXTURE_RATE_HZ,
+        Some(&stop)
+    ));
+    assert!(asked_again.load(Ordering::SeqCst), "gave up unasked");
+    resume.send(()).expect("release pending close");
+    done.recv_timeout(WATCHDOG).expect("worker closed the file");
+}
+
+#[test]
+fn a_failed_handler_cannot_leave_setup_waiting_for_a_file() {
+    let (close, resume, done) = blocked_close();
+    let file = Destination::wav(SlowClose::new(close));
+    let script = Script {
+        failures: &[Step::Handler],
+        ..Script::default()
+    };
+    // Without a handler nobody can ask to stop waiting.
+    let status = record(
+        FakeRadio::new(&script),
+        &capture_config(&["-w"]),
+        FIXTURE_RATE_HZ,
+        |_| Ok(file),
+        || script.install_handler(),
+        &script.interrupted,
+    );
+    assert_eq!(status, 1);
+    resume.send(()).expect("close still pending");
+    done.recv_timeout(WATCHDOG).expect("worker closed the file");
 }
 
 /// A regular file whose truncation or creation takes as long as the test
@@ -242,4 +379,44 @@ fn a_slow_file_start_costs_the_recording_no_samples() {
         *recorded.lock().expect("recording"),
         SETTLED_IQ.map(i16::to_le_bytes).as_flattened()
     );
+}
+
+#[test]
+fn a_stop_request_during_a_slow_file_start_ends_with_an_empty_recording() {
+    let (entered, starting) = mpsc::sync_channel(1);
+    let (release, resume) = mpsc::sync_channel(1);
+    let (told, waited) = mpsc::sync_channel(1);
+    let recorded = Arc::new(Mutex::new(Vec::new()));
+    let file = Destination::file(SlowStart {
+        entered,
+        resume,
+        recorded: Arc::clone(&recorded),
+        started: false,
+    });
+    let script = Script::default();
+    let stop = Arc::clone(&script.interrupted);
+    let mut radio = FakeRadio::new(&script);
+    radio.before_settled = Some(Box::new(move || {
+        // Ctrl-C arrives while the worker is still replacing the file.
+        starting
+            .recv_timeout(WATCHDOG)
+            .expect("file start requested");
+        stop.store(true, Ordering::SeqCst);
+        // The filesystem takes until the tool has said that it waits.
+        std::thread::spawn(move || {
+            told.send(announced(&stop)).expect("report the notice");
+            release.send(()).expect("finish start");
+        });
+    }));
+    let status = record(
+        radio,
+        &capture_config(&["-n", "1"]),
+        FIXTURE_RATE_HZ,
+        |_| Ok(file),
+        || script.install_handler(),
+        &script.interrupted,
+    );
+    assert!(waited.recv_timeout(WATCHDOG).expect("slow start"));
+    assert_eq!(status, 0);
+    assert!(recorded.lock().expect("recording").is_empty());
 }
