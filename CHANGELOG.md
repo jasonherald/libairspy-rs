@@ -9,6 +9,23 @@ by crates.io publishes of `libairspy-rs`.
 
 ## [Unreleased]
 
+## [0.4.4] - 2026-12-26
+
+For a compatible 0.4.x requirement, run
+`cargo update -p libairspy-rs --precise 0.4.4`. The minimum Rust version
+remains 1.95. Only the driver is published to crates.io. The eight CLI
+tools ship in the tagged workspace. Scripts that use `airspy_rx` should
+check the stricter argument validation and exit statuses below.
+
+### RX shutdown
+
+- On a fatal USB error or exhausted retries, `is_streaming()` now
+  returns false before outstanding transfers finish draining. The
+  driver skips queued samples. A callback past its final stop check
+  can finish, and pull adapters can still deliver blocks they already
+  received. Restarting RX waits for the previous workers to finish
+  ([#114](https://github.com/jasonherald/libairspy-rs/issues/114)).
+
 ### Async RX startup and shutdown
 
 - With either `tokio` or `smol`, `device.rx_stream_async().await` starts
@@ -63,8 +80,11 @@ by crates.io publishes of `libairspy-rs`.
 ### Development
 
 - Updated the development toolchain to Rust 1.101.0 and refreshed the
-  workspace dependencies, including `nusb` 0.2.10. The minimum supported
-  Rust version remains 1.95.
+  workspace dependencies, including `nusb` 0.2.10.
+- Added regression tests for USB buffer reuse, iterator and stream
+  wakeups, backpressure and shutdown
+  ([#147](https://github.com/jasonherald/libairspy-rs/issues/147),
+  [#117](https://github.com/jasonherald/libairspy-rs/issues/117)).
 - The driver and mock now use the same typed USB control requests.
   Tests check the fields against independent wire values and mark
   simulated write counts that `nusb` cannot report
