@@ -129,19 +129,24 @@ impl Device {
 mod tests {
     use crate::commands::{GpioPin, GpioPort};
     use crate::control::tests::mock_device;
-    use crate::transport::mock::wire;
+    use crate::transport::mock::{ControlCall, wire};
+
+    // Independent of the driver's bounds. REGISTER_NUM_MAX and
+    // CONF_R820T_START_REG in airspy_r820t.c.
+    const LAST_REGISTER: u8 = 31;
+    const FIRST_WRITABLE: u8 = 5;
 
     #[test]
     fn r820t_rejects_invalid_registers_without_usb() {
         let (transport, device) = mock_device();
-        for register in 32..=u8::MAX {
+        for register in LAST_REGISTER + 1..=u8::MAX {
             let result = device.r820t_read(register);
             assert!(
                 matches!(result, Err(crate::Error::InvalidParam)),
                 "read {register} returned {result:?}"
             );
         }
-        for register in (0..=4).chain(32..=u8::MAX) {
+        for register in (0..FIRST_WRITABLE).chain(LAST_REGISTER + 1..=u8::MAX) {
             let result = device.r820t_write(register, 0xff);
             assert!(
                 matches!(result, Err(crate::Error::InvalidParam)),
@@ -149,6 +154,43 @@ mod tests {
             );
         }
         assert_eq!(transport.take_recorded(), []);
+    }
+
+    #[test]
+    fn r820t_preserves_every_supported_register_address() {
+        let (transport, device) = mock_device();
+        for register in 0..=LAST_REGISTER {
+            // Distinguish register numbers from data even at address zero.
+            let value = !register;
+            transport.script_reads(vec![Ok(vec![value])]);
+            assert_eq!(device.r820t_read(register).expect("read"), value);
+            assert_eq!(
+                transport.take_recorded(),
+                [ControlCall {
+                    request_type: wire::VENDOR_IN,
+                    request: wire::R820T_READ,
+                    value: 0,
+                    index: u16::from(register),
+                    data: vec![0],
+                    timeout: wire::CTRL_TIMEOUT,
+                }]
+            );
+        }
+        for register in FIRST_WRITABLE..=LAST_REGISTER {
+            let value = !register;
+            device.r820t_write(register, value).expect("write");
+            assert_eq!(
+                transport.take_recorded(),
+                [ControlCall {
+                    request_type: wire::VENDOR_OUT,
+                    request: wire::R820T_WRITE,
+                    value: u16::from(value),
+                    index: u16::from(register),
+                    data: vec![],
+                    timeout: wire::CTRL_TIMEOUT,
+                }]
+            );
+        }
     }
 
     #[test]

@@ -1,19 +1,77 @@
-//! Pause a mock control transfer without locking the USB log.
+//! Check gain serialization, failure handling and recovery on the mock transport.
 
 use std::sync::{Arc, Barrier, TryLockError, mpsc};
 use std::time::Duration;
 
 use super::{Device, assert_in_setter, mock_device, wire};
 use crate::commands::SampleType;
-use crate::transport::mock::BulkRead;
-use crate::{Error, Result};
+use crate::transport::mock::{BulkRead, ControlCall};
+use crate::{Error, Result, TransferError};
 
 const WAIT: Duration = Duration::from_secs(3);
+
+// Two AGC commands and three stage gains in each airspy.c preset.
+const GAIN_STEPS: usize = 5;
+
+type Setter = fn(&Device) -> Result<()>;
+
+// Both presets in airspy.c disable mixer and LNA AGC, then set VGA,
+// mixer and LNA in that order. Manual gain uses the same sequence.
+fn assert_gain_prefix(calls: &[ControlCall], [vga, mixer, lna]: [u16; 3], count: usize) {
+    let expected: [(u8, u16); GAIN_STEPS] = [
+        (wire::SET_MIXER_AGC, 0),
+        (wire::SET_LNA_AGC, 0),
+        (wire::SET_VGA_GAIN, vga),
+        (wire::SET_MIXER_GAIN, mixer),
+        (wire::SET_LNA_GAIN, lna),
+    ];
+    assert_eq!(calls.len(), count);
+    for (call, &(request, index)) in calls.iter().zip(&expected[..count]) {
+        assert_in_setter(call, request, index);
+    }
+}
+
+#[test]
+fn manual_and_preset_updates_stop_at_each_failure_and_release_the_lock() {
+    // Gain 12 selects index 9 in airspy.c's reversed preset tables.
+    let updates: [(Setter, [u16; 3]); 3] = [
+        (|d| d.set_manual_gain(9, 6, 10), [10, 6, 9]),
+        (|d| d.set_linearity_gain(12), [10, 0, 9]),
+        (|d| d.set_sensitivity_gain(12), [5, 8, 13]),
+    ];
+    for (update, gains) in updates {
+        for failed in 0..GAIN_STEPS {
+            let (usb, device) = mock_device();
+            for failure in [Err(TransferError::Stall), Ok(Vec::new())] {
+                let mut replies = vec![Ok(vec![0]); failed];
+                replies.push(failure.clone());
+                usb.script_reads(replies);
+                let error = update(&device).expect_err("failed gain step");
+                match failure {
+                    Err(cause) => assert!(matches!(error, Error::Transfer(e) if e == cause)),
+                    Ok(_) => assert!(matches!(
+                        error,
+                        Error::TransferLengthMismatch {
+                            expected: 1,
+                            actual: 0
+                        }
+                    )),
+                }
+                assert_gain_prefix(&usb.take_recorded(), gains, failed + 1);
+                assert!(device.gain_lock.try_lock().is_ok());
+
+                usb.script_reads(vec![Ok(vec![0]); GAIN_STEPS]);
+                device.set_linearity_gain(0).expect("retry after failure");
+                assert_gain_prefix(&usb.take_recorded(), [4, 0, 0], GAIN_STEPS);
+            }
+        }
+    }
+}
 
 #[test]
 fn manual_and_preset_are_serialized() {
     let (usb, device) = mock_device();
-    usb.script_reads(vec![Ok(vec![0]); 10]);
+    usb.script_reads(vec![Ok(vec![0]); 2 * GAIN_STEPS]);
     let start = Barrier::new(2);
     std::thread::scope(|scope| {
         let mut pause = usb.pause_next_control();
@@ -42,29 +100,23 @@ fn manual_and_preset_are_serialized() {
     });
 
     let calls = usb.take_recorded();
-    assert_eq!(calls.len(), 10);
-    let (updates, _) = calls.as_chunks::<5>();
-    for (sequence, (lna, mixer, vga)) in updates.iter().zip([(9, 6, 10), (14, 12, 13)]) {
-        assert_in_setter(&sequence[0], wire::SET_MIXER_AGC, 0);
-        assert_in_setter(&sequence[1], wire::SET_LNA_AGC, 0);
-        assert_in_setter(&sequence[2], wire::SET_VGA_GAIN, vga);
-        assert_in_setter(&sequence[3], wire::SET_MIXER_GAIN, mixer);
-        assert_in_setter(&sequence[4], wire::SET_LNA_GAIN, lna);
-    }
+    assert_eq!(calls.len(), 2 * GAIN_STEPS);
+    let (manual, preset) = calls.split_at(GAIN_STEPS);
+    assert_gain_prefix(manual, [10, 6, 9], GAIN_STEPS);
+    assert_gain_prefix(preset, [13, 12, 14], GAIN_STEPS);
 }
 
 #[test]
 fn every_gain_and_agc_setter_holds_the_same_lock_through_each_response() {
-    type Setter = fn(&Device) -> Result<()>;
     let setters: [(usize, Setter); 8] = [
         (1, |d| d.set_lna_gain(3)),
         (1, |d| d.set_mixer_gain(4)),
         (1, |d| d.set_vga_gain(5)),
         (1, |d| d.set_lna_agc(true)),
         (1, |d| d.set_mixer_agc(true)),
-        (5, |d| d.set_manual_gain(9, 6, 10)),
-        (5, |d| d.set_sensitivity_gain(17)),
-        (5, |d| d.set_linearity_gain(0)),
+        (GAIN_STEPS, |d| d.set_manual_gain(9, 6, 10)),
+        (GAIN_STEPS, |d| d.set_sensitivity_gain(17)),
+        (GAIN_STEPS, |d| d.set_linearity_gain(0)),
     ];
     for (steps, update) in setters {
         let (usb, device) = mock_device();
@@ -115,7 +167,7 @@ fn paused_gain_allows_other_radios_and_rx_callback_controls_to_progress() {
         .expect("start");
 
     let device = Arc::new(device);
-    usb.script_reads(vec![Ok(vec![0]); 5]);
+    usb.script_reads(vec![Ok(vec![0]); GAIN_STEPS]);
     std::thread::scope(|scope| {
         let (entered, resume) = usb.pause_next_control();
         let worker = scope.spawn(|| device.set_linearity_gain(14));

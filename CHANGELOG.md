@@ -73,6 +73,10 @@ by crates.io publishes of `libairspy-rs`.
   reads. Documented when firmware display text can be empty and how
   the driver handles incomplete identity replies
   ([#128](https://github.com/jasonherald/libairspy-rs/issues/128)).
+- Extended tests across the R820T register ranges, lazy discovery and
+  failed gain updates. Packed IQ output is checked bit for bit against
+  the C reference. CI checks the driver version and CLI publishing policy
+  ([#215](https://github.com/jasonherald/libairspy-rs/issues/215)).
 
 ## [0.4.3] - 2026-12-23
 

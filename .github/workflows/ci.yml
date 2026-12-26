@@ -56,6 +56,9 @@ jobs:
       - name: Format check
         run: cargo fmt --all -- --check
 
+      - name: Verify driver version and CLI publishing policy
+        run: python3 -B scripts/test_release.py
+
       - name: Clippy (default features)
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
