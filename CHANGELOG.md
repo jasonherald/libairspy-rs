@@ -9,7 +9,7 @@ by crates.io publishes of `libairspy-rs`.
 
 ## [Unreleased]
 
-### Capture tool
+### Replacing a recording
 
 - `airspy_rx -r` no longer loses samples when it replaces a large
   existing recording. The output worker now truncates or creates the
@@ -19,7 +19,8 @@ by crates.io publishes of `libairspy-rs`.
   there outlasted the driver's queue, and a larger file failed the
   capture at the one-second output limit. A capture that ends during
   settling can now leave an empty file. A failed tune, RX startup or
-  bias request still leaves the destination untouched, as does `-n 0`
+  bias request still leaves the destination untouched. So do `-n 0` and
+  a stop request that arrives before the first samples
   ([#232](https://github.com/jasonherald/libairspy-rs/issues/232)).
 
 ## [0.4.4] - 2026-12-26

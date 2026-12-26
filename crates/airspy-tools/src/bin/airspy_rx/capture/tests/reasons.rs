@@ -30,7 +30,7 @@ fn signalled() -> i32 {
         FIXTURE_RATE_HZ,
         |_| Ok(Destination::stream(script.clone())),
         install_signal_handler,
-        &DO_EXIT,
+        &&DO_EXIT,
     );
     assert!(script.steps().ends_with(&[Data, Off, Stop, Flush]));
     status

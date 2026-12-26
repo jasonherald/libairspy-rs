@@ -131,7 +131,7 @@ fn child(mode: &str) -> i32 {
             }
         },
         install_signal_handler,
-        &DO_EXIT,
+        &&DO_EXIT,
     );
     check_shutdown(&script, mode);
     if config.receive_wav {

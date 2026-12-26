@@ -167,7 +167,7 @@ fn main() {
             airspy_tools::open_device,
             open_output,
             install_signal_handler,
-            &DO_EXIT,
+            &&DO_EXIT,
         )
     }));
 }
@@ -540,7 +540,7 @@ fn run<D: ReceiverSetup + capture::Radio>(
     open: impl FnOnce(Option<u64>) -> libairspy_rs::Result<D>,
     output: impl FnOnce(&Config) -> Result<Destination, ()>,
     handler: impl FnOnce() -> io::Result<()>,
-    interrupted: &AtomicBool,
+    interrupted: &impl capture::StopFlag,
 ) -> i32 {
     let Ok((device, rate)) = open_configured_device(config, open) else {
         return 1;

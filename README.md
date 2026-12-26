@@ -172,13 +172,15 @@ tune or RX startup can truncate an existing recording.
 
 Since 0.4.1, `airspy_rx -r <file>` leaves the destination
 untouched until RX delivers samples. By then tuning, RX startup and
-any bias request have succeeded. Use a fresh filename to keep a
+any bias request have succeeded. A stop request that arrives before
+those samples also leaves it untouched. Use a fresh filename to keep a
 previous recording even if capture starts successfully.
 Choose a directory you control. Keep its path and symlinks stable
-until samples arrive. On Unix the tool holds the original
-directory open when possible, so rotating it during startup leaves
-the recording in that directory. On platforms without a usable
-directory handle, creation uses the saved path at that point.
+until the tool has truncated or created the file. On Unix the tool
+holds the original directory open when possible, so rotating it during
+startup leaves the recording in that directory. On platforms without a
+usable directory handle, the tool resolves the saved path when it
+creates the file.
 In a group- or world-writable sticky directory on Linux, the tool opens
 an existing file or FIFO only if it belongs to you or the directory owner.
 

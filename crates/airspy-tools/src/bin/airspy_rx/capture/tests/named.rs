@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use super::super::{prepare_output, record_prepared, setup_capture};
 use super::Step::{Handler, Off, On, Ready, Start, Stop, Stream, Tune, Worker};
-use super::{FIXTURE_RATE_HZ, FakeRadio, SETTLED_IQ, Script, block, capture_config};
+use super::{FIXTURE_RATE_HZ, FakeRadio, SETTLED_IQ, Script, block, capture_config, record};
 use crate::{SampleType, finalize_output, on_transfer};
 
 const ORIGINAL: &[u8] = b"existing capture";
@@ -142,6 +142,43 @@ fn cancelling_before_samples_does_not_publish_an_empty_file() {
     assert_eq!(capture(&script, &dir.path().join("samples"), "1", || {}), 0);
     assert!(script.steps().ends_with(&[On, Stream, Off, Stop]));
     assert_eq!(dir.path().read_dir().expect("files").count(), 0);
+}
+
+#[test]
+fn a_block_in_flight_after_the_stop_request_never_starts_the_file() {
+    for existing in [true, false] {
+        let dir = tempfile::tempdir().expect("capture directory");
+        let path = dir.path().join("samples");
+        if existing {
+            fs::write(&path, ORIGINAL).expect("original");
+        }
+        let script = Script {
+            interrupt_at: Some(Stream),
+            ..Script::default()
+        };
+        let mut config = capture_config(&["-n", "1", "-b", "1"]);
+        config.path = path.to_str().expect("fixture path").to_owned();
+        // The owner has not closed the gate yet when these blocks arrive.
+        let mut radio = FakeRadio::new(&script);
+        radio.in_flight = true;
+        let status = record(
+            radio,
+            &config,
+            FIXTURE_RATE_HZ,
+            crate::open_output,
+            || script.install_handler(),
+            &script.interrupted,
+        );
+        assert_eq!(status, 0);
+        assert!(script.steps().ends_with(&[On, Stream, Off, Stop]));
+        if existing {
+            assert_eq!(fs::read(&path).expect("original"), ORIGINAL);
+        }
+        assert_eq!(
+            dir.path().read_dir().expect("files").count(),
+            usize::from(existing)
+        );
+    }
 }
 
 #[test]

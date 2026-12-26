@@ -209,6 +209,9 @@ struct FakeRadio<'a> {
     output: Option<Arc<Mutex<crate::RxShared>>>,
     /// Runs once settling is over, just before the first recorded block.
     before_settled: Option<Box<dyn FnOnce()>>,
+    /// Blocks already in flight still arrive after a stop request. The
+    /// signal handler only sets a flag for the owner to act on.
+    in_flight: bool,
     after_delivery: Option<fn()>,
     end: ReceiverStop,
     powered: bool,
@@ -231,6 +234,7 @@ impl<'a> FakeRadio<'a> {
             settled_drops: &[0],
             output: None,
             before_settled: None,
+            in_flight: false,
             after_delivery: None,
             end: ReceiverStop::default(),
             powered: false,
@@ -317,7 +321,7 @@ impl Radio for FakeRadio<'_> {
             return self.script.step(Ready);
         }
         if self.script.step(Stream)
-            && !self.script.interrupted.load(Ordering::SeqCst)
+            && (self.in_flight || !self.script.interrupted.load(Ordering::SeqCst))
             && let Some(deliver) = self.deliver.take()
         {
             let running = deliver(self.powered);
@@ -783,7 +787,7 @@ fn sigterm_during_capture_reports_failed_power_cleanup() {
         FIXTURE_RATE_HZ,
         |_| Ok(Destination::stream(Interrupt)),
         crate::install_signal_handler,
-        &crate::DO_EXIT,
+        &&crate::DO_EXIT,
     );
     assert_eq!(status, 1);
     assert!(script.steps().ends_with(&[On, Stream, Off, Off, Stop, Off]));
