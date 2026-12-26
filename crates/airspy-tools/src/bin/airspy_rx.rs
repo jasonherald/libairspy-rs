@@ -553,7 +553,8 @@ fn run<D: ReceiverSetup + capture::Radio>(
 /// Flush after RX shutdown and finish WAV on the original open file.
 ///
 /// `stop` is the capture's stop flag, once a handler is there to set it.
-/// A regular file may then take as long to close as its filesystem needs.
+/// A regular file may then take as long to close as its filesystem needs,
+/// under the rules of `writer::wait_for_file`.
 fn finalize_output(
     config: &Config,
     shared: &Mutex<RxShared>,
@@ -571,7 +572,14 @@ fn finalize_output(
     let Some(writer) = writer else {
         return false;
     };
-    let result = match close_output(writer, config, wav_sample_per_sec, stop) {
+    let announce = || {
+        rx_diagnostic!(
+            "Still waiting for {} to close. \
+             Ctrl-C ends the wait and can leave the recording incomplete.",
+            config.path
+        );
+    };
+    let result = match writer.finish(config.wav_params, wav_sample_per_sec, stop, announce) {
         Ok(result) => result,
         Err(err) => {
             rx_diagnostic!("Failed to write file: {}: {err}", config.path);
@@ -587,33 +595,6 @@ fn finalize_output(
         ok = false;
     }
     ok
-}
-
-/// Close the output. `writer::wait_for_file` has the rules that `stop`
-/// brings to a regular file.
-fn close_output(
-    writer: writer::Writer,
-    config: &Config,
-    wav_sample_per_sec: u32,
-    stop: Option<&AtomicBool>,
-) -> io::Result<writer::Completion> {
-    let Some(stop) = stop else {
-        // No handler was installed, so nobody can ask to stop waiting.
-        // Give up on a regular file when a stream's limit has passed.
-        return writer.finish(config.wav_params, wav_sample_per_sec, || {}, || true);
-    };
-    let slow = || {
-        // Whatever asked to stop so far was about the capture. Only a
-        // request made after this notice gives up on the file.
-        stop.store(false, Ordering::SeqCst);
-        rx_diagnostic!(
-            "Still waiting for {} to close. \
-             Ctrl-C ends the wait and can leave the recording incomplete.",
-            config.path
-        );
-    };
-    let stopped = || stop.load(Ordering::SeqCst);
-    writer.finish(config.wav_params, wav_sample_per_sec, slow, stopped)
 }
 
 /// A failed write can leave fewer bytes on disk than the callback

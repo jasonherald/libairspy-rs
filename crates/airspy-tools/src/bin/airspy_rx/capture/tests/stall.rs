@@ -168,8 +168,8 @@ impl Drop for SlowClose {
     }
 }
 
-/// The tool clears the stop flag as it announces that a file is slow to
-/// close. Wait for that, as somebody who reads the notice would.
+/// The tool clears the stop flag once it has announced that a file is
+/// slow to close. Wait for that, as somebody who reads the notice would.
 pub(super) fn announced(stop: &AtomicBool) -> bool {
     let started = Instant::now();
     while stop.load(Ordering::SeqCst) {

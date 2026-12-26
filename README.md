@@ -291,17 +291,21 @@ A named recording or an automatic WAV file gets as long as its
 filesystem needs. Closing one can take seconds with every sample
 written. btrfs flushes a file as it closes after it replaced an
 earlier recording, and a network filesystem sends its cached data
-then. After one second the tool prints
-`Still waiting for FILE to close`. From then on Ctrl-C, or another
+then. A capture that is stopped while the tool still truncates a
+large recording ends like any other: with status 0 and an empty file,
+once the filesystem is done. Through 0.4.4 these files had the
+one-second limit too
+([#239](https://github.com/jasonherald/libairspy-rs/issues/239)).
+
+After one second the tool prints `Still waiting for FILE to close`.
+From then on Ctrl-C, or another
 [signal that stops a capture](#signals-that-stop-a-capture), ends the
 wait and the tool returns status 1. A request before that message
 changes nothing, so stopping a capture twice in a row cannot cut the
-close short. A capture that is stopped while the tool still truncates
-a large recording ends like any other: with status 0 and an empty
-file, once the filesystem is done. Through 0.4.4 these files had the
-one-second limit too
-([#239](https://github.com/jasonherald/libairspy-rs/issues/239)).
-The C tool waits without a limit, and no further Ctrl-C ends its wait.
+close short. A stalled stderr reader can delay or lose the message, as
+described below. The tool then honours a stop request once it has
+tried to print it. The C tool waits without a limit, and no further
+Ctrl-C ends its wait.
 
 A broken pipe, write failure or timeout returns **status 1** even
 after Ctrl-C. Check the exit status before using a recording. A
