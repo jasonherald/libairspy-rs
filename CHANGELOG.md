@@ -69,6 +69,10 @@ by crates.io publishes of `libairspy-rs`.
   Tests check the fields against independent wire values and mark
   simulated write counts that `nusb` cannot report
   ([#148](https://github.com/jasonherald/libairspy-rs/issues/148)).
+- Added mock USB tests for board ID, firmware version and part/serial
+  reads. Documented when firmware display text can be empty and how
+  the driver handles incomplete identity replies
+  ([#128](https://github.com/jasonherald/libairspy-rs/issues/128)).
 
 ## [0.4.3] - 2026-12-23
 

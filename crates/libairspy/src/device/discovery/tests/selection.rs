@@ -49,6 +49,24 @@ fn single_board_is_checked_even_without_a_selector() {
 }
 
 #[test]
+fn a_short_identity_cannot_verify_a_matching_descriptor() {
+    // The final wire byte is zero. Padding the short read would falsely
+    // confirm the descriptor and return a handle for maintenance.
+    const TARGET: u64 = 0x1234_5678_00ab_cdef;
+    let mut target = MockCandidate::with_serial(TARGET);
+    let reply = target.board_reply.as_mut().expect("board identity");
+    assert_eq!(reply.pop(), Some(0));
+    let error = open_candidate([Ok(&target)], Some(TARGET)).expect_err("short identity");
+    assert!(matches!(
+        error,
+        SelectionError::Device(Error::TransferLengthMismatch {
+            expected: wire::PARTID_SERIALNO_BYTES, actual,
+        }) if actual == wire::PARTID_SERIALNO_BYTES - 1
+    ));
+    assert_eq!(target.claims.get(), 1);
+}
+
+#[test]
 fn verified_maintenance_remains_available_without_an_rx_rate_table() {
     let target = MockCandidate {
         missing_rates: true,
@@ -85,7 +103,7 @@ fn verified_maintenance_remains_available_without_an_rx_rate_table() {
 fn missing_rates_cannot_bypass_a_serial_mismatch() {
     let target = MockCandidate {
         missing_rates: true,
-        board_serial: Some(SERIAL + 1),
+        board_reply: Some(MockCandidate::identity_bytes(SERIAL + 1)),
         ..MockCandidate::with_serial(SERIAL)
     };
     assert!(matches!(
@@ -205,7 +223,7 @@ fn busy_target_never_falls_through_to_another_board() {
 fn unreadable_or_mismatched_board_identity_blocks_flash_commands() {
     for board_serial in [None, Some(0), Some(SERIAL + 1)] {
         let target = MockCandidate {
-            board_serial,
+            board_reply: board_serial.map(MockCandidate::identity_bytes),
             ..MockCandidate::with_serial(SERIAL)
         };
         let error = open_candidate([Ok(&target)], None).expect_err("unverified board");

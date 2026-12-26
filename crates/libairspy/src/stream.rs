@@ -1502,7 +1502,11 @@ mod tests {
         use nusb::transfer::TransferError;
 
         for version in [
+            Ok(Vec::new()),
+            Ok(vec![0]),
             Ok(b"AirSpy NOS v1.0.0-rc5".to_vec()), // missing terminator
+            Ok(b"AirSpy NOS v1.0.0-rc5\0junk\0".to_vec()),
+            Ok(b"AirSpy NOS v1.0.0-rc5 \xff\0".to_vec()),
             Ok(b"AirSpy NOS v1.0.0-rc10-0-g946184a".to_vec()),
             Ok(b"custom".to_vec()),
             Err(TransferError::Fault),

@@ -21,6 +21,12 @@ pub(crate) const BOARD_ID_READ: u8 = 9;
 pub(crate) const VERSION_STRING_READ: u8 = 10;
 /// `AIRSPY_BOARD_PARTID_SERIALNO_READ` (`airspy_commands.h`).
 pub(crate) const BOARD_PARTID_SERIALNO_READ: u8 = 11;
+/// One byte in `airspy_board_id_read` (airspy.c).
+pub(crate) const BOARD_ID_BYTES: usize = 1;
+/// `VERSION_LOCAL_SIZE - 1` in `airspy_version_string_read` (airspy.c).
+pub(crate) const VERSION_BYTES: usize = 127;
+/// `sizeof(airspy_read_partid_serialno_t)` in `airspy_board_partid_serialno_read` (airspy.c).
+pub(crate) const PARTID_SERIALNO_BYTES: usize = 24;
 /// `AIRSPY_GET_SAMPLERATES = 25` (`airspy_commands.h`).
 pub(crate) const GET_SAMPLERATES: u8 = 25;
 /// `AIRSPY_SET_SAMPLERATE = 12` (`airspy_commands.h`).

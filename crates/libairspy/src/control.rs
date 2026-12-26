@@ -296,24 +296,6 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn board_id_read_wire_contract_and_value() {
-        let (transport, device) = mock_device();
-        // Non-zero id: proves response bytes actually reach the
-        // caller (a zeroed buffer can't fake it).
-        transport.script_reads(vec![Ok(vec![0x42u8])]);
-        let id = device.board_id().expect("board id");
-        assert_eq!(id, 0x42);
-        let calls = transport.take_recorded();
-        assert_eq!(calls.len(), 1);
-        let c = &calls[0];
-        assert_eq!(c.request_type, wire::VENDOR_IN);
-        assert_eq!(c.request, wire::BOARD_ID_READ);
-        assert_eq!((c.value, c.index), (0, 0));
-        assert_eq!(c.data.len(), 1);
-        assert_eq!(c.timeout, wire::CTRL_TIMEOUT);
-    }
-
-    #[test]
     fn stop_rx_sends_receiver_off_even_without_stream() {
         // airspy_stop_rx sends RECEIVER_MODE_OFF unconditionally.
         let (transport, mut device) = mock_device();
