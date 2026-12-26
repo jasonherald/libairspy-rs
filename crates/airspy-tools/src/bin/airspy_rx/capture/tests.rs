@@ -35,14 +35,20 @@ const FIXTURE_RATE_HZ: u32 = 6_000_000;
 // Called only by isolated children with the actual handler installed.
 #[cfg(target_os = "linux")]
 fn interrupt() {
-    use rustix::process::{Signal, getpid, kill_process};
+    stop_with(rustix::process::Signal::TERM);
+}
+
+/// Send `signal` to this process and wait for the handler's stop request.
+#[cfg(target_os = "linux")]
+fn stop_with(signal: rustix::process::Signal) {
+    use rustix::process::{getpid, kill_process};
 
     let started = Instant::now();
-    kill_process(getpid(), Signal::TERM).expect("SIGTERM");
+    kill_process(getpid(), signal).expect("signal this process");
     while !crate::DO_EXIT.load(Ordering::SeqCst) {
         assert!(
             started.elapsed() < Duration::from_secs(5),
-            "missing SIGTERM"
+            "{signal:?} did not request a stop"
         );
         std::thread::yield_now();
     }

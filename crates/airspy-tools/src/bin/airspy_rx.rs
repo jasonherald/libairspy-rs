@@ -28,6 +28,9 @@ mod capture;
 use capture::StopReason;
 #[path = "airspy_rx/output.rs"]
 mod output;
+#[cfg(all(test, target_os = "linux"))]
+#[path = "../../tests/support/signals.rs"]
+mod test_signals;
 #[path = "airspy_rx/writer.rs"]
 mod writer;
 
@@ -525,14 +528,13 @@ fn report_capture(
 }
 
 /// The handler only signals the owner. It must not block on diagnostics
-/// or run USB commands. The termination feature also covers TERM and HUP.
+/// or run USB commands.
 fn install_signal_handler() -> io::Result<()> {
     let owner = std::thread::current();
-    ctrlc::set_handler(move || {
+    airspy_tools::signals::on_stop_request(move || {
         DO_EXIT.store(true, Ordering::SeqCst);
         owner.unpark();
     })
-    .map_err(io::Error::other)
 }
 
 fn run<D: ReceiverSetup + capture::Radio>(
