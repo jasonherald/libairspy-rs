@@ -36,7 +36,7 @@ fn failed_probe(replies: Vec<Reply>) -> Error {
     assert_read(&calls[0], wire::GET_SAMPLERATES, 0, 4);
     if let Some(second) = calls.get(1) {
         if version_probe {
-            assert_read(second, wire::VERSION_STRING_READ, 0, 127);
+            assert_read(second, wire::VERSION_STRING_READ, 0, wire::VERSION_BYTES);
         } else {
             assert_read(second, wire::GET_SAMPLERATES, 2, 8);
         }
@@ -155,7 +155,7 @@ fn displayable_version_text_is_not_proof_of_a_legacy_release() {
         &transport.take_recorded()[0],
         wire::VERSION_STRING_READ,
         0,
-        127,
+        wire::VERSION_BYTES,
     );
     let err = failed_probe(vec![Err(TransferError::Stall), Ok(tag.to_vec())]);
     assert!(matches!(err, Error::Transfer(TransferError::Stall)));
@@ -216,9 +216,9 @@ fn rc3_indices_are_inferred_only_after_a_stalled_count_and_release_probe() {
         let calls = transport.take_recorded();
         assert_eq!(calls.len(), 4);
         assert_read(&calls[0], wire::GET_SAMPLERATES, 0, 4);
-        assert_read(&calls[1], wire::VERSION_STRING_READ, 0, 127);
+        assert_read(&calls[1], wire::VERSION_STRING_READ, 0, wire::VERSION_BYTES);
         assert_in_setter(&calls[2], wire::SET_PACKING, 0);
-        assert_read(&calls[3], wire::VERSION_STRING_READ, 0, 127);
+        assert_read(&calls[3], wire::VERSION_STRING_READ, 0, wire::VERSION_BYTES);
         device.set_sample_type(SampleType::Raw).expect("RAW");
         assert_eq!(device.samplerates(), [20_000_000, 5_000_000]);
         assert_selected(&transport, &device, 5_000_000, 1, 5_000_000);

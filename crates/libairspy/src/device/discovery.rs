@@ -256,7 +256,7 @@ mod tests {
     #[derive(Default)]
     struct MockCandidate {
         descriptor: Option<Vec<u8>>,
-        board_serial: Option<u64>,
+        board_reply: Option<Vec<u8>>,
         missing_rates: bool,
         busy: bool,
         reads: Cell<usize>,
@@ -268,9 +268,19 @@ mod tests {
         fn with_serial(serial: u64) -> Self {
             Self {
                 descriptor: Some(serial::usb_string(&format!("AIRSPY SN:{serial:016X}"))),
-                board_serial: Some(serial),
+                board_reply: Some(Self::identity_bytes(serial)),
                 ..Self::default()
             }
+        }
+
+        fn identity_bytes(serial: u64) -> Vec<u8> {
+            // Two part ID words and two unused serial words precede
+            // the high and low serial words on the wire.
+            let mut raw = vec![0; 16];
+            let bytes = serial.to_le_bytes();
+            raw.extend_from_slice(&bytes[4..]);
+            raw.extend_from_slice(&bytes[..4]);
+            raw
         }
     }
 
@@ -294,14 +304,8 @@ mod tests {
                     Ok(vec![1]),
                 ]
             };
-            if let Some(serial) = self.board_serial {
-                // Two part ID words and two unused serial words precede
-                // the high and low serial words on the wire.
-                let mut raw = vec![0; 16];
-                let bytes = serial.to_le_bytes();
-                raw.extend_from_slice(&bytes[4..]);
-                raw.extend_from_slice(&bytes[..4]);
-                reads.push(Ok(raw));
+            if let Some(raw) = &self.board_reply {
+                reads.push(Ok(raw.clone()));
             }
             self.transport.script_reads(reads);
             Ok(self.transport.clone())

@@ -213,6 +213,13 @@ version enables the fixed table. Check `device.samplerates_inferred()`
 to tell when the driver used it. The packing check also requires a
 complete version to recognize pre-rc6 firmware.
 
+`Device::version_string()` returns display text. A successful zero-byte
+read or a leading NUL gives an empty string. Neither enables legacy
+rates or packing assumptions. USB failures return `Error::Transfer`.
+`Device::board_id()` and `Device::partid_serialno()` require the full
+1-byte and 24-byte replies respectively. A short read returns
+`Error::TransferLengthMismatch` and cannot verify a radio's serial number.
+
 Before creating a capture file, call `device.prepare_rx()?` to confirm
 receiver shutdown and the wire format. It returns `true` for packed
 samples and `false` for unpacked. An unknown mode triggers a retry of
