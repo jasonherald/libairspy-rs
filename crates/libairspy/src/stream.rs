@@ -49,7 +49,7 @@ use crate::commands::{Command, ReceiverMode, SampleType};
 use crate::conversion::{Samples, Scratch, convert_block};
 use crate::device::Device;
 use crate::error::{Error, Result};
-use crate::transfer::{CTRL_TIMEOUT, NO_WINDEX, VENDOR_OUT_REQUEST_TYPE};
+use crate::transfer::{NO_WINDEX, vendor_out};
 use crate::transport::UsbTransport;
 
 #[cfg(any(feature = "smol", feature = "tokio"))]
@@ -558,21 +558,7 @@ impl WorkerSpawner for SystemThreads {
 /// `airspy_set_receiver_mode` sends the mode in wValue and no payload.
 /// Both the owning Device and the reader can end an RX session.
 fn set_receiver_mode(handle: &dyn UsbTransport, mode: ReceiverMode) -> Result<()> {
-    let n = handle.write_control(
-        VENDOR_OUT_REQUEST_TYPE,
-        Command::ReceiverMode as u8,
-        mode as u16,
-        NO_WINDEX,
-        &[],
-        CTRL_TIMEOUT,
-    )?;
-    if n != 0 {
-        return Err(Error::TransferLengthMismatch {
-            expected: 0,
-            actual: n,
-        });
-    }
-    Ok(())
+    vendor_out(handle, Command::ReceiverMode, mode as u16, NO_WINDEX, &[])
 }
 
 impl Device {
@@ -887,6 +873,7 @@ impl Device {
 mod tests {
     use super::test_support::wait_for_reader_exit;
     use super::*;
+    use crate::transport::mock::WriteCompletion::{Full, SyntheticLength};
     use std::sync::Arc;
     use std::sync::atomic::Ordering;
 
@@ -1465,7 +1452,7 @@ mod tests {
         transport.script_reads(vec![Ok(vec![0])]);
         device.set_packing(true).expect("enable packing");
         transport.take_recorded();
-        transport.script_writes(vec![Err(Fault), Ok(vec![])]);
+        transport.script_writes(vec![Err(Fault), Ok(Full)]);
         assert!(matches!(device.prepare_rx(), Err(Error::Transfer(Fault))));
         assert!(device.prepare_rx().expect("retry OFF"));
         let calls = transport.take_recorded();
@@ -1596,10 +1583,10 @@ mod tests {
         }
 
         for worker in ["airspy-consumer", "airspy-reader"] {
-            for rollback in [Ok(vec![]), Err(TransferError::Fault)] {
+            for rollback in [Ok(Full), Err(TransferError::Fault)] {
                 let failed = rollback.is_err();
                 let (transport, mut device) = mock_device();
-                transport.script_writes(vec![Ok(vec![]), Ok(vec![]), rollback]);
+                transport.script_writes(vec![Ok(Full), Ok(Full), rollback]);
                 // When reader creation fails, the consumer must have
                 // exited and released its callback before start returns.
                 let owner = Arc::new(());
@@ -1638,7 +1625,7 @@ mod tests {
         let mut device = transport.open_device();
         transport.take_recorded();
         transport.script_writes(vec![
-            Ok(vec![]),
+            Ok(Full),
             Err(TransferError::Fault),
             Err(TransferError::Disconnected),
         ]);
@@ -1662,7 +1649,11 @@ mod tests {
         let transport = Arc::new(MockTransport::default());
         let mut device = transport.open_device();
         transport.take_recorded();
-        transport.script_writes(vec![Ok(vec![]), Ok(vec![1]), Err(TransferError::Fault)]);
+        transport.script_writes(vec![
+            Ok(Full),
+            Ok(SyntheticLength(1)),
+            Err(TransferError::Fault),
+        ]);
         assert!(matches!(
             device.start_rx(|_| true),
             Err(Error::TransferLengthMismatch {
@@ -1687,10 +1678,10 @@ mod tests {
         let mut device = transport.open_device();
         transport.take_recorded();
         transport.script_writes(vec![
-            Ok(vec![]),
-            Ok(vec![]),
+            Ok(Full),
+            Ok(Full),
             Err(TransferError::Fault),
-            Ok(vec![]),
+            Ok(Full),
         ]);
         transport.script_bulk(vec![BulkRead::Fail(TransferError::Stall)]);
         device.start_rx(|_| true).expect("start");
@@ -1713,7 +1704,7 @@ mod tests {
         use crate::transport::mock::MockTransport;
         use nusb::transfer::TransferError;
         let transport = MockTransport::default();
-        transport.script_writes(vec![Err(TransferError::Fault), Ok(vec![])]);
+        transport.script_writes(vec![Err(TransferError::Fault), Ok(Full)]);
         let shared = StreamShared::new(make_queue());
         assert!(shared.stop_receiver(&transport).is_err());
         shared.stop_receiver(&transport).expect("retry");

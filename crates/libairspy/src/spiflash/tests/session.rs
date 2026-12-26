@@ -8,7 +8,7 @@ use nusb::transfer::TransferError;
 use super::idle_device;
 use crate::commands::SampleType;
 use crate::control::tests::mock_device;
-use crate::transport::mock::{BulkRead, MockTransport, wire};
+use crate::transport::mock::{BulkRead, MockTransport, WriteCompletion::Full, wire};
 use crate::{Device, Error, Result};
 
 const WAIT: Duration = Duration::from_secs(5);
@@ -265,10 +265,10 @@ fn failed_stop_blocks_mutations_even_after_join_until_off_succeeds() {
 
 #[test]
 fn failed_rx_enable_requires_successful_rollback_or_stop() {
-    for rollback in [Ok(vec![]), Err(TransferError::Stall)] {
+    for rollback in [Ok(Full), Err(TransferError::Stall)] {
         let failed = rollback.is_err();
         let (transport, mut device) = mock_device();
-        transport.script_writes(vec![Ok(vec![]), Err(TransferError::Fault), rollback]);
+        transport.script_writes(vec![Ok(Full), Err(TransferError::Fault), rollback]);
         assert!(matches!(
             device.start_rx(|_| true),
             Err(Error::Transfer(TransferError::Fault))

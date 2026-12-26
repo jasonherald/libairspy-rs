@@ -4,7 +4,7 @@ use std::sync::mpsc;
 
 use super::*;
 use crate::control::tests::mock_device;
-use crate::transport::mock::{BulkRead, MockTransport, wire};
+use crate::transport::mock::{BulkRead, MockTransport, WriteCompletion::Full, wire};
 use nusb::transfer::TransferError;
 
 use super::test_support::{WAIT, bounded};
@@ -105,7 +105,7 @@ fn failed_rollback_preserves_startup_error_and_blocks_flash_until_off() {
     bounded(|| {
         let (transport, mut device) = mock_device();
         transport.script_initial(vec![BulkRead::Fail(TransferError::Disconnected)]);
-        transport.script_writes(vec![Ok(vec![]), Ok(vec![]), Err(TransferError::Fault)]);
+        transport.script_writes(vec![Ok(Full), Ok(Full), Err(TransferError::Fault)]);
         assert!(matches!(
             device.start_rx(|_| true),
             Err(Error::Transfer(TransferError::Disconnected))

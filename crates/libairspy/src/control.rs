@@ -77,9 +77,7 @@ impl Device {
 }
 
 impl Device {
-    /// The OUT pattern shared by `set_freq` and the GPIO writes: send
-    /// the payload and require the exact transferred length (C's
-    /// `result != length` checks).
+    /// Send a device setter through the shared vendor OUT path.
     pub(crate) fn out_setter(
         &self,
         command: Command,
@@ -87,14 +85,7 @@ impl Device {
         index: u16,
         payload: &[u8],
     ) -> Result<()> {
-        let n = self.vendor_out(command, value, index, payload)?;
-        if n != payload.len() {
-            return Err(Error::TransferLengthMismatch {
-                expected: payload.len(),
-                actual: n,
-            });
-        }
-        Ok(())
+        crate::transfer::vendor_out(self.usb_handle(), command, value, index, payload)
     }
 
     /// The IN-with-status pattern most C setters share: a 1-byte read
@@ -244,7 +235,7 @@ pub(crate) mod tests {
     use std::sync::Arc;
 
     use crate::device::Device;
-    use crate::transport::mock::{MockTransport, wire};
+    use crate::transport::mock::{MockTransport, WriteCompletion::SyntheticLength, wire};
 
     /// A Device over a mock transport, with construction-time traffic
     /// (rate query and packing setup) already drained.
@@ -282,7 +273,7 @@ pub(crate) mod tests {
     #[test]
     fn set_freq_short_write_maps_to_length_mismatch() {
         let (transport, device) = mock_device();
-        transport.script_writes(vec![Ok(vec![0u8; 2])]); // 2 of 4 bytes
+        transport.script_writes(vec![Ok(SyntheticLength(2))]); // 2 of 4 bytes
         let err = device.set_freq(1).expect_err("short write");
         assert!(matches!(
             err,
