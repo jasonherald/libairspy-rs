@@ -19,13 +19,16 @@ for USB access.
 
 ```toml
 [dependencies]
-libairspy-rs = "0.4.4"
+libairspy-rs = "0.4.5"
 ```
 
 For an existing compatible 0.4.x requirement, run
-`cargo update -p libairspy-rs --precise 0.4.4` to update the lockfile.
+`cargo update -p libairspy-rs --precise 0.4.5` to update the lockfile.
 
 ### Updating from an earlier 0.4.x release
+
+0.4.5 changes only the CLI tools in the workspace. The driver is the
+same as in 0.4.4.
 
 In 0.4.4, [async startup and shutdown](#async-startup-and-shutdown)
 are available with either `tokio` or `smol`. Existing constructors keep
@@ -324,7 +327,7 @@ to the handle throughout programming and verification.
 
 The driver returns `Error::Busy` for overlapping flash requests or
 attempts to modify flash before the driver confirms RX shutdown.
-See [range validation and a chunked read example](https://docs.rs/libairspy-rs/0.4.4/libairspy_rs/spiflash/index.html).
+See [range validation and a chunked read example](https://docs.rs/libairspy-rs/0.4.5/libairspy_rs/spiflash/index.html).
 
 ## Differences from the C API
 
