@@ -26,8 +26,10 @@
 //! If the callback holds block 1, blocks 2–9 can wait in order. Block 10
 //! is the first discarded if the callback is still blocked. The next
 //! successful enqueue carries the accumulated loss in
-//! [`Transfer::dropped_samples`]. USB transfers and the bounded channels
-//! used by the iterator and async streams are separate from this ring.
+//! [`Transfer::dropped_samples`]. After shutdown, [`RxTermination::dropped_samples`]
+//! includes every such loss, even if that enqueue or delivery never happens.
+//! USB transfers and the bounded channels used by the iterator and async
+//! streams are separate from this ring.
 //!
 //! ## Windows scheduling
 //!
@@ -46,7 +48,7 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use crate::commands::{Command, ReceiverMode, SampleType};
-use crate::conversion::{Samples, Scratch, convert_block};
+use crate::conversion::{Samples, Scratch, convert_block, samples_per_block};
 use crate::device::Device;
 use crate::error::{Error, Result};
 use crate::transfer::{NO_WINDEX, vendor_out};
@@ -128,9 +130,10 @@ pub struct Transfer<'a> {
     /// contributes one block's sample count, in IQ pairs for IQ formats
     /// or ADC samples for real and RAW, even with packing enabled.
     ///
-    /// Sum this field across blocks. The pending buffer count saturates
-    /// at `u32::MAX`. Short USB reads, transfer errors and losses without
-    /// a subsequent delivery are outside this count.
+    /// This is a delta. The pending buffer count saturates at `u32::MAX`.
+    /// A loss with no subsequent delivery cannot appear here. For the
+    /// full run use [`RxTermination::dropped_samples`] after shutdown.
+    /// It already includes these deltas.
     pub dropped_samples: u64,
 }
 
@@ -155,10 +158,20 @@ struct QueueState {
     /// `device->dropped_buffers` — buffers discarded since the last
     /// successful queue insert.
     dropped: u32,
+    /// All overruns this run, including those already attached to blocks.
+    total_dropped_blocks: u64,
     /// Set by [`SampleQueue::shutdown`]; wakes and finishes waiters.
     shutdown: bool,
     #[cfg(test)]
     consumer_waited: bool,
+}
+
+impl QueueState {
+    /// Count once at discard, regardless of later enqueue or delivery.
+    fn record_drop(&mut self) {
+        self.dropped = self.dropped.saturating_add(1);
+        self.total_dropped_blocks = self.total_dropped_blocks.saturating_add(1);
+    }
 }
 
 impl SampleQueue {
@@ -170,6 +183,7 @@ impl SampleQueue {
                 filled: VecDeque::with_capacity(slots),
                 free: (0..pool).map(|_| vec![0u8; buffer_size]).collect(),
                 dropped: 0,
+                total_dropped_blocks: 0,
                 shutdown: false,
                 #[cfg(test)]
                 consumer_waited: false,
@@ -204,7 +218,7 @@ impl SampleQueue {
             Ok(mut s) => {
                 let buf = s.free.pop();
                 if buf.is_none() {
-                    s.dropped = s.dropped.saturating_add(1);
+                    s.record_drop();
                 }
                 buf
             }
@@ -238,7 +252,7 @@ impl SampleQueue {
     pub(crate) fn push_filled(&self, buf: Vec<u8>) {
         let Ok(mut s) = self.state.lock() else { return };
         if s.filled.len() >= self.capacity {
-            s.dropped = s.dropped.saturating_add(1);
+            s.record_drop();
             s.free.push(buf);
             drop(s);
             // The recycled buffer may unblock a waiting reader.
@@ -287,6 +301,16 @@ impl SampleQueue {
             drop(s);
             self.cv.notify_all();
         }
+    }
+
+    /// Called after joining both workers. Even after a panic, the
+    /// counter can be read without reusing any poisoned buffer state.
+    fn dropped_samples(&self, samples_per_block: u64) -> u64 {
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.total_dropped_blocks.saturating_mul(samples_per_block)
     }
 
     /// Wake all waiters and make further pops return `None`
@@ -495,6 +519,7 @@ fn run_reader(
 /// Worker-thread handles held by a streaming [`Device`].
 pub(crate) struct StreamWorkers {
     pub(crate) shared: Arc<StreamShared>,
+    samples_per_block: u64,
     reader: Option<JoinHandle<()>>,
     consumer: Option<JoinHandle<()>>,
 }
@@ -530,6 +555,10 @@ impl StreamWorkers {
                 result = Err(Error::StreamingThread);
             }
         }
+        // The reader can still finish a handoff after the stop reason
+        // becomes visible. Only publish the final count after joining.
+        let total = self.shared.queue.dropped_samples(self.samples_per_block);
+        self.shared.status.finish_loss_count(total);
         result
     }
 }
@@ -748,6 +777,7 @@ impl Device {
             .ok();
         let workers = StreamWorkers {
             shared,
+            samples_per_block: samples_per_block(sample_type, packing_enabled, buffer_size),
             reader,
             consumer: Some(consumer),
         };
@@ -800,7 +830,8 @@ impl Device {
     /// Call this successfully before the first flash write or erase on
     /// a new handle and again after RX, even after an automatic stop.
     /// A successful stop can follow a failed stream. Check
-    /// [`Device::rx_termination`] for the original cause.
+    /// [`Device::rx_termination`] for the original cause and the final
+    /// [driver loss total](RxTermination::dropped_samples).
     ///
     /// This waits for an in-progress callback. Release locks it needs
     /// first. From the callback, prefer returning `false`. A call here
@@ -2062,6 +2093,9 @@ mod tests {
 
 #[cfg(test)]
 mod adapters;
+
+#[cfg(test)]
+mod loss;
 
 #[cfg(test)]
 mod scheduling;

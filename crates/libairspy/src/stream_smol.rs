@@ -67,9 +67,9 @@ impl Device {
     /// Use [`Device::rx_stream_async`] for asynchronous startup and shutdown.
     ///
     /// Enable the `smol` feature and add `futures-core = "0.3"` to import
-    /// the `Stream` trait. This example totals reported losses over four
-    /// blocks on a configured radio. A disconnect can leave the loss
-    /// count at zero, so check the final report after dropping the stream.
+    /// the `Stream` trait. This example reads four blocks on a configured
+    /// radio, then checks the entire run for overruns, including losses
+    /// after the last delivery. A disconnect can still leave this count at zero.
     /// Startup and drop can block the calling thread.
     ///
     /// ```no_run
@@ -80,14 +80,12 @@ impl Device {
     /// async fn reported_loss(device: &mut Device) -> Result<u64, Box<dyn std::error::Error>> {
     ///     const BLOCKS: usize = 4;
     ///     let mut blocks = device.rx_stream_smol()?;
-    ///     let mut lost = 0;
     ///     let mut received = 0;
     ///     while received < BLOCKS {
-    ///         let Some(block) = poll_fn(|cx| Pin::new(&mut blocks).poll_next(cx)).await else {
+    ///         let Some(_) = poll_fn(|cx| Pin::new(&mut blocks).poll_next(cx)).await else {
     ///             break;
     ///         };
     ///         received += 1;
-    ///         lost += block.dropped_samples;
     ///     }
     ///     drop(blocks);
     ///     let end = device.rx_termination().ok_or("missing RX report")?;
@@ -99,7 +97,7 @@ impl Device {
     ///     {
     ///         return Err(format!("RX failed after {received} of {BLOCKS} blocks: {end:?}").into());
     ///     }
-    ///     Ok(lost)
+    ///     end.dropped_samples.ok_or_else(|| "RX workers still running".into())
     /// }
     /// ```
     pub fn rx_stream_smol(&mut self) -> Result<SmolTransferStream<'_>> {

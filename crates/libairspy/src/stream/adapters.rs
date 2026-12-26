@@ -3,7 +3,7 @@
 use std::sync::atomic::Ordering;
 use std::sync::mpsc;
 
-use super::test_support::{WAIT, bounded};
+use super::test_support::{UNPACKED_ADC_SAMPLES, WAIT, bounded};
 use super::{BUFFER_SIZE, Device, RAW_BUFFER_COUNT, RxStopReason, SampleType, TRANSFER_COUNT};
 use crate::TransferError;
 use crate::control::tests::mock_device;
@@ -174,6 +174,11 @@ fn check_backpressure(open: Open) {
         assert!(blocks.next().is_none());
         drop(blocks);
         check_cleanup(&device, DISCONNECT);
+        let end = device.rx_termination().expect("joined");
+        assert_eq!(
+            end.dropped_samples,
+            Some(LOST as u64 * UNPACKED_ADC_SAMPLES)
+        );
         restart(open, &mut device, &usb);
     });
 }
