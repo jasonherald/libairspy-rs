@@ -61,16 +61,22 @@ the blocking, callback, Tokio and smol examples for this checkout.
 
 ```toml
 [dependencies]
-libairspy-rs = "0.4.4"
+libairspy-rs = "0.4.5"
 ```
 
 For an existing compatible 0.4.x requirement, run
-`cargo update -p libairspy-rs --precise 0.4.4` to update the lockfile.
+`cargo update -p libairspy-rs --precise 0.4.5` to update the lockfile.
 
-**Upgrading to 0.4.4** — After shutdown, check the total dropped samples
+**Upgrading to 0.4.5** — The driver is unchanged from 0.4.4. This
+release fixes the CLI tools. Check the
+[0.4.5 release notes](CHANGELOG.md#045---2026-12-26) if your scripts
+run `airspy_rx` under `nohup`, replace existing recordings or run the
+flash tools in the background.
+
+**Upgrading from 0.4.3** — After shutdown, check the total dropped samples
 in the [RX termination report](crates/libairspy/README.md#why-rx-ended).
-The `airspy_rx` tool now exits with status 1 for reported sample loss,
-even when it finishes writing the recording. See the
+Since 0.4.4 the `airspy_rx` tool exits with status 1 for reported sample
+loss, even when it finishes writing the recording. See the
 [0.4.4 release notes](CHANGELOG.md#044---2026-12-26) for other changes
 that affect capture scripts.
 

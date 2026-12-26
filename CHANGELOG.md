@@ -9,6 +9,15 @@ by crates.io publishes of `libairspy-rs`.
 
 ## [Unreleased]
 
+## [0.4.5] - 2026-12-26
+
+This release fixes the CLI tools. The driver's code is the same as in
+0.4.4, so an application that depends on `libairspy-rs` does not need
+to update. The minimum Rust version remains 1.95. Only the driver is
+published to crates.io. The eight CLI tools ship in the tagged
+workspace. Scripts that run `airspy_rx` should check the changes to
+stop signals, to replacing a recording and to closing one below.
+
 ### Replacing a recording
 
 - `airspy_rx -r` no longer loses samples when it replaces a large
@@ -37,6 +46,11 @@ by crates.io publishes of `libairspy-rs`.
   the wait with status 1, so a filesystem that never answers cannot
   hold the tool. Pipes, FIFOs, devices and stdout keep the one-second
   limit ([#239](https://github.com/jasonherald/libairspy-rs/issues/239)).
+- Not fixed yet: an error that the filesystem reports only as the
+  recording closes goes unnoticed, and the tool returns status 0.
+  Through 0.4.4 a close that took longer than one second returned
+  status 1 for the timeout, whatever its result
+  ([#254](https://github.com/jasonherald/libairspy-rs/issues/254)).
 
 ### Inherited signal settings
 
