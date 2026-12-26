@@ -23,6 +23,31 @@ by crates.io publishes of `libairspy-rs`.
   a stop request that arrives before the first samples
   ([#232](https://github.com/jasonherald/libairspy-rs/issues/232)).
 
+### Inherited signal settings
+
+- `nohup airspy_rx` now keeps recording after its terminal closes. The
+  tool leaves a SIGHUP that it inherited as ignored alone. It used to
+  install its own handler, so a hangup ended the capture with
+  `User cancel` and status 0. SIGINT and SIGTERM still stop a capture
+  in every case, as in the C tool
+  ([#233](https://github.com/jasonherald/libairspy-rs/issues/233)).
+- `airspy_spiflash -w` and `airspy_calibrate -w` now run under `nohup`,
+  as a background job of a script and behind a wrapper's `trap ''`.
+  They used to refuse whenever SIGINT, SIGTERM or SIGHUP was already
+  ignored, and blamed a handler that did not exist
+  ([#234](https://github.com/jasonherald/libairspy-rs/issues/234)).
+- On Unix, both writers now ignore SIGQUIT (Ctrl+\\) and SIGTSTP
+  (Ctrl+Z) as well, from just before the erase until exit. They set
+  the five signals to ignored instead of installing a handler, so a
+  signal can no longer interrupt a system call during the write.
+
+### Signal handling dependencies
+
+- On Unix the tools now register signals one at a time through
+  `signal-hook`. `ctrlc` can only replace SIGINT, SIGTERM and SIGHUP
+  together, and remains for Windows. The tools crate gains two one-line
+  `unsafe` calls, a `sigaction` query and `signal(…, SIG_IGN)`.
+
 ## [0.4.4] - 2026-12-26
 
 For a compatible 0.4.x requirement, run

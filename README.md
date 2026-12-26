@@ -48,8 +48,10 @@ all-MIT upstream revision, hence `AND MIT`), airspy-tools are GPL. See
   delivery works without an async runtime. The `tokio` and `smol` feature
   flags add `Stream` adapters (same pattern as [`librtlsdr-rs`]).
 - **No `unsafe` in the library.** `unsafe_code = "deny"`
-  workspace-wide; the tools crate carries a single documented
-  exception (`signal(SIGPIPE, SIG_DFL)` for C-parity pipe behavior).
+  workspace-wide; the tools crate carries three documented exceptions.
+  Each is one libc call on a signal disposition: `signal(SIGPIPE,
+  SIG_DFL)` for C-parity pipe behavior, a `sigaction` query for an
+  inherited ignore, and `signal(…, SIG_IGN)` to protect a flash write.
 
 ## Using the driver
 
@@ -245,6 +247,24 @@ This includes a failed receiver or bias OFF request even if a retry
 succeeds. The driver’s first recorded stop reason takes precedence
 when a disconnect, the last block and a signal coincide. Only a
 successful capture ends with `done`.
+
+### Signals that stop a capture
+
+On Unix, Ctrl-C (SIGINT), `kill` (SIGTERM) and a terminal hangup
+(SIGHUP) each stop RX, switch bias power off and finalize the output.
+The C tool handles SIGINT and SIGTERM, but a hangup kills it.
+
+`nohup airspy_rx …` keeps recording after its terminal closes. `nohup`
+starts a command with SIGHUP ignored, and the tool leaves an ignored
+SIGHUP alone. Stop such a capture with `kill` or let `-n` end it.
+Through 0.4.4 the tool replaced the ignored SIGHUP with its own
+handler, so a hangup ended the capture with `User cancel` and status 0
+([#233](https://github.com/jasonherald/libairspy-rs/issues/233)).
+
+SIGINT and SIGTERM stop a capture even where the tool inherited them as
+ignored, as in the C tool. A script's shell ignores SIGINT for each
+background job (`airspy_rx … &`). Ctrl-C ends the script, and the
+capture must not carry on recording without it.
 
 ### When the output stops draining
 
@@ -663,12 +683,18 @@ Both tools print and flush the plan before erasing. If that output
 fails, the tool stops without erasing. The normal interrupt behavior
 applies during these checks.
 
-Immediately before erase, the tool installs an interrupt handler. If
+Immediately before erase, the tool stops reacting to interrupts. If
 that fails, the write stops before erase. From this point through exit,
 Ctrl+C and a closed output pipe do not cancel programming or verification.
-On Unix this protection covers SIGINT, SIGTERM and SIGHUP. No further
-progress output is needed. Check the writer's own exit status, especially
-in a pipeline. Zero means the programmed bytes matched.
+On Unix the tool ignores SIGINT, SIGTERM, SIGHUP, SIGQUIT (Ctrl+\\) and
+SIGTSTP (Ctrl+Z). No further progress output is needed. Check the
+writer's own exit status, especially in a pipeline. Zero means the
+programmed bytes matched.
+
+A signal that the tool inherited as ignored stays ignored. Both writers
+therefore run under `nohup`, as a background job of a script and behind
+a wrapper's `trap ''`. Through 0.4.4 they refused to start there
+([#234](https://github.com/jasonherald/libairspy-rs/issues/234)).
 
 Keep the radio powered and connected until the tool exits. A forced
 kill, shutdown, loss of power or USB disconnect can still interrupt the

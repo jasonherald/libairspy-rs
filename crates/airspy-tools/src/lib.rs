@@ -14,8 +14,12 @@ pub mod output;
 pub mod reg_cli;
 pub mod rx;
 pub mod rx_cli;
+pub mod signals;
 #[cfg(test)]
 mod test_io;
+#[cfg(all(test, target_os = "linux"))]
+#[path = "../tests/support/signals.rs"]
+mod test_signals;
 pub mod wav;
 
 /// Open a receiver for an ordinary CLI command, using the first available

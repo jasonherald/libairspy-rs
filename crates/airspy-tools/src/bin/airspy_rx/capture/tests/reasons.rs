@@ -1,8 +1,7 @@
-//! Isolate real SIGTERM handling and assert the command's exit status
+//! Isolate real signal handling and assert the command's exit status
 //! and stderr together. None of the child processes opens a USB device.
 
 use std::io;
-use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -12,18 +11,20 @@ use libairspy_rs::{Error, RxRetryCause, RxStopReason, TransferError};
 use super::super::{record_prepared, setup_capture};
 use super::{
     FIXTURE_RATE_HZ, FakeRadio, SETTLED_IQ, Script, Step, capture_config, command, interrupt,
-    record,
+    record, stop_with,
 };
+use crate::test_signals::{rerun, signal_bits, signal_set};
 use crate::{DO_EXIT, Destination, install_signal_handler, lock_shared};
 use Step::{Data, Flush, Handler, Off, Stop, Stream, Tune};
+use rustix::process::{Signal, getpid, kill_process};
 
 const CHILD: &str = "AIRSPY_RX_REASON_TEST_CHILD";
 const DISCONNECT: RxStopReason = RxStopReason::Transfer(TransferError::Disconnected);
 
-fn signalled() -> i32 {
+fn signalled(signal: fn()) -> i32 {
     let script = Script::default();
     let mut radio = FakeRadio::new(&script);
-    radio.after_delivery = Some(interrupt);
+    radio.after_delivery = Some(signal);
     let status = record(
         radio,
         &capture_config(&["-b", "1"]),
@@ -32,6 +33,30 @@ fn signalled() -> i32 {
         install_signal_handler,
         &&DO_EXIT,
     );
+    assert!(script.steps().ends_with(&[Data, Off, Stop, Flush]));
+    status
+}
+
+/// The terminal of a `nohup airspy_rx` goes away while it records.
+fn hangup_under_nohup() -> i32 {
+    let hangup = signal_bits(&[libc::SIGHUP]);
+    assert_eq!(signal_set("SigIgn") & hangup, hangup, "run under nohup");
+    let script = Script::default();
+    let mut radio = FakeRadio::new(&script);
+    radio.after_delivery = Some(|| kill_process(getpid(), Signal::HUP).expect("SIGHUP"));
+    let status = record(
+        radio,
+        &capture_config(&["-n", "1", "-b", "1"]),
+        FIXTURE_RATE_HZ,
+        |_| Ok(Destination::stream(script.clone())),
+        install_signal_handler,
+        &&DO_EXIT,
+    );
+    // The capture's own handlers left the inherited disposition alone.
+    assert_eq!(signal_set("SigIgn") & hangup, hangup);
+    let stops = signal_bits(&[libc::SIGINT, libc::SIGTERM]);
+    assert_eq!(signal_set("SigCgt") & (stops | hangup), stops);
+    assert!(!DO_EXIT.load(Ordering::SeqCst), "SIGHUP requested a stop");
     assert!(script.steps().ends_with(&[Data, Off, Stop, Flush]));
     status
 }
@@ -101,7 +126,10 @@ fn run(case: &str) -> i32 {
         "write" => &[Data],
         "flush" => &[Flush],
         "wav" => return wav_limit(),
-        "signal" => return signalled(),
+        "sigterm" => return signalled(interrupt),
+        "sigint" => return signalled(|| stop_with(Signal::INT)),
+        "sighup" => return signalled(|| stop_with(Signal::HUP)),
+        "nohup" => return hangup_under_nohup(),
         _ => return receiver_failure(case),
     };
     command::command(&Script {
@@ -111,7 +139,12 @@ fn run(case: &str) -> i32 {
 }
 
 fn check(case: &str, status: i32, messages: &[&str]) {
-    let result = Command::new("/proc/self/exe")
+    check_inheriting("", case, status, messages);
+}
+
+/// Run `case` in a child that inherits the `ignored` signals as ignored.
+fn check_inheriting(ignored: &str, case: &str, status: i32, messages: &[&str]) {
+    let result = rerun(ignored)
         .args([
             "--exact",
             "capture::tests::reasons::capture_exit_status_and_messages",
@@ -130,7 +163,7 @@ fn check(case: &str, status: i32, messages: &[&str]) {
     }
     assert_eq!(
         log.contains("User cancel"),
-        case == "signal",
+        matches!(case, "sigterm" | "sigint" | "sighup"),
         "{case}: {log}"
     );
     assert_eq!(
@@ -142,7 +175,7 @@ fn check(case: &str, status: i32, messages: &[&str]) {
         log.contains("Sample count reached"),
         matches!(
             case,
-            "count" | "off" | "stop" | "automatic-off" | "drain" | "worker"
+            "count" | "nohup" | "off" | "stop" | "automatic-off" | "drain" | "worker"
         ),
         "{case}: {log}"
     );
@@ -170,7 +203,20 @@ fn capture_exit_status_and_messages() {
         0,
         &["WAV size limit reached", "Total time: 0.2500 s"],
     );
-    check("signal", 0, &["User cancel, exiting..."]);
+    for case in ["sigterm", "sigint"] {
+        check(case, 0, &["User cancel, exiting..."]);
+    }
+    // A child cannot get a default SIGHUP back if this test run itself
+    // started under nohup(1), which starts a command with SIGHUP ignored.
+    let hangup = signal_bits(&[libc::SIGHUP]);
+    if signal_set("SigIgn") & hangup == 0 {
+        check("sighup", 0, &["User cancel, exiting..."]);
+    }
+    check_inheriting("HUP", "nohup", 0, &["Sample count reached"]);
+    // A script's shell ignores SIGINT and SIGQUIT for each background
+    // job. Ctrl-C and kill must still end the capture, as in the C tool.
+    check_inheriting("INT QUIT", "sigint", 0, &["User cancel, exiting..."]);
+    check_inheriting("TERM", "sigterm", 0, &["User cancel, exiting..."]);
     check(
         "handler",
         1,

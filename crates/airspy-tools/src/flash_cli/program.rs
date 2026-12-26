@@ -61,17 +61,12 @@ impl Flash for Device {
     }
 }
 
-/// Install only after the plan has been flushed. Both CLI writers share
-/// a process-wide handler. A pre-existing handler is not ours to replace.
-/// The ctrlc termination feature also covers SIGTERM and SIGHUP on Unix.
+/// Call only after the plan has been flushed. From here until the
+/// process exits, the signals that could interrupt the update are
+/// ignored. Both CLI writers share these process-wide dispositions.
 pub(super) fn protect_write() -> Result<(), String> {
-    static PROTECTION: std::sync::OnceLock<Result<(), String>> = std::sync::OnceLock::new();
-    PROTECTION
-        .get_or_init(|| {
-            ctrlc::try_set_handler(|| {})
-                .map_err(|e| format!("cannot protect flash update from interruption: {e}"))
-        })
-        .clone()
+    crate::signals::ignore_interruptions()
+        .map_err(|e| format!("cannot protect flash update from interruption: {e}"))
 }
 
 /// Confirm receiver OFF on the verified handle before either erase.
