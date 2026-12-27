@@ -82,27 +82,29 @@ const ROWS: [(Error, CError, &str); 14] = [
 /// Every variant once. `Usb` is present where nusb can produce a real
 /// error without a USB device.
 pub(super) fn samples() -> Vec<Sample> {
-    let mut samples: Vec<Sample> = ROWS
+    let samples = ROWS
         .into_iter()
         .map(|(error, (constant, code), message)| Sample {
             error,
             constant,
             code,
             message: message.to_owned(),
-        })
-        .collect();
-    #[cfg(target_os = "linux")]
-    {
-        let usb = usb_error();
-        let (constant, code) = LIBUSB;
-        samples.push(Sample {
-            message: usb.to_string(),
-            error: Error::Usb(usb),
-            constant,
-            code,
         });
+    #[cfg(target_os = "linux")]
+    let samples = samples.chain([usb_sample()]);
+    samples.collect()
+}
+
+#[cfg(target_os = "linux")]
+fn usb_sample() -> Sample {
+    let usb = usb_error();
+    let (constant, code) = LIBUSB;
+    Sample {
+        message: usb.to_string(),
+        error: Error::Usb(usb),
+        constant,
+        code,
     }
-    samples
 }
 
 /// A real `nusb::Error`. Its constructors are private, so let nusb fail

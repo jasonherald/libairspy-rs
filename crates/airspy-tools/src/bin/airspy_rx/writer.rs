@@ -11,14 +11,15 @@ use airspy_tools::wav::wav_header_placeholder;
 use super::{Destination, WavParams, rewrite_wav_header};
 
 /// Allow a full reporting interval for one block, and for the final
-/// flush and close of a pipe, FIFO, terminal or device, named or on
-/// stdout. Even a final, buffered write to a connected pipe can stall.
-/// `airspy_rx.c` has no limit, so a reader that stops draining holds it
-/// for good. A regular file is closed under [`wait_for_file`] instead.
+/// flush and close of a pipe, FIFO, terminal or character device, named
+/// or on stdout. Even a final, buffered write to a connected pipe can
+/// stall. `airspy_rx.c` has no limit, so a reader that stops draining
+/// holds it for good. A regular file or a block device is closed under
+/// [`wait_for_file`] instead.
 const OUTPUT_TIMEOUT: Duration = Duration::from_secs(1);
 
-/// How often a regular file that is slow to close checks for a stop
-/// request.
+/// How often a regular file or a block device that is slow to close
+/// checks for a stop request.
 const STOP_POLL: Duration = Duration::from_millis(100);
 
 /// The producer waits for each reply before sending the next block.
@@ -35,8 +36,9 @@ pub(super) struct Writer {
     closed: Receiver<Completion>,
     pub(super) buffer: Vec<u8>,
     start: Start,
-    /// Closing waits on a filesystem, and on no reader.
-    regular_file: bool,
+    /// Closing waits on a filesystem or a block device, and on no
+    /// reader.
+    storage: bool,
 }
 
 /// Only a regular file has work left once samples flow.
@@ -141,6 +143,12 @@ fn wait<T>(reply: &Receiver<T>) -> io::Result<T> {
 /// filesystem sends its cached data then. A close also queues behind the
 /// truncation of a large recording.
 ///
+/// A block device is waited for in the same way. Writes to it go to
+/// the page cache, and the sync in [`finish`] waits until the device
+/// has them. Without it Linux writes that cache out when the last
+/// handle on the device closes (`blkdev_put_whole` in `block/bdev.c`),
+/// which a slow device does not finish within [`OUTPUT_TIMEOUT`].
+///
 /// A regular file on stdout is closed here as a duplicate of fd 1. Linux
 /// asks the filesystem to flush on every `close` of a descriptor
 /// (`filp_close` in `fs/open.c`), and NFS, SMB and FUSE send their
@@ -193,9 +201,9 @@ impl Writer {
         } else {
             Start::Done
         };
-        let regular_file = matches!(
+        let storage = matches!(
             destination,
-            Destination::Redirected(_) | Destination::File(_) | Destination::Wav(_)
+            Destination::Storage(_) | Destination::File(_) | Destination::Wav(_)
         );
         spawn(Worker {
             destination,
@@ -210,7 +218,7 @@ impl Writer {
             closed,
             buffer,
             start,
-            regular_file,
+            storage,
         })
     }
 
@@ -262,9 +270,9 @@ impl Writer {
     }
 
     /// Flush and close the destination, as [`finish`] describes. A
-    /// regular file is waited for as [`wait_for_file`] describes. Without
-    /// `stop` nobody can end that wait, so the file gets the limit of a
-    /// stream.
+    /// regular file or a block device is waited for as [`wait_for_file`]
+    /// describes. Without `stop` nobody can end that wait, so it gets
+    /// the limit of a stream.
     pub(super) fn finish(
         self,
         params: WavParams,
@@ -274,7 +282,7 @@ impl Writer {
     ) -> io::Result<Completion> {
         self.send(Request::Finish(params, rate))?;
         let completion = match stop {
-            Some(stop) if self.regular_file => wait_for_file(&self.closed, announce, stop)?,
+            Some(stop) if self.storage => wait_for_file(&self.closed, announce, stop)?,
             _ => wait(&self.closed)?,
         };
         // RX can end before the callback picks up a failed file start.
@@ -300,13 +308,13 @@ fn write_placeholder(destination: &mut Destination) -> io::Result<()> {
 
 /// Flush what is buffered, finish a WAV header, and close.
 ///
-/// A regular file is synced before it is dropped. Dropping a `File`
-/// closes it and discards the result, and a filesystem may say only
-/// then that it could not store an earlier write. NFS sends its cached
-/// data when a file is closed, and a quota can run out there. The
-/// standard library names `sync_all` for an error that must be seen.
-/// `File` has no close that returns one, and closing its descriptor by
-/// hand is `unsafe`.
+/// A regular file or a block device is synced before it is dropped.
+/// Dropping a `File` closes it and discards the result, and a
+/// filesystem may say only then that it could not store an earlier
+/// write. NFS sends its cached data when a file is closed, and a quota
+/// can run out there. The standard library names `sync_all` for an
+/// error that must be seen. `File` has no close that returns one, and
+/// closing its descriptor by hand is `unsafe`.
 ///
 /// The cost: a sync returns once the recording is on storage, where a
 /// close leaves that to the kernel. The tool waits for it as it waits
@@ -325,13 +333,13 @@ fn finish(mut destination: Destination, params: WavParams, rate: u32) -> Complet
     let mut header = None;
     let sync = match destination {
         // Not synced. `fsync` has nothing to do for a pipe, a FIFO or a
-        // terminal and answers `EINVAL`, and a device named with `-r`
-        // keeps the second that a stream has to close.
+        // terminal and answers `EINVAL`, and a character device keeps
+        // the second that a stream has to close.
         Destination::Stream(stream) => {
             drop(stream);
             None
         }
-        Destination::Redirected(mut file) => file.sync().err(),
+        Destination::Storage(mut file) => file.sync().err(),
         Destination::File(mut file) => file.sync().err(),
         Destination::Wav(buffer) => {
             // Never retry pending sample bytes over the header on drop.
@@ -440,7 +448,7 @@ mod tests {
     #[test]
     fn a_regular_file_is_synced_after_the_last_write_and_before_it_closes() {
         let journal = Arc::new(Mutex::new(Vec::new()));
-        let completion = finished(Destination::redirected(Journal(Arc::clone(&journal))));
+        let completion = finished(Destination::storage(Journal(Arc::clone(&journal))));
         assert!(completion.sync.is_none());
         assert_eq!(
             *journal.lock().expect("journal"),
@@ -450,7 +458,7 @@ mod tests {
 
     #[test]
     fn a_sync_error_reaches_the_completion_with_every_write_accepted() {
-        let completion = finished(Destination::redirected(Unstored));
+        let completion = finished(Destination::storage(Unstored));
         assert!(completion.flush.is_none());
         assert!(completion.header.is_none());
         let refused = completion.sync.expect("sync error");
@@ -523,7 +531,7 @@ mod tests {
 
     #[test]
     fn a_regular_file_on_stdout_is_waited_for_like_a_named_recording() {
-        let redirected = Destination::redirected(io::sink());
+        let redirected = Destination::storage(io::sink());
         waits_until_a_stop_request_follows_the_notice(parked(redirected));
     }
 

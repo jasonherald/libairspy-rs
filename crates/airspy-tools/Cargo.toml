@@ -12,10 +12,10 @@ publish = false
 libairspy-rs.workspace = true
 clap.workspace = true
 jiff.workspace = true
-libc.workspace = true
 tempfile.workspace = true
 
 [target.'cfg(unix)'.dependencies]
+libc.workspace = true
 rustix.workspace = true
 signal-hook.workspace = true
 

@@ -255,7 +255,7 @@ fn a_wav_file_that_is_slow_to_close_still_succeeds() {
 
 #[test]
 fn a_regular_file_on_stdout_that_is_slow_to_close_still_succeeds() {
-    close_after_the_notice(&["-n", "0"], Destination::redirected);
+    close_after_the_notice(&["-n", "0"], Destination::storage);
 }
 
 #[test]
@@ -265,7 +265,7 @@ fn a_stop_request_after_the_notice_ends_the_wait_for_a_file() {
 
 #[test]
 fn a_stop_request_after_the_notice_ends_the_wait_for_a_file_on_stdout() {
-    stop_after_the_notice(Destination::redirected);
+    stop_after_the_notice(Destination::storage);
 }
 
 fn stop_after_the_notice(open: impl FnOnce(SlowClose) -> Destination) {

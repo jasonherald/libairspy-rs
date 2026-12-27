@@ -222,6 +222,10 @@ jobs:
     name: Cross-platform build (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
+    env:
+      # Strict Clippy runs on Linux only. Fail on a warning that only
+      # macOS or Windows produces, from rustc or from Cargo's own lints.
+      CARGO_BUILD_WARNINGS: deny
     strategy:
       fail-fast: false
       matrix:

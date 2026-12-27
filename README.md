@@ -305,9 +305,9 @@ file has no timeout of its own, because nothing is recorded until it
 finishes.
 
 Finalization flushes buffered data and closes the output. A pipe, a
-FIFO, a terminal and a device get **one second** for it, whether the
-tool opened them by name or writes to them as stdout. A reader that
-stopped draining could otherwise hold the tool forever.
+FIFO, a terminal and a character device get **one second** for it,
+whether the tool opened them by name or writes to them as stdout. A
+reader that stopped draining could otherwise hold the tool forever.
 
 A named recording or an automatic WAV file gets as long as its
 filesystem needs. Closing one can take seconds with every sample
@@ -329,8 +329,19 @@ written could end with `output stalled for one second` and status 1
 On Windows stdout keeps the one-second limit, whatever it is
 connected to.
 
+A block device is finished like a file too, whether `-r` names it or
+the shell redirected stdout to it. Nothing drains it either. Linux
+keeps what a program writes to a block device in memory and writes it
+to the device when the last open handle on it closes. On a slow
+device that can take longer than a second with every sample written.
+Through 0.4.6 a block device named with `-r` had the one-second
+limit, so such a capture could end with `output stalled for one
+second` and status 1
+([#272](https://github.com/jasonherald/libairspy-rs/issues/272)).
+
 After one second the tool prints `Still waiting for FILE to close`,
-or `Still waiting for stdout to close` for a file on stdout.
+or `Still waiting for stdout to close` for a file or a block device
+on stdout.
 From then on Ctrl-C, or another
 [signal that stops a capture](#signals-that-stop-a-capture), ends the
 wait and the tool returns status 1. A request before that message
@@ -392,14 +403,22 @@ take much longer than a close. The tool waits for it as described under
 after one second it prints `Still waiting for FILE to close`, and
 Ctrl-C then ends the wait with status 1.
 
+A block device is synced in the same way, by name or as stdout. The
+kernel then writes what it still holds to the device and asks the
+device to empty its own cache. If either fails, the tool prints
+`Failed to sync file: FILE: …` and returns status 1. Through 0.4.6 it
+closed the device without asking, and a capture whose samples the
+device had refused ended with `done` and status 0.
+
 This reports errors. It promises nothing about a power loss. The tool
 does not sync the directory that holds a new recording, so whether the
 file's name is on storage by then is up to the filesystem. An error
 that a filesystem keeps for the close itself, with nothing left to
 write, is still not seen.
 
-A pipe, a FIFO, a terminal or a device is not synced, by name or as
-stdout. Status 0 says there that every sample was written to it. On
+A pipe, a FIFO, a terminal or a character device is not synced, by
+name or as stdout. Status 0 says there that every sample was written
+to it. On
 Windows that includes stdout redirected to a file. Elsewhere the tool
 examines stdout before the receiver starts. If that fails, it cannot
 tell a file from a pipe, prints `Failed to open file: -: …` and
@@ -578,6 +597,17 @@ cargo test -p libairspy-rs --test device --release -- --ignored --test-threads=1
 cargo test -p airspy-tools --bin airspy_rx --release -- --ignored --test-threads=1
 # R2 with steady received power at 100 and 900 MHz at least 12 dB apart
 cargo test -p airspy-tools --test rx_settling --release -- --ignored --test-threads=1
+```
+
+One capture test writes to a block device. It runs only when
+`AIRSPY_RX_TEST_BLOCK_DEVICE` names one, and it overwrites the start
+of that device. Use a scratch device, for example a loop device over
+a scratch file. The file needs a size before the loop device is
+attached. One megabyte is enough.
+
+```sh
+AIRSPY_RX_TEST_BLOCK_DEVICE=/dev/loopN cargo test -p airspy-tools --bin airspy_rx -- \
+  --exact capture::tests::named::a_named_block_device_takes_a_capture_and_stays_a_device
 ```
 
 The `samplerate_table_is_populated` test requires firmware-reported

@@ -35,11 +35,11 @@ by crates.io publishes of `libairspy-rs`.
   recording may be incomplete` and status 1. After one second the tool
   prints `Still waiting for stdout to close`. From then on a stop
   request ends the wait with status 1. A pipe, a FIFO, a terminal or a
-  device on stdout keeps the one-second limit. So does stdout on
-  Windows, where the tool does not tell a file from a pipe. `--help`
-  names both cases. The failure and the fix were reproduced on a FUSE
-  mount whose flush takes three seconds, and on the radio with a delay
-  injected into `close`. NFS and SMB were not tried
+  character device on stdout keeps the one-second limit. So does
+  stdout on Windows, where the tool does not tell a file from a pipe.
+  `--help` names both cases. The failure and the fix were reproduced
+  on a FUSE mount whose flush takes three seconds, and on the radio
+  with a delay injected into `close`. NFS and SMB were not tried
   ([#252](https://github.com/jasonherald/libairspy-rs/issues/252)).
 
 ### Recordings that the filesystem did not store
@@ -56,13 +56,34 @@ by crates.io publishes of `libairspy-rs`.
   takes longer than a close. The tool waits for it as for the close,
   with the `Still waiting for FILE to close` notice after one second.
   On macOS a volume without `F_FULLFSYNC` gets `fsync`. A pipe, a
-  FIFO, a terminal or a device is not synced, and neither is the
-  directory that holds a new recording. The unreported error and the
-  fix were reproduced on a FUSE mount that accepts every write and
+  FIFO, a terminal or a character device is not synced, and neither is
+  the directory that holds a new recording. The unreported error and
+  the fix were reproduced on a FUSE mount that accepts every write and
   then answers the sync and the close with `EDQUOT`. NFS was not
   tried. `-r -` now fails before the receiver starts when stdout
   cannot be examined, because the tool could not tell a file from a
   pipe ([#254](https://github.com/jasonherald/libairspy-rs/issues/254)).
+
+### Recordings written straight to a block device
+
+- `airspy_rx` now finishes a block device like a file, whether `-r`
+  names it or the shell redirected stdout to it. It syncs the device
+  before closing it, waits for that as long as the device needs, and
+  prints `Still waiting for FILE to close` after one second. A block
+  device used to count as a stream. Linux keeps what is written to a
+  block device in memory and writes it out when the last handle on it
+  closes. So a capture to a slow device named with `-r` could end with
+  `output stalled for one second, recording may be incomplete` and
+  status 1 with every sample written. And when the device refused the
+  samples, nothing reported it: the capture ended with `done` and
+  status 0, by name and as stdout. Now the tool prints `Failed to sync
+  file: FILE: …` and `Capture output failed` and returns status 1. A
+  character device keeps the one-second limit and is not synced.
+  `--help` names both. The stall, the unreported error and the fix
+  were reproduced in a Linux guest under QEMU, on a virtual disk with
+  throttled writes and on one that fails writes or cache flushes.
+  macOS was not tried
+  ([#272](https://github.com/jasonherald/libairspy-rs/issues/272)).
 
 ## [0.4.6] - 2026-12-27
 

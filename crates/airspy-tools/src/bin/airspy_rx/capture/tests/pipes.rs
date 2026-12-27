@@ -128,9 +128,9 @@ fn child(mode: &str) -> i32 {
                 return Ok(Destination::stream(InterruptingWriter));
             }
             let output = open_output(config)?;
-            // Only a regular file on stdout is finished like a recording.
+            // Only storage on stdout is finished like a recording.
             assert_eq!(
-                matches!(output, Destination::Redirected(_)),
+                matches!(output, Destination::Storage(_)),
                 mode == "stdout-file",
                 "{mode}"
             );
