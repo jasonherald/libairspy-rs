@@ -9,6 +9,20 @@ by crates.io publishes of `libairspy-rs`.
 
 ## [Unreleased]
 
+### Receiver limits
+
+- `libairspy_rs::device` now exports the receiver's limits, so an
+  application no longer has to copy them from the tools.
+  `DOCUMENTED_FREQ_RANGE_HZ` is the tuning range in `airspy.h`, 24 MHz
+  to 1.75 GHz. `AIRSPY_RX_FREQ_RANGE_HZ` is the range that `airspy_rx`
+  accepts, 24 MHz up to but not including 1.9 GHz. `LNA_GAIN_MAX`,
+  `MIXER_GAIN_MAX`, `VGA_GAIN_MAX`, `LINEARITY_GAIN_MAX` and
+  `SENSITIVITY_GAIN_MAX` are the highest values of the gain setters.
+  `Device::set_freq` still sends any frequency and the gain setters
+  still clamp. The tools take their limits from these constants and
+  behave as before
+  ([#258](https://github.com/jasonherald/libairspy-rs/issues/258)).
+
 ## [0.4.5] - 2026-12-26
 
 This release fixes the CLI tools. The driver's code is the same as in

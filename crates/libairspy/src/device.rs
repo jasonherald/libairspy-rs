@@ -16,6 +16,10 @@ use crate::error::{Error, Result};
 use crate::stream::{RxStatus, StreamWorkers};
 use crate::transport::UsbTransport;
 
+pub use crate::control::{
+    AIRSPY_RX_FREQ_RANGE_HZ, DOCUMENTED_FREQ_RANGE_HZ, LINEARITY_GAIN_MAX, LNA_GAIN_MAX,
+    MIXER_GAIN_MAX, SENSITIVITY_GAIN_MAX, VGA_GAIN_MAX,
+};
 pub use discovery::{SelectionError, list_devices};
 pub use samplerate::{MAX_SAMPLERATE_INDEX, MIN_SAMPLERATE_BY_VALUE};
 

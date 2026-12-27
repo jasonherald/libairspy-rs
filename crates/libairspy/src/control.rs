@@ -43,10 +43,55 @@ const SENSITIVITY_MIXER_GAINS: [u8; GAIN_COUNT] =
 const SENSITIVITY_LNA_GAINS: [u8; GAIN_COUNT] =
     [14, 14, 14, 14, 14, 14, 14, 14, 14, 13, 12, 12, 9, 9, 8, 7, 6, 5, 3, 2, 1, 0];
 
-/// `airspy_set_lna_gain`'s clamp bound.
-const LNA_GAIN_MAX: u8 = 14;
-/// `airspy_set_mixer_gain` / `airspy_set_vga_gain`'s clamp bound.
-const MIXER_VGA_GAIN_MAX: u8 = 15;
+/// The tuning range that `airspy.h` documents for `airspy_set_freq`:
+/// 24 MHz to 1.75 GHz, both included.
+///
+/// [`Device::set_freq`] does not check this range. Use it to refuse a
+/// request before it reaches the radio. [`AIRSPY_RX_FREQ_RANGE_HZ`] is
+/// the wider range that the reference tool accepts.
+///
+/// ```
+/// use libairspy_rs::device::{AIRSPY_RX_FREQ_RANGE_HZ, DOCUMENTED_FREQ_RANGE_HZ};
+///
+/// assert!(DOCUMENTED_FREQ_RANGE_HZ.contains(&97_500_000));
+/// // The tool also accepts 1.8 GHz, above the documented range.
+/// assert!(!DOCUMENTED_FREQ_RANGE_HZ.contains(&1_800_000_000));
+/// assert!(AIRSPY_RX_FREQ_RANGE_HZ.contains(&1_800_000_000));
+/// // Neither range reaches down to 8 MHz.
+/// assert!(!AIRSPY_RX_FREQ_RANGE_HZ.contains(&8_000_000));
+/// ```
+pub const DOCUMENTED_FREQ_RANGE_HZ: core::ops::RangeInclusive<u32> = 24_000_000..=1_750_000_000;
+
+/// The tuning range that the reference `airspy_rx` tool accepts: 24 MHz
+/// up to, but not including, 1.9 GHz (`FREQ_HZ_MIN` and `FREQ_HZ_MAX` in
+/// `airspy_rx.c`).
+///
+/// The tool's own comment calls the upper limit "1900MHz (officially
+/// 1750MHz)". The part above [`DOCUMENTED_FREQ_RANGE_HZ`] is accepted by
+/// the tool but not documented for the receiver.
+pub const AIRSPY_RX_FREQ_RANGE_HZ: core::ops::Range<u32> = 24_000_000..1_900_000_000;
+
+/// The highest LNA gain. `airspy_set_lna_gain` in `airspy.c` clamps
+/// larger values to it, and so does [`Device::set_lna_gain`].
+pub const LNA_GAIN_MAX: u8 = 14;
+/// The highest mixer gain. `airspy_set_mixer_gain` in `airspy.c` clamps
+/// larger values to it, and so does [`Device::set_mixer_gain`].
+pub const MIXER_GAIN_MAX: u8 = 15;
+/// The highest VGA gain. `airspy_set_vga_gain` in `airspy.c` clamps
+/// larger values to it, and so does [`Device::set_vga_gain`].
+pub const VGA_GAIN_MAX: u8 = 15;
+/// The highest linearity preset, the last of the `GAIN_COUNT` (22)
+/// steps in `airspy.c`. [`Device::set_linearity_gain`] clamps larger
+/// values to it.
+pub const LINEARITY_GAIN_MAX: u8 = PRESET_GAIN_MAX;
+/// The highest sensitivity preset, the last of the `GAIN_COUNT` (22)
+/// steps in `airspy.c`. [`Device::set_sensitivity_gain`] clamps larger
+/// values to it.
+pub const SENSITIVITY_GAIN_MAX: u8 = PRESET_GAIN_MAX;
+
+/// Both presets index tables of `GAIN_COUNT` entries.
+const PRESET_GAIN_MAX: u8 = 21;
+const _: () = assert!(PRESET_GAIN_MAX as usize == GAIN_COUNT - 1);
 
 /// One step of a gain update. Single setters and presets share the
 /// same encoding and clamping rules without recursively locking.
@@ -65,7 +110,9 @@ impl Device {
     ///
     /// The C header documents 24 MHz – 1.75 GHz as the valid range but
     /// the library does not enforce it, and neither does this port —
-    /// the firmware is the authority.
+    /// the firmware is the authority. To refuse a request before it
+    /// reaches the radio, check it against [`DOCUMENTED_FREQ_RANGE_HZ`]
+    /// or the wider [`AIRSPY_RX_FREQ_RANGE_HZ`].
     pub fn set_freq(&self, freq_hz: u32) -> Result<()> {
         self.out_setter(
             Command::SetFreq,
@@ -100,8 +147,8 @@ impl Device {
         for setting in settings {
             let (command, index) = match *setting {
                 GainSetting::Lna(value) => (Command::SetLnaGain, value.min(LNA_GAIN_MAX)),
-                GainSetting::Mixer(value) => (Command::SetMixerGain, value.min(MIXER_VGA_GAIN_MAX)),
-                GainSetting::Vga(value) => (Command::SetVgaGain, value.min(MIXER_VGA_GAIN_MAX)),
+                GainSetting::Mixer(value) => (Command::SetMixerGain, value.min(MIXER_GAIN_MAX)),
+                GainSetting::Vga(value) => (Command::SetVgaGain, value.min(VGA_GAIN_MAX)),
                 GainSetting::LnaAgc(enabled) => (Command::SetLnaAgc, u8::from(enabled)),
                 GainSetting::MixerAgc(enabled) => (Command::SetMixerAgc, u8::from(enabled)),
             };
@@ -110,20 +157,23 @@ impl Device {
         Ok(())
     }
 
-    /// `airspy_set_lna_gain` (0–14; larger values clamp, like C).
+    /// `airspy_set_lna_gain` (0–[`LNA_GAIN_MAX`]; larger values clamp,
+    /// like C).
     /// Leaves LNA AGC unchanged. Use [`Device::set_manual_gain`] to
     /// disable both AGCs and set all three gains after opening a device.
     pub fn set_lna_gain(&self, value: u8) -> Result<()> {
         self.apply_gain(&[GainSetting::Lna(value)])
     }
 
-    /// `airspy_set_mixer_gain` (0–15; larger values clamp, like C).
+    /// `airspy_set_mixer_gain` (0–[`MIXER_GAIN_MAX`]; larger values
+    /// clamp, like C).
     /// Leaves mixer AGC unchanged. See [`Device::set_manual_gain`].
     pub fn set_mixer_gain(&self, value: u8) -> Result<()> {
         self.apply_gain(&[GainSetting::Mixer(value)])
     }
 
-    /// `airspy_set_vga_gain` (0–15; larger values clamp, like C).
+    /// `airspy_set_vga_gain` (0–[`VGA_GAIN_MAX`]; larger values clamp,
+    /// like C).
     pub fn set_vga_gain(&self, value: u8) -> Result<()> {
         self.apply_gain(&[GainSetting::Vga(value)])
     }
@@ -139,7 +189,8 @@ impl Device {
     }
 
     /// Disable automatic gain control on both tuner stages and set the
-    /// LNA (0–14), mixer (0–15) and VGA (0–15) gains. Larger values clamp.
+    /// LNA (0–[`LNA_GAIN_MAX`]), mixer (0–[`MIXER_GAIN_MAX`]) and VGA
+    /// (0–[`VGA_GAIN_MAX`]) gains. Larger values clamp.
     ///
     /// The R2 can retain AGC across opens. Writing individual gain values
     /// alone leaves those mode bits unchanged. This uses the same sequence
@@ -171,12 +222,13 @@ impl Device {
         mixer: &[u8; GAIN_COUNT],
         lna: &[u8; GAIN_COUNT],
     ) -> Result<()> {
-        let clamped = usize::from(value).min(GAIN_COUNT - 1);
+        let clamped = usize::from(value.min(PRESET_GAIN_MAX));
         let idx = GAIN_COUNT - 1 - clamped;
         self.set_manual_gain(lna[idx], mixer[idx], vga[idx])
     }
 
-    /// `airspy_set_linearity_gain` (0–21).
+    /// `airspy_set_linearity_gain` (0–[`LINEARITY_GAIN_MAX`]; larger
+    /// values clamp, like C).
     /// Uses the serialization and failure rules of [`Device::set_manual_gain`].
     pub fn set_linearity_gain(&self, value: u8) -> Result<()> {
         self.set_composite_gain(
@@ -187,7 +239,8 @@ impl Device {
         )
     }
 
-    /// `airspy_set_sensitivity_gain` (0–21).
+    /// `airspy_set_sensitivity_gain` (0–[`SENSITIVITY_GAIN_MAX`];
+    /// larger values clamp, like C).
     /// Uses the serialization and failure rules of [`Device::set_manual_gain`].
     pub fn set_sensitivity_gain(&self, value: u8) -> Result<()> {
         self.set_composite_gain(
@@ -231,6 +284,7 @@ impl Device {
 #[cfg(test)]
 pub(crate) mod tests {
     mod gain;
+    mod limits;
 
     use std::sync::Arc;
 
