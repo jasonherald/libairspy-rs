@@ -37,6 +37,11 @@ reviews:
         - Use tracing for logging, never println!/eprintln!
         - No unwrap()/expect()/panic! in library code
         - Public API is documented (crate denies missing_docs warnings)
+
+        A deliberate deviation that fixes a defect in the C source is
+        allowed when the code site documents it as a deviation from C
+        and CHANGELOG.md records it. Flag a difference from C that has
+        no such record. Do not flag a recorded one for being different.
     - path: "crates/airspy-tools/**"
       instructions: |
         CLI ports of airspy-tools (GPL-2.0-or-later). Verify:
