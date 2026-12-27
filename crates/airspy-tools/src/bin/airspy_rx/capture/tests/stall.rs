@@ -246,13 +246,27 @@ fn a_wav_file_that_is_slow_to_close_still_succeeds() {
 }
 
 #[test]
+fn a_regular_file_on_stdout_that_is_slow_to_close_still_succeeds() {
+    close_after_the_notice(&["-n", "0"], Destination::redirected);
+}
+
+#[test]
 fn a_stop_request_after_the_notice_ends_the_wait_for_a_file() {
+    stop_after_the_notice(Destination::file);
+}
+
+#[test]
+fn a_stop_request_after_the_notice_ends_the_wait_for_a_file_on_stdout() {
+    stop_after_the_notice(Destination::redirected);
+}
+
+fn stop_after_the_notice(open: impl FnOnce(SlowClose) -> Destination) {
     // Ctrl-C ended the capture. That request is not about the file.
     let stop = Arc::new(AtomicBool::new(true));
     let asked_again = Arc::new(AtomicBool::new(false));
     let (close, resume, done) = blocked_close();
     let (user, asked) = (Arc::clone(&stop), Arc::clone(&asked_again));
-    let file = Destination::file(SlowClose::new(move || {
+    let file = open(SlowClose::new(move || {
         // The filesystem never answers. Told so, the user asks again.
         if announced(&user) {
             asked.store(true, Ordering::SeqCst);

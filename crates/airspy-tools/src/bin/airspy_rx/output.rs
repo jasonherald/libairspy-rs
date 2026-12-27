@@ -29,18 +29,67 @@ struct NewRecording {
 
 /// Keep binary samples out of Rust's global line buffer and its exit
 /// cleanup. Duplicate the open handle without changing shared file flags.
+///
+/// Fd 1 itself stays open, as in any program, and the kernel closes it
+/// when the process ends. That is after the exit status is decided, and
+/// after the writer closed the duplicate, so the filesystem was asked
+/// for all it had cached while the tool still waited and reported.
+/// Putting another file in the place of fd 1 before that would move
+/// this last close into the wait, but would not let the tool leave a
+/// mount that stopped answering. The kernel keeps a process while one
+/// of its threads is inside a filesystem call that it does not abandon,
+/// and FUSE waits for the answer to a flush that it has passed on.
 #[cfg(any(unix, windows))]
-pub(super) fn stdout() -> io::Result<File> {
+pub(super) fn stdout() -> io::Result<Destination> {
     #[cfg(unix)]
     let handle = std::os::fd::AsFd::as_fd(&io::stdout()).try_clone_to_owned()?;
     #[cfg(windows)]
     let handle = std::os::windows::io::AsHandle::as_handle(&io::stdout()).try_clone_to_owned()?;
-    Ok(File::from(handle))
+    let file = File::from(handle);
+    let regular_file = is_regular_file(&file);
+    Ok(connect(file, regular_file))
 }
 
 #[cfg(not(any(unix, windows)))]
-pub(super) fn stdout() -> io::Result<io::Stdout> {
-    Ok(io::stdout())
+pub(super) fn stdout() -> io::Result<Destination> {
+    Ok(connect(io::stdout(), false))
+}
+
+/// Nothing drains a regular file, so stdout in one is finished like a
+/// named recording. A pipe, a terminal or a device keeps the limit of
+/// a stream.
+fn connect(stdout: impl Write + Send + 'static, regular_file: bool) -> Destination {
+    let writer = BufWriter::with_capacity(FD_BUFFER_SIZE, stdout);
+    if regular_file {
+        Destination::redirected(writer)
+    } else {
+        Destination::stream(writer)
+    }
+}
+
+/// Whether the shell redirected stdout to a regular file.
+#[cfg(unix)]
+fn is_regular_file(stdout: &File) -> bool {
+    names_regular_file(stdout.metadata())
+}
+
+/// A handle that cannot be examined keeps the limit of a stream. Its
+/// close is then never waited for without a limit.
+#[cfg(unix)]
+fn names_regular_file(examined: io::Result<std::fs::Metadata>) -> bool {
+    examined.is_ok_and(|opened| opened.is_file())
+}
+
+/// On Windows stdout keeps the limit of a stream, whatever it is. The
+/// standard library's file type there knows directories and links
+/// only, so a pipe whose metadata can be read counts as a file. Telling
+/// them apart takes `GetFileType`, an `unsafe` call. Closing the
+/// duplicate does not wait on the file system there: Windows sends it
+/// the cleanup request (`IRP_MJ_CLEANUP`) with the last handle to the
+/// open file, and the handle that this one duplicates stays open.
+#[cfg(windows)]
+fn is_regular_file(_: &File) -> bool {
+    false
 }
 
 /// Only a regular file has anything left to start once samples flow.
@@ -407,6 +456,35 @@ mod tests {
         }
         assert!(super::check_shared_owner(0o0777, 0, 1001).is_ok());
         assert!(super::check_shared_owner(0o1755, 0, 1001).is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_a_regular_file_on_stdout_is_closed_like_a_recording() {
+        let dir = tempfile::tempdir().expect("capture directory");
+        let file = fs::File::create(dir.path().join("samples")).expect("regular file");
+        assert!(super::is_regular_file(&file));
+        // A reader can stop draining a pipe, a terminal or a device.
+        let (_reader, pipe) = std::io::pipe().expect("pipe");
+        let pipe = fs::File::from(std::os::fd::OwnedFd::from(pipe));
+        assert!(!super::is_regular_file(&pipe));
+        let device = fs::File::options().write(true).open("/dev/null");
+        assert!(!super::is_regular_file(&device.expect("character device")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stdout_that_cannot_be_examined_keeps_the_limit_of_a_stream() {
+        let stale = std::io::Error::from(rustix::io::Errno::STALE);
+        assert!(!super::names_regular_file(Err(stale)));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn stdout_on_windows_keeps_the_limit_of_a_stream_even_for_a_file() {
+        let dir = tempfile::tempdir().expect("capture directory");
+        let file = fs::File::create(dir.path().join("samples")).expect("regular file");
+        assert!(!super::is_regular_file(&file));
     }
 
     #[cfg(unix)]

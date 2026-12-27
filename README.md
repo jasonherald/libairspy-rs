@@ -305,9 +305,9 @@ file has no timeout of its own, because nothing is recorded until it
 finishes.
 
 Finalization flushes buffered data and closes the output. A pipe, a
-FIFO, a device and stdout get **one second** for it. A reader that
-stopped draining could otherwise hold the tool forever. Stdout has
-this limit even when it is redirected to a file.
+FIFO, a terminal and a device get **one second** for it, whether the
+tool opened them by name or writes to them as stdout. A reader that
+stopped draining could otherwise hold the tool forever.
 
 A named recording or an automatic WAV file gets as long as its
 filesystem needs. Closing one can take seconds with every sample
@@ -319,7 +319,18 @@ once the filesystem is done. Through 0.4.4 these files had the
 one-second limit too
 ([#239](https://github.com/jasonherald/libairspy-rs/issues/239)).
 
-After one second the tool prints `Still waiting for FILE to close`.
+Stdout that the shell redirected to a regular file, as in
+`airspy_rx -r - > capture.iq`, is such a file as well. Through 0.4.6
+it had the one-second limit. Linux asks a filesystem to flush a file
+whenever a program closes it, and NFS, SMB and FUSE mounts such as
+sshfs then send their cached data. So a capture with every sample
+written could end with `output stalled for one second` and status 1
+([#252](https://github.com/jasonherald/libairspy-rs/issues/252)).
+On Windows stdout keeps the one-second limit, whatever it is
+connected to.
+
+After one second the tool prints `Still waiting for FILE to close`,
+or `Still waiting for stdout to close` for a file on stdout.
 From then on Ctrl-C, or another
 [signal that stops a capture](#signals-that-stop-a-capture), ends the
 wait and the tool returns status 1. A request before that message
@@ -337,6 +348,17 @@ even when the driver reported zero dropped frames.
 These limits cover the tool's wait for its writer. A blocked OS write
 can remain in progress until the CLI exits. Opening a FIFO still waits
 for a reader before RX starts, with normal signal handling in effect.
+
+The exit itself is up to the kernel. It keeps a process while one of
+its threads is inside a filesystem call that it does not abandon, and
+it closes stdout once more as the process ends. So on a mount that has
+stopped answering, the tool prints the failure and settles on status 1,
+but the process can stay until the mount answers. On a FUSE mount
+whose flush took eight seconds, Ctrl-C after the notice printed the
+failure at once, and the process ended when the flush did. A mount
+that is slow on every close, even with nothing left to send, delays
+the exit by one more close after `done`. Neither is new: 0.4.6
+behaves the same on such a mount.
 
 Diagnostics on stderr are best effort. Each message waits at most
 200 ms. If the reader stalls, one message can wait behind the current

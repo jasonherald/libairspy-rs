@@ -22,6 +22,17 @@ use rustix::process::{Signal, getpid, kill_process};
 const CHILD: &str = "AIRSPY_RX_REASON_TEST_CHILD";
 const DISCONNECT: RxStopReason = RxStopReason::Transfer(TransferError::Disconnected);
 
+/// The cases in which a signal stops the capture.
+const CANCELLED: &[&str] = &[
+    "sigterm",
+    "sigint",
+    "sighup",
+    "closing",
+    "stuck",
+    "closing-stdout",
+    "stuck-stdout",
+];
+
 fn signalled(signal: fn()) -> i32 {
     let script = Script::default();
     let mut radio = FakeRadio::new(&script);
@@ -91,15 +102,22 @@ fn wav_limit() -> i32 {
 
 /// Record to a regular file that takes as long to close as `close` runs.
 /// Ctrl-C ends the capture, before the tool has said anything about the
-/// file.
-fn slow_file(close: impl FnOnce() + Send + 'static) -> i32 {
+/// file. On `stdout` the shell redirected `-r -` to that file.
+fn slow_file(stdout: bool, close: impl FnOnce() + Send + 'static) -> i32 {
     let script = Script::default();
     let mut config = capture_config(&[]);
-    config.path = "recording.iq".into();
+    let file = SlowClose::new(close);
+    let output = if stdout {
+        assert_eq!(config.path, "-");
+        Destination::redirected(file)
+    } else {
+        config.path = "recording.iq".into();
+        Destination::file(file)
+    };
     let shared = setup_capture(
         &config,
         FIXTURE_RATE_HZ,
-        |_| Ok(Destination::file(SlowClose::new(close))),
+        |_| Ok(output),
         install_signal_handler,
     )
     .expect("file setup");
@@ -118,16 +136,16 @@ fn slow_file(close: impl FnOnce() + Send + 'static) -> i32 {
 }
 
 /// The file closes once the tool has said that it is waiting.
-fn slow_close() -> i32 {
-    slow_file(|| {
+fn slow_close(stdout: bool) -> i32 {
+    slow_file(stdout, || {
         announced(&DO_EXIT);
     })
 }
 
 /// The file never closes. Told that the tool is waiting, the user asks
 /// again.
-fn stuck_close() -> i32 {
-    slow_file(|| {
+fn stuck_close(stdout: bool) -> i32 {
+    slow_file(stdout, || {
         if announced(&DO_EXIT) {
             kill_process(getpid(), Signal::INT).expect("SIGINT");
         }
@@ -177,8 +195,10 @@ fn run(case: &str) -> i32 {
         "sigint" => return signalled(|| stop_with(Signal::INT)),
         "sighup" => return signalled(|| stop_with(Signal::HUP)),
         "nohup" => return hangup_under_nohup(),
-        "closing" => return slow_close(),
-        "stuck" => return stuck_close(),
+        "closing" => return slow_close(false),
+        "stuck" => return stuck_close(false),
+        "closing-stdout" => return slow_close(true),
+        "stuck-stdout" => return stuck_close(true),
         _ => return receiver_failure(case),
     };
     command::command(&Script {
@@ -212,7 +232,7 @@ fn check_inheriting(ignored: &str, case: &str, status: i32, messages: &[&str]) {
     }
     assert_eq!(
         log.contains("User cancel"),
-        matches!(case, "sigterm" | "sigint" | "sighup" | "closing" | "stuck"),
+        CANCELLED.contains(&case),
         "{case}: {log}"
     );
     assert_eq!(
@@ -302,6 +322,22 @@ fn a_file_that_is_slow_to_close_holds_the_exit_until_asked_to_stop() {
         &[
             NOTICE,
             "Failed to write file: recording.iq: stopped waiting for the file to close",
+            "User cancel requested, capture output failed",
+        ],
+    );
+}
+
+#[test]
+fn a_file_on_stdout_that_is_slow_to_close_holds_the_exit_until_asked_to_stop() {
+    // `-r - > FILE` has no name for the file. The notice says stdout.
+    const NOTICE: &str = "Still waiting for stdout to close";
+    check("closing-stdout", 0, &[NOTICE, "User cancel, exiting..."]);
+    check(
+        "stuck-stdout",
+        1,
+        &[
+            NOTICE,
+            "Failed to write file: -: stopped waiting for the file to close",
             "User cancel requested, capture output failed",
         ],
     );

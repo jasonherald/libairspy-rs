@@ -11,10 +11,10 @@ use airspy_tools::wav::wav_header_placeholder;
 use super::{Destination, WavParams, rewrite_wav_header};
 
 /// Allow a full reporting interval for one block, and for the final
-/// flush and close of a pipe, FIFO, device or stdout. Even a final,
-/// buffered write to a connected pipe can stall. `airspy_rx.c` has no
-/// limit, so a reader that stops draining holds it for good. A regular
-/// file is closed under [`wait_for_file`] instead.
+/// flush and close of a pipe, FIFO, terminal or device, named or on
+/// stdout. Even a final, buffered write to a connected pipe can stall.
+/// `airspy_rx.c` has no limit, so a reader that stops draining holds it
+/// for good. A regular file is closed under [`wait_for_file`] instead.
 const OUTPUT_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// How often a regular file that is slow to close checks for a stop
@@ -137,6 +137,11 @@ fn wait<T>(reply: &Receiver<T>) -> io::Result<T> {
 /// filesystem sends its cached data then. A close also queues behind the
 /// truncation of a large recording.
 ///
+/// A regular file on stdout is closed here as a duplicate of fd 1. Linux
+/// asks the filesystem to flush on every `close` of a descriptor
+/// (`filp_close` in `fs/open.c`), and NFS, SMB and FUSE send their
+/// cached data then, although fd 1 stays open.
+///
 /// Once the wait has lasted as long as a stream may take, `announce`
 /// tells the user. Only then is `stop` cleared. Whatever set it until
 /// then was about the capture, or came before anybody could have read
@@ -184,7 +189,10 @@ impl Writer {
         } else {
             Start::Done
         };
-        let regular_file = matches!(destination, Destination::File(_) | Destination::Wav(_));
+        let regular_file = matches!(
+            destination,
+            Destination::Redirected(_) | Destination::File(_) | Destination::Wav(_)
+        );
         spawn(Worker {
             destination,
             pending,
@@ -288,7 +296,7 @@ fn write_placeholder(destination: &mut Destination) -> io::Result<()> {
 fn finish(mut destination: Destination, params: WavParams, rate: u32) -> Completion {
     let flush_error = destination.writer().flush().err();
     let header_error = match destination {
-        Destination::Stream(stream) => {
+        Destination::Stream(stream) | Destination::Redirected(stream) => {
             drop(stream);
             None
         }
@@ -391,11 +399,11 @@ mod tests {
         assert_eq!(*journal.lock().expect("journal"), ["begin", "flush"]);
     }
 
-    /// A writer for a regular file whose worker is parked. Nothing
-    /// answers a request until the test does.
-    fn parked_file() -> (Writer, Worker) {
+    /// A writer whose worker is parked. Nothing answers a request until
+    /// the test does.
+    fn parked(destination: Destination) -> (Writer, Worker) {
         let mut parked = None;
-        let writer = Writer::start_with(Destination::file(Journal(Arc::default())), |worker| {
+        let writer = Writer::start_with(destination, |worker| {
             worker.reply.send(Ok(Vec::new())).expect("ready");
             parked = Some(worker);
             Ok(())
@@ -404,9 +412,22 @@ mod tests {
         (writer, parked.expect("parked worker"))
     }
 
+    fn parked_file() -> (Writer, Worker) {
+        parked(Destination::file(Journal(Arc::default())))
+    }
+
     #[test]
     fn a_file_is_waited_for_until_a_stop_request_follows_the_notice() {
-        let (writer, parked) = parked_file();
+        waits_until_a_stop_request_follows_the_notice(parked_file());
+    }
+
+    #[test]
+    fn a_regular_file_on_stdout_is_waited_for_like_a_named_recording() {
+        let redirected = Destination::redirected(io::sink());
+        waits_until_a_stop_request_follows_the_notice(parked(redirected));
+    }
+
+    fn waits_until_a_stop_request_follows_the_notice((writer, parked): (Writer, Worker)) {
         // Ctrl-C ended the capture. That request is not about the file.
         let stop = AtomicBool::new(true);
         let announced = AtomicBool::new(false);
