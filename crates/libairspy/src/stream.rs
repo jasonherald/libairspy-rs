@@ -146,6 +146,9 @@ pub(crate) struct SampleQueue {
     state: Mutex<QueueState>,
     cv: Condvar,
     capacity: usize,
+    /// Every buffer that the queue owns, wherever each one is now.
+    #[cfg(feature = "test-util")]
+    pool: usize,
 }
 
 struct QueueState {
@@ -190,6 +193,8 @@ impl SampleQueue {
             }),
             cv: Condvar::new(),
             capacity: slots,
+            #[cfg(feature = "test-util")]
+            pool,
         }
     }
 
@@ -320,6 +325,28 @@ impl SampleQueue {
             s.shutdown = true;
         }
         self.cv.notify_all();
+    }
+}
+
+/// What a simulated radio waits for, so that a scripted stream gives the
+/// same result however fast the consumer is. A poisoned queue never
+/// holds the radio back: the stream is ending.
+#[cfg(feature = "test-util")]
+impl SampleQueue {
+    /// The reader can queue one more block without dropping it. Only the
+    /// reader takes room away, so a `true` holds until its next block.
+    pub(crate) fn has_room(&self) -> bool {
+        self.state.lock().map_or(true, |s| {
+            s.filled.len() < self.capacity && !s.free.is_empty()
+        })
+    }
+
+    /// Nothing is queued and every buffer is back: the callback has
+    /// returned for each block that the reader queued.
+    pub(crate) fn is_idle(&self) -> bool {
+        self.state
+            .lock()
+            .map_or(true, |s| s.filled.is_empty() && s.free.len() == self.pool)
     }
 }
 

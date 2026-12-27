@@ -408,3 +408,6 @@ mod adapter_tests;
 
 #[cfg(test)]
 pub(crate) mod mock;
+
+#[cfg(feature = "test-util")]
+pub(crate) mod simulated;

@@ -86,6 +86,14 @@
 //! and cleanup failures, even if stopping succeeded. A new successful
 //! start replaces that report.
 //!
+//! ## Testing without a radio
+//!
+//! The `test-util` feature adds the `test_util` module. Its
+//! `SimulatedRadio` opens a real [`Device`] with no hardware, for the
+//! tests of code that uses the driver: a test queues sample blocks and
+//! stream failures, makes a chosen request fail and reads back what the
+//! driver sent. Enable the feature under `[dev-dependencies]`.
+//!
 //! ## Differences from the C API
 //!
 //! - Both stock 47-tap IQ converters match test vectors generated with
@@ -125,6 +133,8 @@ pub mod stream;
 pub mod stream_smol;
 #[cfg(feature = "tokio")]
 pub mod stream_tokio;
+#[cfg(feature = "test-util")]
+pub mod test_util;
 #[cfg(test)]
 pub(crate) mod test_vectors;
 mod transfer;

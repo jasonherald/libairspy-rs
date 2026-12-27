@@ -110,7 +110,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        feature: [tokio, smol]
+        feature: [tokio, smol, test-util]
     env:
       # Hoist the matrix value into an env var so it never lands inside a run-command
       # template expansion. matrix.* is workflow-defined (literal strings only — not
@@ -258,6 +258,9 @@ jobs:
 
       - name: Test CLI entry points and flash backup (no hardware)
         run: cargo test -p airspy-tools --test cli_smoke --test flash_backup --all-features --locked
+
+      - name: Test the simulated radio (no hardware)
+        run: cargo test -p libairspy-rs --test test_util --all-features --locked
 
       - name: Test named recording output (no hardware)
         run: cargo test -p airspy-tools --bin airspy_rx --all-features --locked -- capture::tests::named output::tests
