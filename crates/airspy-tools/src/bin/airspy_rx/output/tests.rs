@@ -90,14 +90,16 @@ const NO_FULL_SYNC: [rustix::io::Errno; 2] = [rustix::io::Errno::NOTSUP, rustix:
 fn a_volume_without_a_full_sync_gets_a_plain_one() {
     for refused in NO_FULL_SYNC {
         let mut plain = 0;
-        let stored = super::or_plain_sync(Err(refused.into()), || {
+        let stored = super::or_plain_sync(true, Err(refused.into()), || {
             plain += 1;
             Ok(())
         });
         assert!(stored.is_ok(), "{refused:?}");
         assert_eq!(plain, 1, "{refused:?}");
         // The plain sync then answers for the recording.
-        let lost = super::or_plain_sync(Err(refused.into()), || Err(rustix::io::Errno::IO.into()));
+        let lost = super::or_plain_sync(true, Err(refused.into()), || {
+            Err(rustix::io::Errno::IO.into())
+        });
         assert_eq!(lost.expect_err("lost").raw_os_error(), Some(libc::EIO));
     }
 }
@@ -111,10 +113,63 @@ fn any_other_answer_to_a_full_sync_stands() {
         asked.set(asked.get() + 1);
         Ok(())
     };
-    assert!(super::or_plain_sync(Ok(()), plain).is_ok());
-    let lost = super::or_plain_sync(Err(rustix::io::Errno::IO.into()), plain);
+    assert!(super::or_plain_sync(true, Ok(()), plain).is_ok());
+    let lost = super::or_plain_sync(true, Err(rustix::io::Errno::IO.into()), plain);
     assert_eq!(lost.expect_err("lost").raw_os_error(), Some(libc::EIO));
     assert_eq!(asked.get(), 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_plain_sync_is_never_asked_a_second_time() {
+    // Where the first request was `fsync` itself, its answer stands,
+    // also the two that a missing full sync gives.
+    let asked = std::cell::Cell::new(0);
+    let plain = || {
+        asked.set(asked.get() + 1);
+        Ok(())
+    };
+    assert!(super::or_plain_sync(false, Ok(()), plain).is_ok());
+    for refused in NO_FULL_SYNC.into_iter().chain([rustix::io::Errno::IO]) {
+        let lost = super::or_plain_sync(false, Err(refused.into()), plain);
+        assert_eq!(
+            lost.expect_err("lost").raw_os_error(),
+            Some(refused.raw_os_error())
+        );
+    }
+    assert_eq!(asked.get(), 0);
+}
+
+/// What this system makes of a sync that answered `ENOTSUP`, and how
+/// often it asked for the plain one.
+#[cfg(unix)]
+fn settled_without_support() -> (std::io::Result<()>, u32) {
+    let mut asked = 0;
+    let settled = super::settle_sync(Err(rustix::io::Errno::NOTSUP.into()), || {
+        asked += 1;
+        Ok(())
+    });
+    (settled, asked)
+}
+
+/// The standard library asks for `F_FULLFSYNC` on Apple systems only.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_sync_on_linux_is_the_plain_one_and_its_answer_stands() {
+    let (settled, asked) = settled_without_support();
+    assert_eq!(
+        settled.expect_err("unsupported").raw_os_error(),
+        Some(libc::ENOTSUP)
+    );
+    assert_eq!(asked, 0);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn a_sync_on_macos_is_the_full_one_and_falls_back() {
+    let (settled, asked) = settled_without_support();
+    assert!(settled.is_ok());
+    assert_eq!(asked, 1);
 }
 
 #[test]
@@ -170,20 +225,22 @@ fn sticky_shared_directories_reject_another_users_entry() {
 fn only_a_regular_file_on_stdout_is_closed_like_a_recording() {
     let dir = tempfile::tempdir().expect("capture directory");
     let file = fs::File::create(dir.path().join("samples")).expect("regular file");
-    assert!(super::is_regular_file(&file));
+    assert!(super::is_regular_file(&file).expect("file"));
     // A reader can stop draining a pipe, a terminal or a device.
     let (_reader, pipe) = std::io::pipe().expect("pipe");
     let pipe = fs::File::from(std::os::fd::OwnedFd::from(pipe));
-    assert!(!super::is_regular_file(&pipe));
+    assert!(!super::is_regular_file(&pipe).expect("pipe"));
     let device = fs::File::options().write(true).open("/dev/null");
-    assert!(!super::is_regular_file(&device.expect("character device")));
+    assert!(!super::is_regular_file(&device.expect("character device")).expect("device"));
 }
 
 #[cfg(unix)]
 #[test]
-fn stdout_that_cannot_be_examined_keeps_the_limit_of_a_stream() {
+fn stdout_that_cannot_be_examined_fails_the_setup() {
+    // Taken for a pipe, a file would be closed without the sync.
     let stale = std::io::Error::from(rustix::io::Errno::STALE);
-    assert!(!super::names_regular_file(Err(stale)));
+    let refused = super::names_regular_file(Err(stale)).expect_err("not examined");
+    assert_eq!(refused.raw_os_error(), Some(libc::ESTALE));
 }
 
 #[cfg(windows)]

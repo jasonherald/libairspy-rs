@@ -56,10 +56,13 @@ by crates.io publishes of `libairspy-rs`.
   takes longer than a close. The tool waits for it as for the close,
   with the `Still waiting for FILE to close` notice after one second.
   On macOS a volume without `F_FULLFSYNC` gets `fsync`. A pipe, a
-  FIFO, a terminal or a device is not synced. The failure and the fix
-  were reproduced on a FUSE mount that accepts every write and then
-  answers the sync and the close with `EDQUOT`. NFS was not tried
-  ([#254](https://github.com/jasonherald/libairspy-rs/issues/254)).
+  FIFO, a terminal or a device is not synced, and neither is the
+  directory that holds a new recording. The unreported error and the
+  fix were reproduced on a FUSE mount that accepts every write and
+  then answers the sync and the close with `EDQUOT`. NFS was not
+  tried. `-r -` now fails before the receiver starts when stdout
+  cannot be examined, because the tool could not tell a file from a
+  pipe ([#254](https://github.com/jasonherald/libairspy-rs/issues/254)).
 
 ## [0.4.6] - 2026-12-27
 

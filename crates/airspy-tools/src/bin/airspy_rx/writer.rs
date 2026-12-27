@@ -314,6 +314,11 @@ fn write_placeholder(destination: &mut Destination) -> io::Result<()> {
 /// keeps for the close itself, with nothing left to write, is still
 /// not seen.
 ///
+/// The directory that holds a new recording is not synced, so this
+/// reports errors and promises nothing about a power loss. That sync
+/// needs a handle that may list the directory, which a capture does
+/// not otherwise need, and the recording may have been moved since.
+///
 /// `airspy_rx.c` ignores the result of `fclose` and reports success.
 fn finish(mut destination: Destination, params: WavParams, rate: u32) -> Completion {
     let flush = destination.writer().flush().err();

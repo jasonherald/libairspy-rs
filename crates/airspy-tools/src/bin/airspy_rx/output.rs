@@ -46,6 +46,9 @@ pub(super) fn stdout() -> io::Result<Destination> {
     #[cfg(windows)]
     let handle = std::os::windows::io::AsHandle::as_handle(&io::stdout()).try_clone_to_owned()?;
     let file = File::from(handle);
+    #[cfg(unix)]
+    let regular_file = is_regular_file(&file)?;
+    #[cfg(windows)]
     let regular_file = is_regular_file(&file);
     Ok(connect(file, regular_file))
 }
@@ -71,15 +74,17 @@ fn connect(stdout: File, regular_file: bool) -> Destination {
 
 /// Whether the shell redirected stdout to a regular file.
 #[cfg(unix)]
-fn is_regular_file(stdout: &File) -> bool {
+fn is_regular_file(stdout: &File) -> io::Result<bool> {
     names_regular_file(stdout.metadata())
 }
 
-/// A handle that cannot be examined keeps the limit of a stream. Its
-/// close is then never waited for without a limit.
+/// A handle that cannot be examined fails the setup, as a named
+/// destination does in [`open_existing`]. Taken for a pipe, a file
+/// would get the limit of a stream and no sync, and the capture could
+/// still report success.
 #[cfg(unix)]
-fn names_regular_file(examined: io::Result<std::fs::Metadata>) -> bool {
-    examined.is_ok_and(|opened| opened.is_file())
+fn names_regular_file(examined: io::Result<std::fs::Metadata>) -> io::Result<bool> {
+    Ok(examined?.is_file())
 }
 
 /// On Windows stdout keeps the limit of a stream, whatever it is. The
@@ -331,7 +336,7 @@ impl Output {
 /// for `F_FULLFSYNC` instead, which also empties the drive's cache.
 #[cfg(unix)]
 fn sync_file(file: &File) -> io::Result<()> {
-    or_plain_sync(file.sync_all(), || Ok(rustix::fs::fsync(file)?))
+    settle_sync(file.sync_all(), || Ok(rustix::fs::fsync(file)?))
 }
 
 /// On Windows `sync_all` is `FlushFileBuffers`.
@@ -340,24 +345,38 @@ fn sync_file(file: &File) -> io::Result<()> {
     file.sync_all()
 }
 
+/// What `sync_all` answered on this system. It asks for `F_FULLFSYNC`,
+/// which a volume may not have, on Apple systems only. The standard
+/// library chooses it by the same condition, in `File::fsync` of
+/// `library/std/src/sys/fs/unix.rs`.
+#[cfg(unix)]
+fn settle_sync(first: io::Result<()>, plain: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
+    or_plain_sync(cfg!(target_vendor = "apple"), first, plain)
+}
+
 /// SMB and `WebDAV` mounts and some external drives have no
 /// `F_FULLFSYNC` and answer it with `ENOTSUP` or `ENOTTY` (Go issue
 /// 64215, JDK-8232861). A recording there must not fail for that, so
 /// it gets the `fsync` that such a volume does have, as Go's
-/// `File.Sync` does. Any other answer stands: a second sync could
-/// return success after the first one took the error.
+/// `File.Sync` does.
 ///
-/// Elsewhere `sync_all` is `fsync` already, and `fsync` gives neither
-/// answer for a regular file.
+/// Every other answer stands, and so does every answer where the
+/// first request was `fsync` itself: a second sync could return
+/// success after the first one took the error.
 #[cfg(unix)]
-fn or_plain_sync(full: io::Result<()>, plain: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
+fn or_plain_sync(
+    full_sync: bool,
+    first: io::Result<()>,
+    plain: impl FnOnce() -> io::Result<()>,
+) -> io::Result<()> {
     use rustix::io::Errno;
-    match full {
+    match first {
         Err(refused)
-            if matches!(
-                Errno::from_io_error(&refused),
-                Some(Errno::NOTSUP | Errno::NOTTY)
-            ) =>
+            if full_sync
+                && matches!(
+                    Errno::from_io_error(&refused),
+                    Some(Errno::NOTSUP | Errno::NOTTY)
+                ) =>
         {
             plain()
         }

@@ -392,11 +392,18 @@ take much longer than a close. The tool waits for it as described under
 after one second it prints `Still waiting for FILE to close`, and
 Ctrl-C then ends the wait with status 1.
 
+This reports errors. It promises nothing about a power loss. The tool
+does not sync the directory that holds a new recording, so whether the
+file's name is on storage by then is up to the filesystem. An error
+that a filesystem keeps for the close itself, with nothing left to
+write, is still not seen.
+
 A pipe, a FIFO, a terminal or a device is not synced, by name or as
 stdout. Status 0 says there that every sample was written to it. On
-Windows that includes stdout redirected to a file. An error that a
-filesystem keeps for the close itself, with nothing left to write, is
-still not seen.
+Windows that includes stdout redirected to a file. Elsewhere the tool
+examines stdout before the receiver starts. If that fails, it cannot
+tell a file from a pipe, prints `Failed to open file: -: …` and
+returns status 1.
 
 ### Checking recordings for dropped samples
 
