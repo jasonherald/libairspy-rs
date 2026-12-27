@@ -71,6 +71,12 @@ jobs:
       - name: Build (all features)
         run: cargo build --workspace --all-features --locked
 
+      # A release publishes the packaged files, not the workspace. Cargo
+      # builds them here as `cargo publish` does, so a file the crate
+      # reads from outside its own directory fails now, not at release.
+      - name: Package the driver and build the packaged crate
+        run: cargo package --locked -p libairspy-rs
+
       - name: Test (default features)
         run: cargo test --workspace --locked
 

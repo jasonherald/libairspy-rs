@@ -471,9 +471,21 @@ with `Device::set_rf_bias`.
 ## Release checks
 
 CI checks that the workspace dependency matches the driver version
-and that the CLI stays unpublished. Before tagging, use
-Python 3.11 or newer to check the proposed tag, then build and verify
-the package locally. Replace `vX.Y.Z` with the intended tag.
+and that the CLI stays unpublished. It also checks the places that a
+release changes by hand:
+
+- Each dependency snippet, `cargo update --precise` command and
+  versioned docs.rs link in the two READMEs and in the driver's
+  documentation names the driver version.
+- The newest release section of `CHANGELOG.md` is that version.
+- Each README link into `CHANGELOG.md` reaches a heading.
+
+CI then packages the driver and builds the packaged files, as
+`cargo publish` does.
+
+Before tagging, use Python 3.11 or newer to check the proposed tag,
+then build and verify the package locally. Replace `vX.Y.Z` with the
+intended tag.
 
 ```sh
 AIRSPY_RELEASE_TAG=vX.Y.Z python3 -B scripts/test_release.py
