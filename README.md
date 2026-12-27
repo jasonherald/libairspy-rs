@@ -601,9 +601,17 @@ cargo test -p airspy-tools --test rx_settling --release -- --ignored --test-thre
 
 One capture test writes to a block device. It runs only when
 `AIRSPY_RX_TEST_BLOCK_DEVICE` names one, and it overwrites the start
-of that device. Use a scratch device, for example a loop device over
-a scratch file. The file needs a size before the loop device is
-attached. One megabyte is enough.
+of that device. On Linux `scripts/test_block_device.sh` runs it on a
+loop device over a scratch file, as CI does. The script uses `sudo`
+to attach the loop device and to start the test binary, because
+opening a block device takes root.
+
+```sh
+bash scripts/test_block_device.sh
+```
+
+To use another scratch device, name it. A file behind a loop device
+needs a size before the device is attached. One megabyte is enough.
 
 ```sh
 AIRSPY_RX_TEST_BLOCK_DEVICE=/dev/loopN cargo test -p airspy-tools --bin airspy_rx -- \
