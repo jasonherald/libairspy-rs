@@ -13,7 +13,7 @@ use super::{
     record, start_file,
 };
 use crate::tests::scripted_selection;
-use crate::{Destination, StopReason, apply_byte_budget, wav_header_placeholder};
+use crate::{Destination, Durable, StopReason, apply_byte_budget, wav_header_placeholder};
 
 // The real-mode converter in airspy.c delivers (ADC - 2048) << 4
 // for INT16_REAL and the original ADC words for UINT16_REAL.
@@ -148,6 +148,12 @@ impl ShortWriter {
         } else {
             Destination::Wav(io::BufWriter::with_capacity(0, Box::new(self)))
         }
+    }
+}
+
+impl Durable for ShortWriter {
+    fn sync(&mut self) -> io::Result<()> {
+        self.file.sync()
     }
 }
 

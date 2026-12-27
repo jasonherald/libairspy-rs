@@ -263,7 +263,7 @@ that stopped the recording.
 | `WAV size limit reached` | The WAV size cap ended recording before a larger count, or no count was specified. |
 | `User cancel` | The tool received Ctrl-C or another handled termination signal. |
 | `Capture incomplete` | RX ended unexpectedly, for example after a disconnect or too many USB retries. |
-| `Capture output failed` | A write, flush or finalization failed. |
+| `Capture output failed` | A write, flush, sync or finalization failed. |
 
 A clean stop at either limit or by signal returns **0**. A signal may
 leave a shorter recording. Failed setup, unexpected RX termination,
@@ -365,6 +365,38 @@ Diagnostics on stderr are best effort. Each message waits at most
 write and further messages may be skipped, including warnings and the
 summary. This does not change the exit status or prevent bias cleanup
 and WAV finalization.
+
+### What status 0 says about a recording
+
+Before `airspy_rx` closes a named recording, an automatic WAV file or
+a file that stdout was redirected to, it asks the filesystem to put
+the recording on storage and waits for the answer. Status 0 and `done`
+then mean that every sample was written and that the filesystem
+reported it stored. If the filesystem could not store it, the tool
+prints `Failed to sync file: FILE: …` and `Capture output failed` and
+returns status 1.
+
+Through 0.4.6 the tool closed the file without asking. A filesystem
+can accept a write and fail to store it later, for example an NFS
+mount whose quota runs out. Such a recording ended with `done` and
+status 0
+([#254](https://github.com/jasonherald/libairspy-rs/issues/254)).
+The C tool ignores the result of `fclose` and reports success as well.
+
+The request is `fsync`. On macOS it is `F_FULLFSYNC`, which also
+empties the drive's cache, or `fsync` on a volume without it, such
+as an SMB mount. On Windows it is `FlushFileBuffers`. It returns once
+the filesystem has written what it still held in memory, so it can
+take much longer than a close. The tool waits for it as described under
+[When the output stops draining](#when-the-output-stops-draining):
+after one second it prints `Still waiting for FILE to close`, and
+Ctrl-C then ends the wait with status 1.
+
+A pipe, a FIFO, a terminal or a device is not synced, by name or as
+stdout. Status 0 says there that every sample was written to it. On
+Windows that includes stdout redirected to a file. An error that a
+filesystem keeps for the close itself, with nothing left to write, is
+still not seen.
 
 ### Checking recordings for dropped samples
 

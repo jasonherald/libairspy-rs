@@ -10,7 +10,9 @@ use super::super::prepare_output;
 use super::{
     FIXTURE_RATE_HZ, FakeRadio, SETTLED_IQ, Script, Step, block, capture_config, finalize, record,
 };
-use crate::{DeferredFile, Destination, SampleType, finalize_output, lock_shared, on_transfer};
+use crate::{
+    DeferredFile, Destination, Durable, SampleType, finalize_output, lock_shared, on_transfer,
+};
 
 #[cfg(target_os = "linux")]
 #[path = "pipes.rs"]
@@ -156,6 +158,12 @@ impl io::Seek for SlowClose {
 
 impl DeferredFile for SlowClose {
     fn begin(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Durable for SlowClose {
+    fn sync(&mut self) -> io::Result<()> {
         Ok(())
     }
 }
@@ -331,6 +339,12 @@ impl Write for SlowStart {
     }
 
     fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Durable for SlowStart {
+    fn sync(&mut self) -> io::Result<()> {
         Ok(())
     }
 }

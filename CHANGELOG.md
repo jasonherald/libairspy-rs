@@ -42,6 +42,25 @@ by crates.io publishes of `libairspy-rs`.
   injected into `close`. NFS and SMB were not tried
   ([#252](https://github.com/jasonherald/libairspy-rs/issues/252)).
 
+### Recordings that the filesystem did not store
+
+- `airspy_rx` now syncs a named recording, an automatic WAV file and
+  a file that stdout was redirected to before it closes them. When
+  the filesystem reports that it could not store the recording, the
+  tool prints `Failed to sync file: FILE: …` and `Capture output
+  failed` and returns status 1. It used to drop the file, and a drop
+  discards what the close reports. A filesystem that accepts a write
+  and fails to store it later, such as an NFS mount whose quota runs
+  out, could so leave an incomplete recording behind `done` and
+  status 0. The sync returns once the recording is on storage, which
+  takes longer than a close. The tool waits for it as for the close,
+  with the `Still waiting for FILE to close` notice after one second.
+  On macOS a volume without `F_FULLFSYNC` gets `fsync`. A pipe, a
+  FIFO, a terminal or a device is not synced. The failure and the fix
+  were reproduced on a FUSE mount that accepts every write and then
+  answers the sync and the close with `EDQUOT`. NFS was not tried
+  ([#254](https://github.com/jasonherald/libairspy-rs/issues/254)).
+
 ## [0.4.6] - 2026-12-27
 
 This release adds to the driver's API for applications that wrap it: a
