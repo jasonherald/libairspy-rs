@@ -329,6 +329,43 @@ or a subsequent start) returns `Error::StreamingThread`. The report sets
 adapter joined the workers during drop. Check the report for any OFF
 failure, then retry `stop_rx()` to confirm shutdown before maintenance.
 
+## Showing errors to a user
+
+`Error` prints the C constant and code in front of each description, as
+the C tools do: `AIRSPY_ERROR_NOT_FOUND (-5): device not found`. An
+application that shows errors to its user has two more accessors.
+
+`error.message()` is the description alone, here `device not found`.
+Print it with `{}` or call `to_string()`. For `Error::Usb` and
+`Error::Transfer` it is the text of the USB error, which can contain an
+error number of the operating system.
+
+`error.kind()` returns an `ErrorKind`, so that you can choose your own
+wording by cause. A radio that another program holds, a missing
+permission and an unplugged radio all arrive as `Error::Usb`. Their
+kinds differ, and you need no `nusb` type to tell them apart:
+
+```rust
+use libairspy_rs::{Error, ErrorKind};
+
+fn advice(error: &Error) -> String {
+    match error.kind() {
+        ErrorKind::InUse => "Close the other program that uses the radio.".into(),
+        ErrorKind::PermissionDenied => "Allow this user to access the radio.".into(),
+        ErrorKind::Disconnected => "Plug the radio in again.".into(),
+        // More kinds can be added, so keep a fallback.
+        _ => error.message().to_string(),
+    }
+}
+```
+
+`ErrorKind::InUse` means that something outside your handle holds the
+radio. `ErrorKind::Busy` is a conflict inside your own handle, such as
+changing the sample type while RX runs. The other kinds are
+`InvalidArgument`, `NotFound`, `Unsupported`, `Rejected` (the radio
+stalled a request), `TimedOut`, `Protocol` (an unusable answer),
+`Internal` and `Other`.
+
 ## SPI flash
 
 Keep raw reads and writes to 1–256 bytes per request, entirely within
