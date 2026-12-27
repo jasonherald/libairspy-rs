@@ -9,6 +9,22 @@ by crates.io publishes of `libairspy-rs`.
 
 ## [Unreleased]
 
+### Error messages and kinds
+
+- `Error::message()` returns the description of an error without the C
+  constant and its code, for an application that shows the error to its
+  user. `Error::NotFound` prints `AIRSPY_ERROR_NOT_FOUND (-5): device
+  not found`, and its message is `device not found`.
+- `Error::kind()` returns the new `ErrorKind`, a category to choose your
+  own wording by. `InUse` (another program holds the radio),
+  `PermissionDenied` and `Disconnected` all arrive as `Error::Usb` and
+  can now be told apart without a direct `nusb` dependency. `Busy` is a
+  conflict inside one handle. A stalled request is `Rejected` and a
+  request that ran into its timeout is `TimedOut`.
+- `Display`, `code()` and `name()` are unchanged, and the tools print
+  the same text as before
+  ([#259](https://github.com/jasonherald/libairspy-rs/issues/259)).
+
 ### Receiver limits
 
 - `libairspy_rs::device` now exports the receiver's limits, so an
