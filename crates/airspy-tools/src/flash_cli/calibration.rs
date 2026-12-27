@@ -59,7 +59,9 @@ pub(super) fn write_from_args<T: Flash>(
 mod tests {
     use super::*;
     use crate::calib_args::calib_command;
-    use crate::flash_cli::fake::{FakeFlash, FakeHandle, RECORD, RECORD_TRANSFER};
+    use crate::flash_cli::fake::{
+        FakeFlash, FakeHandle, RECORD, RECORD_TRANSFER, selection_failures,
+    };
 
     #[test]
     fn unconfirmed_calibration_never_opens_the_device_even_without_clap_validation() {
@@ -183,15 +185,7 @@ mod tests {
         let matches = calib_command()
             .try_get_matches_from(["t", "-w", "210", "--force"])
             .expect("parse calibration");
-        for error in [
-            SelectionError::Ambiguous,
-            SelectionError::Unidentified,
-            SelectionError::Device(libairspy_rs::Error::Busy),
-            SelectionError::Mismatch {
-                descriptor: 1,
-                board: 2,
-            },
-        ] {
+        for error in selection_failures() {
             let mut output = Vec::new();
             let result = write_from_args::<FakeHandle<'_>>(
                 &matches,

@@ -146,6 +146,41 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires exactly one idle Airspy"]
+    fn a_radio_held_by_another_handle_reports_in_use() {
+        use libairspy_rs::{Error, ErrorKind, SelectionError};
+
+        // A second handle stands in for another program. The operating
+        // system refuses its claim, and the error must name the radio.
+        let (held, serial) = Device::open_verified(None).expect("single verified radio");
+        let refused = Device::open_verified(Some(serial))
+            .map(|(_, serial)| serial)
+            .expect_err("a held radio cannot be claimed again");
+        let cause = match &refused {
+            SelectionError::Claim {
+                serial: named,
+                error,
+            } if *named == serial => Some(error),
+            _ => None,
+        };
+        assert!(matches!(cause, Some(Error::Usb(_))), "{refused:?}");
+        // The cause is "in use", which is not a conflict inside one
+        // handle. The unverified opens report the same cause. nusb 0.2.10
+        // reports a held WinUSB device as its kind "other" (issue #263).
+        if cfg!(not(windows)) {
+            let kinds = [
+                cause.map(Error::kind),
+                Device::open_serial(serial).err().as_ref().map(Error::kind),
+                Device::open().err().as_ref().map(Error::kind),
+            ];
+            assert_eq!(kinds, [Some(ErrorKind::InUse); 3]);
+        }
+        drop(held);
+        let (_device, reopened) = Device::open_verified(Some(serial)).expect("released radio");
+        assert_eq!(reopened, serial);
+    }
+
+    #[test]
     #[ignore = "requires Airspy hardware"]
     fn open_with_unknown_serial_reports_not_found() {
         let serials = list_devices().expect("list_devices");

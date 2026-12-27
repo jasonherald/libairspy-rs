@@ -1,7 +1,18 @@
 use super::super::verified::open_candidate;
-use super::{Device, Error, MockCandidate, SelectionError, wire};
+use super::{Device, Error, MockCandidate, Result, Scanned, SelectionError, UsbLocation, wire};
 
 const SERIAL: u64 = 0x1234_5678_90ab_cdef;
+
+/// A scan whose enumeration read no serial. The candidates sit at
+/// addresses 1, 2 and so on of one bus.
+pub(super) fn scan<const N: usize>(
+    opened: [Result<&MockCandidate>; N],
+) -> Vec<Scanned<&MockCandidate>> {
+    (1..)
+        .zip(opened)
+        .map(|(address, opened)| (UsbLocation::new("001", address, None), opened))
+        .collect()
+}
 
 fn assert_unclaimed(radios: &[&MockCandidate]) {
     for radio in radios {
@@ -22,12 +33,12 @@ fn zero_request_rejected_even_before_enumeration() {
 #[test]
 fn no_match_does_not_fall_back_to_any_available_radio() {
     assert!(matches!(
-        open_candidate::<&MockCandidate>([], None),
+        open_candidate(scan([]), None),
         Err(SelectionError::NoMatch)
     ));
     let other = MockCandidate::with_serial(7);
     assert!(matches!(
-        open_candidate([Ok(&other)], Some(SERIAL)),
+        open_candidate(scan([Ok(&other)]), Some(SERIAL)),
         Err(SelectionError::NoMatch)
     ));
     assert_unclaimed(&[&other]);
@@ -36,7 +47,7 @@ fn no_match_does_not_fall_back_to_any_available_radio() {
 #[test]
 fn single_board_is_checked_even_without_a_selector() {
     let target = MockCandidate::with_serial(SERIAL);
-    let (device, serial) = open_candidate([Ok(&target)], None).expect("sole radio");
+    let (device, serial) = open_candidate(scan([Ok(&target)]), None).expect("sole radio");
     assert_eq!(serial, SERIAL);
     assert_eq!(target.reads.get(), 1);
     assert_eq!(target.claims.get(), 1);
@@ -56,12 +67,15 @@ fn a_short_identity_cannot_verify_a_matching_descriptor() {
     let mut target = MockCandidate::with_serial(TARGET);
     let reply = target.board_reply.as_mut().expect("board identity");
     assert_eq!(reply.pop(), Some(0));
-    let error = open_candidate([Ok(&target)], Some(TARGET)).expect_err("short identity");
+    let error = open_candidate(scan([Ok(&target)]), Some(TARGET)).expect_err("short identity");
     assert!(matches!(
         error,
-        SelectionError::Device(Error::TransferLengthMismatch {
-            expected: wire::PARTID_SERIALNO_BYTES, actual,
-        }) if actual == wire::PARTID_SERIALNO_BYTES - 1
+        SelectionError::Identity {
+            serial: TARGET,
+            error: Error::TransferLengthMismatch {
+                expected: wire::PARTID_SERIALNO_BYTES, actual,
+            },
+        } if actual == wire::PARTID_SERIALNO_BYTES - 1
     ));
     assert_eq!(target.claims.get(), 1);
 }
@@ -72,7 +86,7 @@ fn verified_maintenance_remains_available_without_an_rx_rate_table() {
         missing_rates: true,
         ..MockCandidate::with_serial(SERIAL)
     };
-    let (mut device, serial) = open_candidate([Ok(&target)], Some(SERIAL)).expect("verified");
+    let (mut device, serial) = open_candidate(scan([Ok(&target)]), Some(SERIAL)).expect("verified");
     assert_eq!(serial, SERIAL);
     assert!(matches!(
         device.try_samplerates(),
@@ -107,7 +121,7 @@ fn missing_rates_cannot_bypass_a_serial_mismatch() {
         ..MockCandidate::with_serial(SERIAL)
     };
     assert!(matches!(
-        open_candidate([Ok(&target)], None),
+        open_candidate(scan([Ok(&target)]), None),
         Err(SelectionError::Mismatch { .. })
     ));
 }
@@ -117,8 +131,8 @@ fn explicit_serial_claims_only_the_match_after_the_full_scan() {
     let first = MockCandidate::with_serial(1);
     let target = MockCandidate::with_serial(SERIAL);
     let last = MockCandidate::with_serial(2);
-    let scan = [Ok(&first), Ok(&target), Ok(&last)];
-    let (_device, serial) = open_candidate(scan, Some(SERIAL)).expect("unique serial");
+    let radios = scan([Ok(&first), Ok(&target), Ok(&last)]);
+    let (_device, serial) = open_candidate(radios, Some(SERIAL)).expect("unique serial");
     assert_eq!(serial, SERIAL);
     assert_eq!(target.claims.get(), 1);
     assert_eq!(last.reads.get(), 1);
@@ -131,11 +145,11 @@ fn two_radios_or_a_duplicate_match_cannot_be_claimed() {
     let other = MockCandidate::with_serial(1);
     let duplicate = MockCandidate::with_serial(SERIAL);
     assert!(matches!(
-        open_candidate([Ok(&first), Ok(&other)], None),
+        open_candidate(scan([Ok(&first), Ok(&other)]), None),
         Err(SelectionError::Ambiguous)
     ));
     assert!(matches!(
-        open_candidate([Ok(&first), Ok(&other), Ok(&duplicate)], Some(SERIAL)),
+        open_candidate(scan([Ok(&first), Ok(&other), Ok(&duplicate)]), Some(SERIAL)),
         Err(SelectionError::Ambiguous)
     ));
     assert_unclaimed(&[&first, &other, &duplicate]);
@@ -146,8 +160,11 @@ fn a_failed_open_can_hide_a_duplicate_even_after_a_match() {
     let target = MockCandidate::with_serial(SERIAL);
     for requested in [None, Some(SERIAL)] {
         assert!(matches!(
-            open_candidate([Ok(&target), Err(Error::Busy)], requested),
-            Err(SelectionError::Device(Error::Busy))
+            open_candidate(scan([Ok(&target), Err(Error::Busy)]), requested),
+            Err(SelectionError::Open {
+                error: Error::Busy,
+                ..
+            })
         ));
     }
     assert_unclaimed(&[&target]);
@@ -170,12 +187,12 @@ fn unusable_descriptors_never_turn_into_an_implicit_match() {
             ..MockCandidate::default()
         };
         assert!(matches!(
-            open_candidate([Ok(&unknown)], None),
-            Err(SelectionError::Unidentified)
+            open_candidate(scan([Ok(&unknown)]), None),
+            Err(SelectionError::UnusableSerial { .. })
         ));
         assert!(matches!(
-            open_candidate([Ok(&target), Ok(&unknown)], Some(SERIAL)),
-            Err(SelectionError::Unidentified)
+            open_candidate(scan([Ok(&target), Ok(&unknown)]), Some(SERIAL)),
+            Err(SelectionError::UnusableSerial { .. })
         ));
         assert_unclaimed(&[&target, &unknown]);
     }
@@ -198,8 +215,8 @@ fn a_trailing_half_code_unit_never_identifies_a_board() {
         Err(Error::NotFound)
     ));
     assert!(matches!(
-        open_candidate([Ok(&target), Ok(&invalid)], Some(SERIAL)),
-        Err(SelectionError::Unidentified)
+        open_candidate(scan([Ok(&target), Ok(&invalid)]), Some(SERIAL)),
+        Err(SelectionError::UnusableSerial { .. })
     ));
     assert_unclaimed(&[&target, &invalid]);
 }
@@ -212,8 +229,11 @@ fn busy_target_never_falls_through_to_another_board() {
     };
     let other = MockCandidate::with_serial(1);
     assert!(matches!(
-        open_candidate([Ok(&busy), Ok(&other)], Some(SERIAL)),
-        Err(SelectionError::Device(Error::Busy))
+        open_candidate(scan([Ok(&busy), Ok(&other)]), Some(SERIAL)),
+        Err(SelectionError::Claim {
+            serial: SERIAL,
+            error: Error::Busy,
+        })
     ));
     assert_eq!(busy.claims.get(), 1);
     assert_unclaimed(&[&other]);
@@ -226,9 +246,15 @@ fn unreadable_or_mismatched_board_identity_blocks_flash_commands() {
             board_reply: board_serial.map(MockCandidate::identity_bytes),
             ..MockCandidate::with_serial(SERIAL)
         };
-        let error = open_candidate([Ok(&target)], None).expect_err("unverified board");
+        let error = open_candidate(scan([Ok(&target)]), None).expect_err("unverified board");
         match board_serial {
-            None => assert!(matches!(error, SelectionError::Device(Error::Transfer(_)))),
+            None => assert!(matches!(
+                error,
+                SelectionError::Identity {
+                    serial: SERIAL,
+                    error: Error::Transfer(_),
+                }
+            )),
             Some(actual) => assert!(matches!(error,
                 SelectionError::Mismatch { descriptor: SERIAL, board } if board == actual
             )),

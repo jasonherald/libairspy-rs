@@ -2,7 +2,44 @@
 //! are checked independently of the production constants.
 
 use super::program::{Flash, Target};
-use libairspy_rs::Error;
+use libairspy_rs::{Error, RadioRole, SelectionError, UsbLocation};
+
+/// Every way a verified open can fail. Neither writer may erase or
+/// program after any of them.
+pub(super) fn selection_failures() -> Vec<SelectionError> {
+    const SERIAL: u64 = 0x1234_5678_90AB_CDEF;
+    let radio = || UsbLocation::new("001", 8, None);
+    vec![
+        SelectionError::ZeroSerial,
+        SelectionError::Scan(Error::Busy),
+        SelectionError::Open {
+            radio: radio(),
+            role: RadioRole::Unknown,
+            error: Error::Busy,
+        },
+        SelectionError::UnusableSerial {
+            radio: radio(),
+            role: RadioRole::Unknown,
+        },
+        SelectionError::NoMatch,
+        SelectionError::Ambiguous,
+        SelectionError::Claim {
+            serial: SERIAL,
+            error: Error::Busy,
+        },
+        SelectionError::Identity {
+            serial: SERIAL,
+            error: Error::Busy,
+        },
+        SelectionError::Mismatch {
+            descriptor: SERIAL,
+            board: SERIAL + 1,
+        },
+        // The verified open no longer returns these two.
+        SelectionError::Unidentified,
+        SelectionError::Device(Error::Busy),
+    ]
+}
 
 // Airspy firmware v1.0.0-rc10-6, common/w25q80bv.h: W25Q80BV_PAGE_LEN.
 // The host caps xfer_len at this size in airspy_spiflash.c.

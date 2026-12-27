@@ -9,6 +9,32 @@ by crates.io publishes of `libairspy-rs`.
 
 ## [Unreleased]
 
+### Verified open errors
+
+- `Device::open_verified` now says which stage failed and which radio
+  the failure is about. `SelectionError` has five new variants: `Scan`
+  for a failed USB scan, `Open` for a connected Airspy that cannot be
+  opened, `UnusableSerial` for one whose serial descriptor is absent,
+  malformed or zero, `Claim` for a failed claim of the selected radio
+  and `Identity` for a failed read of its board identity.
+- `Open` and `UnusableSerial` name the radio by the new `UsbLocation`:
+  its bus, its device address and the serial that the operating system
+  read at enumeration, if any. The new `RadioRole` says whether that
+  radio is the requested one. `Claim` and `Identity` carry the serial of
+  the selected radio.
+- These failures no longer arrive as `SelectionError::Device` or
+  `SelectionError::Unidentified`, and `open_verified` returns neither
+  any more. Both variants remain, so existing code compiles, but a
+  `match` arm for `Device(error)` or `Unidentified` no longer receives
+  them. Add arms for the new variants. `Device` still wraps an `Error`
+  that you convert with `From`.
+- The messages of the earlier variants are unchanged. Where
+  `airspy_spiflash` and `airspy_calibrate` use a verified open, they
+  print the new messages for these failures, for example `cannot claim
+  the Airspy with serial 0x…: AIRSPY_ERROR_LIBUSB (-1000): interface is
+  busy (errno 16)`
+  ([#260](https://github.com/jasonherald/libairspy-rs/issues/260)).
+
 ### Error messages and kinds
 
 - `Error::message()` returns the description of an error without the C

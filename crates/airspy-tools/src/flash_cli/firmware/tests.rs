@@ -1,6 +1,7 @@
 use super::*;
-use crate::flash_cli::fake::{FakeFlash, FakeHandle, Fault, PAGE, SECTOR, image};
-use libairspy_rs::Error;
+use crate::flash_cli::fake::{
+    FakeFlash, FakeHandle, Fault, PAGE, SECTOR, image, selection_failures,
+};
 
 const SERIAL: u64 = 0x1234_5678_90AB_CDEF;
 
@@ -180,17 +181,7 @@ fn reset_handler_must_fit_in_the_zero_based_m4_rom_shadow() {
 
 #[test]
 fn target_selection_errors_stop_before_firmware_erase() {
-    for error in [
-        SelectionError::ZeroSerial,
-        SelectionError::NoMatch,
-        SelectionError::Unidentified,
-        SelectionError::Ambiguous,
-        SelectionError::Device(Error::Busy),
-        SelectionError::Mismatch {
-            descriptor: SERIAL,
-            board: SERIAL + 1,
-        },
-    ] {
+    for error in selection_failures() {
         let mut output = Vec::new();
         let result = update::<FakeHandle<'_>>(
             0,

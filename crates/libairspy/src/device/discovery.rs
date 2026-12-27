@@ -2,6 +2,7 @@
 //! The scan operates on opened candidates so it can run against
 //! test doubles without accessing the host USB bus.
 
+mod location;
 mod serial;
 mod verified;
 
@@ -14,6 +15,7 @@ use super::{AIRSPY_USB_PID, AIRSPY_USB_VID, Device, USB_INTERFACE, serial_filter
 use crate::error::{Error, Result};
 use crate::transport::{NusbTransport, UsbTransport};
 
+pub use location::{RadioRole, UsbLocation};
 pub use verified::SelectionError;
 
 /// Timeout for the serial string-descriptor reads. libusb's
@@ -35,10 +37,12 @@ trait Candidate {
     }
 }
 
-/// Enumeration errors apply to the whole scan. Open each matching device
-/// lazily so a failed open only affects that candidate and the scan can
-/// stop early for an unfiltered open.
-fn airspy_devices() -> Result<impl Iterator<Item = Result<nusb::Device>>> {
+/// One Airspy of a scan: where enumeration found it, and the result of
+/// opening it.
+type Scanned<C> = (UsbLocation, Result<C>);
+
+/// Enumeration errors apply to the whole scan.
+fn airspy_infos() -> Result<impl Iterator<Item = nusb::DeviceInfo>> {
     // Keep even accidental calls in library unit tests off the host USB
     // bus. The ignored integration tests link the regular library.
     if cfg!(test) {
@@ -46,8 +50,30 @@ fn airspy_devices() -> Result<impl Iterator<Item = Result<nusb::Device>>> {
     }
     Ok(nusb::list_devices()
         .wait()?
-        .filter(|info| info.vendor_id() == AIRSPY_USB_VID && info.product_id() == AIRSPY_USB_PID)
-        .map(|info| info.open().wait().map_err(Error::from)))
+        .filter(|info| info.vendor_id() == AIRSPY_USB_VID && info.product_id() == AIRSPY_USB_PID))
+}
+
+fn open(info: &nusb::DeviceInfo) -> Result<nusb::Device> {
+    info.open().wait().map_err(Error::from)
+}
+
+/// Open each matching device lazily so a failed open only affects that
+/// candidate and the scan can stop early for an unfiltered open.
+fn airspy_devices() -> Result<impl Iterator<Item = Result<nusb::Device>>> {
+    Ok(airspy_infos()?.map(|info| open(&info)))
+}
+
+/// The same lazy scan for a verified open, which names the radio that
+/// stopped it.
+fn located_airspy_devices() -> Result<impl Iterator<Item = Scanned<nusb::Device>>> {
+    Ok(airspy_infos()?.map(|info| {
+        let radio = UsbLocation::from_enumeration(
+            info.bus_id(),
+            info.device_address(),
+            info.serial_number(),
+        );
+        (radio, open(&info))
+    }))
 }
 
 /// Read an Airspy's serial the way the C library does
@@ -231,6 +257,7 @@ impl Device {
 
 #[cfg(test)]
 mod tests {
+    mod reports;
     mod selection;
 
     use super::*;
