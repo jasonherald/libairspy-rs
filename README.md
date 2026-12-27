@@ -349,6 +349,17 @@ These limits cover the tool's wait for its writer. A blocked OS write
 can remain in progress until the CLI exits. Opening a FIFO still waits
 for a reader before RX starts, with normal signal handling in effect.
 
+The exit itself is up to the kernel. It keeps a process while one of
+its threads is inside a filesystem call that it does not abandon, and
+it closes stdout once more as the process ends. So on a mount that has
+stopped answering, the tool prints the failure and settles on status 1,
+but the process can stay until the mount answers. On a FUSE mount
+whose flush took eight seconds, Ctrl-C after the notice printed the
+failure at once, and the process ended when the flush did. A mount
+that is slow on every close, even with nothing left to send, delays
+the exit by one more close after `done`. Neither is new: 0.4.6
+behaves the same on such a mount.
+
 Diagnostics on stderr are best effort. Each message waits at most
 200 ms. If the reader stalls, one message can wait behind the current
 write and further messages may be skipped, including warnings and the

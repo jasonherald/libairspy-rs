@@ -36,9 +36,10 @@ by crates.io publishes of `libairspy-rs`.
   prints `Still waiting for stdout to close`. From then on a stop
   request ends the wait with status 1. A pipe, a FIFO, a terminal or a
   device on stdout keeps the one-second limit. So does stdout on
-  Windows, where the tool does not tell a file from a pipe. The
-  failure was reproduced with a delay injected into `close`, not on
-  such a filesystem
+  Windows, where the tool does not tell a file from a pipe. `--help`
+  names both cases. The failure and the fix were reproduced on a FUSE
+  mount whose flush takes three seconds, and on the radio with a delay
+  injected into `close`. NFS and SMB were not tried
   ([#252](https://github.com/jasonherald/libairspy-rs/issues/252)).
 
 ## [0.4.6] - 2026-12-27

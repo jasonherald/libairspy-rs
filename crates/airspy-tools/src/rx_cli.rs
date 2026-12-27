@@ -66,11 +66,24 @@ fn capture_notice() -> String {
          Setup, RX, output or cleanup failures return 1.\n\
          Dropped frames are reported on stderr. Any reported loss sets exit status 1 after capture.\n\
          A sample write taking over one second also sets exit status 1.\n\
-         So does closing a pipe, FIFO, device or stdout that takes as long.\n\
-         A named file or WAV may take longer to close. Once the tool says so, Ctrl-C ends the wait\n\
-         with status 1.\n\
-         A stalled stderr reader may miss diagnostics."
+         {limits}\n\
+         A stalled stderr reader may miss diagnostics.",
+        limits = close_limits()
     )
+}
+
+/// Which outputs get one second to close, and which may take longer.
+/// Only Unix tells a file on stdout from a pipe there.
+fn close_limits() -> &'static str {
+    if cfg!(unix) {
+        "So does closing a pipe, FIFO, terminal or device that takes as long, by name or as stdout.\n\
+         A named file, a WAV or a file that stdout is redirected to may take longer to close.\n\
+         Once the tool says so, Ctrl-C ends the wait with status 1."
+    } else {
+        "So does closing a pipe, FIFO, device or stdout that takes as long.\n\
+         A named file or WAV may take longer to close. Once the tool says so, Ctrl-C ends the wait\n\
+         with status 1."
+    }
 }
 
 /// The `airspy_rx` command line — one field per C getopt flag (the
@@ -668,6 +681,33 @@ mod tests {
         ] {
             assert!(help.contains(text), "{help}");
         }
+    }
+
+    #[test]
+    fn help_says_which_outputs_may_take_longer_than_a_second_to_close() {
+        let help = Args::try_parse_from(["airspy_rx", "--help"])
+            .err()
+            .expect("help")
+            .to_string();
+        // Only Unix tells a file on stdout from a pipe there.
+        let limits: [&str; 2] = if cfg!(unix) {
+            [
+                "closing a pipe, FIFO, terminal or device that takes as long, by name or as stdout",
+                "A named file, a WAV or a file that stdout is redirected to may take longer to close",
+            ]
+        } else {
+            [
+                "closing a pipe, FIFO, device or stdout that takes as long",
+                "A named file or WAV may take longer to close",
+            ]
+        };
+        for text in limits {
+            assert!(help.contains(text), "{help}");
+        }
+        assert!(
+            help.contains("Once the tool says so, Ctrl-C ends the wait"),
+            "{help}"
+        );
     }
 
     #[test]
