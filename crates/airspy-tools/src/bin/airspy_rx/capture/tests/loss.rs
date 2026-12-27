@@ -9,7 +9,8 @@ use super::{
     FIXTURE_RATE_HZ, FakeRadio, SETTLED_IQ, Script, Step, capture_config, finalize, record,
 };
 use crate::{
-    SampleType, StopReason, Transfer, on_transfer, open_output_with_stdout, report_capture,
+    Destination, SampleType, StopReason, Transfer, on_transfer, open_output_with_stdout,
+    report_capture,
 };
 use libairspy_rs::Samples;
 
@@ -31,7 +32,8 @@ fn check_counts(kind: &str, packing: &str, expected_bytes: usize) {
     // Two full blocks and half the last one. Every preceding gap counts.
     let config = capture_config(&["-t", kind, "-p", packing, "-n", "40"]);
     let (mut reader, writer) = io::pipe().expect("stdout pipe");
-    let output = open_output_with_stdout(&config, || Ok(writer)).expect("stdout");
+    let output =
+        open_output_with_stdout(&config, || Ok(Destination::stream(writer))).expect("stdout");
     let mut state = prepare_output(&config, output, FIXTURE_RATE_HZ).expect("setup");
     state.settling_frames = 1;
     let shared = Mutex::new(state);

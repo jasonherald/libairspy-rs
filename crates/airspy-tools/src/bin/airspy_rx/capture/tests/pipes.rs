@@ -85,14 +85,14 @@ fn check_shutdown(script: &Script, mode: &str) {
 
 fn child_config(mode: &str, directory: &std::path::Path) -> Config {
     let bias = if mode == "progress" { "0" } else { "1" };
-    let count = if matches!(mode, "stdout" | "stdout-lock") {
+    let count = if matches!(mode, "stdout" | "stdout-lock" | "stdout-file") {
         "1"
     } else {
         "2"
     };
     let mut config = capture_config(&["-b", bias, "-n", count]);
     if mode.starts_with("stdout") {
-        if mode != "stdout-lock" {
+        if !matches!(mode, "stdout-lock" | "stdout-file") {
             fill(io::stdout());
         }
     } else {
@@ -125,10 +125,16 @@ fn child(mode: &str) -> i32 {
         FIXTURE_RATE_HZ,
         |config| {
             if mode == "stdout-write" {
-                Ok(Destination::stream(InterruptingWriter))
-            } else {
-                open_output(config)
+                return Ok(Destination::stream(InterruptingWriter));
             }
+            let output = open_output(config)?;
+            // Only a regular file on stdout is finished like a recording.
+            assert_eq!(
+                matches!(output, Destination::Redirected(_)),
+                mode == "stdout-file",
+                "{mode}"
+            );
+            Ok(output)
         },
         install_signal_handler,
         &&DO_EXIT,
@@ -201,4 +207,32 @@ fn connected_pipes_cannot_hold_up_exit() {
     run_child("progress", 0);
     run_child("stderr", 0);
     run_child("off-error", 1);
+}
+
+#[test]
+fn a_regular_file_on_stdout_takes_every_sample() {
+    if let Ok(mode) = std::env::var(CHILD) {
+        std::process::exit(child(&mode));
+    }
+    let directory = tempfile::tempdir().expect("capture directory");
+    let path = directory.path().join("capture.iq");
+    // The shell opens `airspy_rx -r - > capture.iq` like this.
+    let redirect = fs::File::create(&path).expect("redirect");
+    let result = Command::new("/proc/self/exe")
+        .args([
+            "--exact",
+            "capture::tests::stall::pipes::a_regular_file_on_stdout_takes_every_sample",
+            "--nocapture",
+        ])
+        .env(CHILD, "stdout-file")
+        .stdout(redirect)
+        .stderr(Stdio::piped())
+        .output()
+        .expect("run capture");
+    let log = String::from_utf8_lossy(&result.stderr);
+    assert_eq!(result.status.code(), Some(0), "{log}");
+    assert!(log.lines().any(|line| line == "done"), "{log}");
+    // The test harness announces the test on stdout before it runs.
+    let recorded = fs::read(&path).expect("recording");
+    assert!(recorded.ends_with(SETTLED_IQ.map(i16::to_le_bytes).as_flattened()));
 }

@@ -350,7 +350,12 @@ trait DeferredFile: Write + Send {
 }
 
 enum Destination {
+    /// A pipe, a FIFO, a terminal or a device. A reader drains it.
     Stream(Box<dyn Write + Send>),
+    /// Stdout that the shell redirected to a regular file. The shell
+    /// truncated or created it, so nothing is left to start. Nothing
+    /// drains it, so it is closed like a named recording.
+    Redirected(Box<dyn Write + Send>),
     File(Box<dyn DeferredFile>),
     Wav(BufWriter<Box<dyn WavFile>>),
 }
@@ -358,6 +363,10 @@ enum Destination {
 impl Destination {
     fn stream(writer: impl Write + Send + 'static) -> Self {
         Self::Stream(Box::new(writer))
+    }
+
+    fn redirected(writer: impl Write + Send + 'static) -> Self {
+        Self::Redirected(Box::new(writer))
     }
 
     fn file(file: impl DeferredFile + 'static) -> Self {
@@ -370,7 +379,7 @@ impl Destination {
 
     fn writer(&mut self) -> &mut dyn Write {
         match self {
-            Self::Stream(writer) => writer.as_mut(),
+            Self::Stream(writer) | Self::Redirected(writer) => writer.as_mut(),
             Self::File(file) => file.as_mut(),
             Self::Wav(writer) => writer,
         }
@@ -379,7 +388,7 @@ impl Destination {
     fn begin(&mut self) -> io::Result<()> {
         match self {
             Self::File(file) => file.begin(),
-            Self::Stream(_) | Self::Wav(_) => Ok(()),
+            Self::Stream(_) | Self::Redirected(_) | Self::Wav(_) => Ok(()),
         }
     }
 }
@@ -389,9 +398,9 @@ fn open_output(config: &Config) -> Result<Destination, ()> {
     open_output_with_stdout(config, output::stdout)
 }
 
-fn open_output_with_stdout<W: Write + Send + 'static>(
+fn open_output_with_stdout(
     config: &Config,
-    stdout: impl FnOnce() -> io::Result<W>,
+    stdout: impl FnOnce() -> io::Result<Destination>,
 ) -> Result<Destination, ()> {
     let report = |err| rx_diagnostic!("Failed to open file: {}: {err}", config.path);
     if config.receive_wav {
@@ -404,10 +413,7 @@ fn open_output_with_stdout<W: Write + Send + 'static>(
             });
     }
     if config.path == "-" {
-        return Ok(Destination::stream(BufWriter::with_capacity(
-            FD_BUFFER_SIZE,
-            stdout().map_err(report)?,
-        )));
+        return stdout().map_err(report);
     }
     output::open(&config.path).map_err(report)
 }
@@ -573,10 +579,15 @@ fn finalize_output(
         return false;
     };
     let announce = || {
+        // `-r -` names no file. The shell chose it with a redirect.
+        let name = if config.path == "-" {
+            "stdout"
+        } else {
+            &config.path
+        };
         rx_diagnostic!(
-            "Still waiting for {} to close. \
-             Ctrl-C ends the wait and can leave the recording incomplete.",
-            config.path
+            "Still waiting for {name} to close. \
+             Ctrl-C ends the wait and can leave the recording incomplete."
         );
     };
     let result = match writer.finish(config.wav_params, wav_sample_per_sec, stop, announce) {

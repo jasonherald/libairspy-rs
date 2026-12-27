@@ -24,6 +24,23 @@ by crates.io publishes of `libairspy-rs`.
   It was not measured on a radio
   ([#235](https://github.com/jasonherald/libairspy-rs/issues/235)).
 
+### Stdout redirected to a file
+
+- `airspy_rx -r - > FILE` now waits for the file to close for as long
+  as its filesystem needs, like a named recording. Stdout used to get
+  one second for its final flush and close, whatever it was connected
+  to. Linux asks a filesystem to flush a file on every close, and NFS,
+  SMB and FUSE send their cached data then. So a capture with every
+  sample written could end with `output stalled for one second,
+  recording may be incomplete` and status 1. After one second the tool
+  prints `Still waiting for stdout to close`. From then on a stop
+  request ends the wait with status 1. A pipe, a FIFO, a terminal or a
+  device on stdout keeps the one-second limit. So does stdout on
+  Windows, where the tool does not tell a file from a pipe. The
+  failure was reproduced with a delay injected into `close`, not on
+  such a filesystem
+  ([#252](https://github.com/jasonherald/libairspy-rs/issues/252)).
+
 ## [0.4.6] - 2026-12-27
 
 This release adds to the driver's API for applications that wrap it: a
