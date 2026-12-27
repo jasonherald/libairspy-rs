@@ -7,6 +7,7 @@
 
 use core::time::Duration;
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
 
 use nusb::transfer::{Buffer, Completion, ControlIn, ControlOut, TransferError};
@@ -189,6 +190,28 @@ pub(crate) struct SimulatedTransport {
     stream: Mutex<VecDeque<Scripted>>,
     /// Wakes a waiting reader when the test queues an outcome.
     queued: Condvar,
+    /// A reader holds the bulk endpoint.
+    receiving: AtomicBool,
+}
+
+/// The radio's one bulk endpoint, held until the reader leaves, also by
+/// unwinding. One script cannot pace two streams: each outcome waits for
+/// the queue of the stream that takes it.
+struct EndpointClaim<'a>(&'a AtomicBool);
+
+impl<'a> EndpointClaim<'a> {
+    fn take(receiving: &'a AtomicBool) -> Option<Self> {
+        receiving
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .ok()
+            .map(|_| Self(receiving))
+    }
+}
+
+impl Drop for EndpointClaim<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
 }
 
 /// A panic in a test must not hide the state from its assertions.
@@ -203,6 +226,7 @@ impl SimulatedTransport {
             control: Mutex::default(),
             stream: Mutex::default(),
             queued: Condvar::new(),
+            receiving: AtomicBool::new(false),
         }
     }
 
@@ -291,9 +315,12 @@ impl UsbTransport for SimulatedTransport {
             request.index,
             request.length,
         ))?;
-        Ok(control
+        let mut reply = control
             .reply(command)
-            .unwrap_or_else(|| self.identity.reply(command, &request)))
+            .unwrap_or_else(|| self.identity.reply(command, &request));
+        // A USB device cannot send more than wLength in the data stage.
+        reply.truncate(usize::from(request.length));
+        Ok(reply)
     }
 
     fn clear_halt(&self, _endpoint: u8) -> Result<()> {
@@ -307,6 +334,9 @@ impl UsbTransport for SimulatedTransport {
         buffer_size: usize,
         startup: &mut ReaderStartup,
     ) -> Result<()> {
+        let Some(_claim) = EndpointClaim::take(&self.receiving) else {
+            return Err(Error::Busy);
+        };
         let mut endpoint = SimulatedEndpoint {
             radio: self,
             shared,
@@ -387,6 +417,8 @@ impl BulkEndpoint for SimulatedEndpoint<'_> {
 
 #[cfg(test)]
 mod tests {
+    use nusb::transfer::{ControlType, Recipient};
+
     use super::*;
 
     #[test]
@@ -398,6 +430,34 @@ mod tests {
         assert_eq!(COMMANDS.len(), usize::from(crate::commands::CMD_MAX) + 1);
         assert_eq!(command(crate::commands::CMD_MAX + 1), Command::Invalid);
         assert_eq!(command(u8::MAX), Command::Invalid);
+    }
+
+    fn read(radio: &SimulatedTransport, command: Command, length: u16) -> Vec<u8> {
+        let request = ControlIn {
+            control_type: ControlType::Vendor,
+            recipient: Recipient::Device,
+            request: command as u8,
+            value: 0,
+            index: 0,
+            length,
+        };
+        radio.read_control(request, Duration::ZERO).expect("reply")
+    }
+
+    #[test]
+    fn a_reply_is_never_longer_than_the_host_asked_for() {
+        let radio = SimulatedTransport::new(Identity {
+            serial: 1,
+            samplerates: vec![10_000_000],
+            version: "AirSpy NOS test".to_owned(),
+        });
+        // A USB device cannot send more than wLength in the data stage.
+        radio.set_reply(Command::BoardIdRead, vec![7, 8, 9]);
+        assert_eq!(read(&radio, Command::BoardIdRead, 1), [7]);
+        assert_eq!(read(&radio, Command::VersionStringRead, 6), *b"AirSpy");
+        assert_eq!(read(&radio, Command::BoardPartIdSerialNoRead, 4), [0; 4]);
+        // A shorter reply stays short.
+        assert_eq!(read(&radio, Command::BoardIdRead, 8), [7, 8, 9]);
     }
 
     /// Whether each kind of outcome may complete now: a lossless block,

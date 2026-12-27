@@ -452,6 +452,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (blocks, received) = mpsc::channel();
     device.start_rx(move |transfer| blocks.send(transfer.dropped_samples).is_ok())?;
     assert_eq!(received.iter().count(), 3);
+    // Join the workers. The reader switches the receiver off as it ends.
+    device.stop_rx()?;
     let report = device.rx_termination().expect("the stream ended");
     assert_eq!(report.reason, RxStopReason::Transfer(TransferError::Disconnected));
 
@@ -474,11 +476,22 @@ test gives the same result on every run, however slow the callback is.
 To test how your code handles lost samples, `flood_blocks` sends blocks
 without waiting.
 
+Two limits apply, as on a real radio. A stream that stops discards the
+blocks that it has taken and not yet delivered, so wait in the callback
+for the blocks a test needs before it stops the stream. And the radio
+serves one stream at a time: while one device receives, another device
+of the same radio gets `Error::Busy` from its start.
+
 `SimulatedRadio` answers every vendor request. By default it reports the
 serial, sample rates and firmware version it was built with, and zeros
 for everything else. `set_reply` replaces the reply to one command. It
 is a scripted peer and no model of the firmware: it checks no ranges and
 reads back nothing that was written.
+
+`requests()` returns what the driver sent, including what its worker
+threads send. When a stream ends by itself, the reader switches the
+receiver off shortly after the callback is dropped. Call `stop_rx()`,
+which joins the workers, before a test compares the end of the log.
 
 The feature adds no dependency and changes no existing function.
 `Device::open`, `Device::open_verified` and `list_devices` still scan the

@@ -327,6 +327,30 @@ mod tests {
     }
 
     #[test]
+    fn a_second_stream_on_the_same_radio_is_refused() {
+        bounded(|| {
+            let radio = SimulatedRadio::r2();
+            let mut first = radio.open();
+            let mut second = radio.open();
+            let (blocks, received) = mpsc::channel();
+            first
+                .start_rx(move |_| blocks.send(()).is_ok())
+                .expect("start");
+
+            let error = second.start_rx(|_| true).expect_err("already receiving");
+            assert!(matches!(error, Error::Busy), "{error}");
+            assert!(!second.is_streaming());
+            // The first stream goes on and still gets the script.
+            radio.queue_blocks(1);
+            received.recv_timeout(WAIT).expect("block");
+
+            first.stop_rx().expect("stop");
+            second.start_rx(|_| true).expect("the radio is free again");
+            second.stop_rx().expect("stop");
+        });
+    }
+
+    #[test]
     fn dropping_a_streaming_device_ends_the_stream() {
         bounded(|| {
             let radio = SimulatedRadio::r2();

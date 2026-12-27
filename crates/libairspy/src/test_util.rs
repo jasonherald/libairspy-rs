@@ -60,6 +60,13 @@
 //! before or after the stream starts. Between blocks the stream is idle,
 //! and that idle time does not count against the driver's retry limit.
 //!
+//! Two things end that guarantee, as they do on a real radio. A stream
+//! that stops discards what it has taken from the queue and not yet
+//! delivered, so wait in the callback for the blocks that a test needs
+//! before it stops the stream. And the radio serves one stream at a time:
+//! while one device receives, another device of the same radio gets
+//! [`Error::Busy`](crate::Error::Busy) from its start.
+//!
 //! It is a scripted peer and no model of the firmware. It checks no
 //! ranges, keeps no state between requests and reads back nothing that
 //! was written. [`Device::open`], [`Device::open_serial`],
@@ -128,7 +135,9 @@ impl SimulatedRadio {
     /// reads the sample rates and switches packing off.
     ///
     /// Each call returns a new handle to the same radio. Unlike a real
-    /// radio, this one does not refuse a second handle.
+    /// radio, this one does not refuse a second handle. It refuses a
+    /// second stream: while one device receives, another device's start
+    /// returns [`Error::Busy`](crate::Error::Busy).
     #[must_use]
     pub fn open(&self) -> Device {
         Device::from_transport(Arc::clone(&self.transport) as _)
@@ -142,6 +151,11 @@ impl SimulatedRadio {
 
     /// Every vendor request received so far, oldest first. Opening the
     /// device and dropping it send requests too.
+    ///
+    /// So do the driver's worker threads. When a stream ends by itself,
+    /// the reader switches the receiver off some time after the callback
+    /// was dropped. Call [`Device::stop_rx`] first, which joins the
+    /// workers, if a test compares the end of the log.
     #[must_use]
     pub fn requests(&self) -> Vec<VendorRequest> {
         self.transport.requests()
@@ -176,6 +190,9 @@ impl SimulatedRadio {
     /// A running stream receives them in order and loses none: the radio
     /// sends a block once the driver has room for it. Blocks that are
     /// queued while the receiver is off wait for the next stream.
+    ///
+    /// A stream that stops discards the blocks that it has taken and not
+    /// yet delivered, and [`Self::queued_blocks`] no longer counts those.
     pub fn queue_blocks(&self, count: usize) {
         self.transport.queue_blocks(count, 0, Pacing::Lossless);
     }
@@ -212,7 +229,8 @@ impl SimulatedRadio {
     /// [`RxStopReason::RetryLimit`](crate::RxStopReason::RetryLimit).
     ///
     /// The transfer fails once the callback has returned for every block
-    /// queued before it, so those blocks are delivered first.
+    /// queued before it, so those blocks are delivered first. A failure
+    /// that the stream takes just as it stops is discarded like a block.
     pub fn fail_stream(&self, error: TransferError) {
         self.transport.fail_stream(error);
     }

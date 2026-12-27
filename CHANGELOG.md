@@ -16,9 +16,10 @@ by crates.io publishes of `libairspy-rs`.
   of applications and libraries that use the driver. A test queues
   sample blocks and stream failures, makes a chosen vendor request
   fail, replaces the reply to a request and reads back the requests
-  that the driver sent. Queued blocks arrive in order and none is lost,
-  so a test gives the same result on every run. `flood_blocks` makes
-  the consumer fall behind on purpose.
+  that the driver sent. A running stream receives queued blocks in
+  order and loses none, so a test gives the same result on every run.
+  `flood_blocks` makes the consumer fall behind on purpose. The radio
+  serves one stream at a time.
 - The feature is off by default and adds no dependency. With it off,
   the public API is unchanged. With it on, no existing function behaves
   differently: `Device::open`, `Device::open_verified` and
