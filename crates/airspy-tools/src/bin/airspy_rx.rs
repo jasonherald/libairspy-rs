@@ -337,13 +337,25 @@ fn open_configured_device<D: ReceiverSetup>(
     Ok((device, wav_sample_per_sec))
 }
 
+/// A regular file that can say whether the filesystem stored what was
+/// written to it.
+trait Durable {
+    /// Called on the output worker once, after the last write and before
+    /// the file is dropped.
+    fn sync(&mut self) -> io::Result<()>;
+}
+
 // Only WAV needs a seekable file. Stdout, FIFOs and devices remain streams.
-trait WavFile: Write + Seek + Send {}
-impl<T: Write + Seek + Send> WavFile for T {}
+trait WavFile: Write + Seek + Send + Durable {}
+impl<T: Write + Seek + Send + Durable> WavFile for T {}
+
+// Stdout that the shell redirected to a regular file needs no start.
+trait RedirectedFile: Write + Send + Durable {}
+impl<T: Write + Send + Durable> RedirectedFile for T {}
 
 // A failed tune or RX startup must leave an earlier recording alone.
 // A regular file is opened during setup and started once samples flow.
-trait DeferredFile: Write + Send {
+trait DeferredFile: Write + Send + Durable {
     /// Truncate the existing file or create the new one. Called on the
     /// output worker, at most once and before any sample is written.
     fn begin(&mut self) -> io::Result<()>;
@@ -355,7 +367,7 @@ enum Destination {
     /// Stdout that the shell redirected to a regular file. The shell
     /// truncated or created it, so nothing is left to start. Nothing
     /// drains it, so it is closed like a named recording.
-    Redirected(Box<dyn Write + Send>),
+    Redirected(Box<dyn RedirectedFile>),
     File(Box<dyn DeferredFile>),
     Wav(BufWriter<Box<dyn WavFile>>),
 }
@@ -365,8 +377,8 @@ impl Destination {
         Self::Stream(Box::new(writer))
     }
 
-    fn redirected(writer: impl Write + Send + 'static) -> Self {
-        Self::Redirected(Box::new(writer))
+    fn redirected(file: impl RedirectedFile + 'static) -> Self {
+        Self::Redirected(Box::new(file))
     }
 
     fn file(file: impl DeferredFile + 'static) -> Self {
@@ -379,7 +391,8 @@ impl Destination {
 
     fn writer(&mut self) -> &mut dyn Write {
         match self {
-            Self::Stream(writer) | Self::Redirected(writer) => writer.as_mut(),
+            Self::Stream(writer) => writer.as_mut(),
+            Self::Redirected(file) => file.as_mut(),
             Self::File(file) => file.as_mut(),
             Self::Wav(writer) => writer,
         }
@@ -597,12 +610,17 @@ fn finalize_output(
             return false;
         }
     };
-    if let Some(err) = result.flush_error {
+    if let Some(err) = result.flush {
         rx_diagnostic!("Failed to write file: {}: {err}", config.path);
         ok = false;
     }
-    if let Some(err) = result.header_error {
+    if let Some(err) = result.header {
         rx_diagnostic!("Cannot finalize {}: {err}", config.path);
+        ok = false;
+    }
+    // Every write was accepted. The filesystem did not store them all.
+    if let Some(err) = result.sync {
+        rx_diagnostic!("Failed to sync file: {}: {err}", config.path);
         ok = false;
     }
     ok

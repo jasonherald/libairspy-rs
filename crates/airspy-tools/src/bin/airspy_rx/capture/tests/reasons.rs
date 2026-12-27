@@ -10,6 +10,7 @@ use libairspy_rs::{Error, RxRetryCause, RxStopReason, TransferError};
 
 use super::super::{record_prepared, setup_capture};
 use super::stall::{SlowClose, announced};
+use super::unstored::unstored_capture;
 use super::{
     FIXTURE_RATE_HZ, FakeRadio, SETTLED_IQ, Script, Step, WATCHDOG, capture_config, command,
     interrupt, record, stop_with,
@@ -153,6 +154,25 @@ fn stuck_close(stdout: bool) -> i32 {
     })
 }
 
+/// Every sample is written. The filesystem then reports that it did not
+/// store them.
+fn unstored(case: &str) -> i32 {
+    let mut config = capture_config(&["-n", "1"]);
+    let (status, _) = match case {
+        "unstored-stdout" => unstored_capture(&config, Destination::redirected),
+        "unstored-wav" => {
+            config = capture_config(&["-w", "-n", "1"]);
+            config.path = "recording.wav".into();
+            unstored_capture(&config, Destination::wav)
+        }
+        _ => {
+            config.path = "recording.iq".into();
+            unstored_capture(&config, Destination::file)
+        }
+    };
+    status
+}
+
 fn receiver_failure(case: &str) -> i32 {
     let mut script = Script::default();
     if case == "race" {
@@ -199,6 +219,7 @@ fn run(case: &str) -> i32 {
         "stuck" => return stuck_close(false),
         "closing-stdout" => return slow_close(true),
         "stuck-stdout" => return stuck_close(true),
+        "unstored" | "unstored-stdout" | "unstored-wav" => return unstored(case),
         _ => return receiver_failure(case),
     };
     command::command(&Script {
@@ -308,6 +329,18 @@ fn capture_exit_status_and_messages() {
     check("stop", 1, &["airspy_stop_rx() failed"]);
     for case in ["write", "flush"] {
         check(case, 1, &["Failed to write file", "Capture output failed"]);
+    }
+}
+
+#[test]
+fn a_recording_that_the_filesystem_did_not_store_fails_and_names_the_file() {
+    for (case, name) in [
+        ("unstored", "recording.iq"),
+        ("unstored-stdout", "-"),
+        ("unstored-wav", "recording.wav"),
+    ] {
+        let failure = format!("Failed to sync file: {name}: disk quota exceeded");
+        check(case, 1, &[&failure, "Capture output failed"]);
     }
 }
 

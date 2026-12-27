@@ -7,8 +7,8 @@ use airspy_tools::wav::WAV_HEADER_LEN;
 use libairspy_rs::{Error, RxStopReason, Samples, commands::SampleType};
 
 use super::{Radio, ReceiverStop, Session, Transfer, record};
-use crate::Destination;
 use crate::tests::capture_config;
+use crate::{Destination, Durable};
 use Step::{Data, Flush, Handler, Header, Off, On, Open, Ready, Start, Stop, Stream, Tune, Worker};
 
 #[path = "tests/command.rs"]
@@ -24,6 +24,8 @@ mod packed;
 mod reasons;
 #[path = "tests/stall.rs"]
 mod stall;
+#[path = "tests/unstored.rs"]
+mod unstored;
 #[path = "tests/wav.rs"]
 mod wav;
 #[path = "tests/wav_files.rs"]
@@ -135,6 +137,19 @@ impl Script {
             || self.install_handler(),
             &self.interrupted,
         )
+    }
+}
+
+// An output in memory has no storage that could fail later.
+impl Durable for Script {
+    fn sync(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<T> Durable for io::Cursor<T> {
+    fn sync(&mut self) -> io::Result<()> {
+        Ok(())
     }
 }
 

@@ -12,7 +12,9 @@ use super::{
     record,
 };
 use crate::tests::{assert_wav_rates, scripted_selection};
-use crate::{Config, Destination, open_output, wav_header_finalized, wav_header_placeholder};
+use crate::{
+    Config, Destination, Durable, open_output, wav_header_finalized, wav_header_placeholder,
+};
 
 // A replacement large enough to pass both the header and alignment checks.
 const ONE_FRAME_FILE: usize = WAV_HEADER_LEN + size_of_val(&SETTLED_IQ);
@@ -215,6 +217,8 @@ enum Failure {
     Write(Stage),
     Flush(Stage),
     Seek(SeekFrom),
+    /// Every write succeeded. The filesystem then did not store them.
+    Sync,
 }
 
 struct FaultyFile {
@@ -243,6 +247,13 @@ impl Write for FaultyFile {
         self.file.flush()?;
         self.stage = Stage::Samples;
         Ok(())
+    }
+}
+
+impl Durable for FaultyFile {
+    fn sync(&mut self) -> io::Result<()> {
+        self.check(Failure::Sync)?;
+        self.file.sync()
     }
 }
 
@@ -283,6 +294,17 @@ fn failed_placeholder_never_reaches_the_receiver() {
     let (bytes, script) = failed_capture(Failure::Flush(Stage::Placeholder));
     assert_eq!(bytes, wav_header_placeholder());
     assert_eq!(script.steps(), []);
+}
+
+#[test]
+fn a_wav_file_that_was_not_stored_fails_with_a_complete_header() {
+    let (bytes, script) = failed_capture(Failure::Sync);
+    assert!(script.steps().ends_with(&[Off, Stop]));
+    let (header, samples) = bytes.split_at(WAV_HEADER_LEN);
+    assert_eq!(samples, SETTLED_IQ.map(i16::to_le_bytes).as_flattened());
+    let params = capture_config(&["-w"]).wav_params;
+    let finalized = wav_header_finalized(ONE_FRAME_FILE as u64, &params, FIXTURE_RATE_HZ);
+    assert_eq!(header, finalized.expect("one complete frame"));
 }
 
 #[test]

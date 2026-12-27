@@ -105,9 +105,11 @@ impl Worker {
     }
 }
 
+/// What failed while the output was finished, step by step.
 pub(super) struct Completion {
-    pub(super) flush_error: Option<io::Error>,
-    pub(super) header_error: Option<io::Error>,
+    pub(super) flush: Option<io::Error>,
+    pub(super) header: Option<io::Error>,
+    pub(super) sync: Option<io::Error>,
 }
 
 /// Wait up to `limit` for the worker's reply. `None` means that the
@@ -129,10 +131,12 @@ fn wait<T>(reply: &Receiver<T>) -> io::Result<T> {
     })
 }
 
-/// Wait for a regular file to close, for as long as its filesystem needs.
+/// Wait for a regular file to be synced and closed, for as long as its
+/// filesystem needs.
 ///
 /// Nothing drains a regular file, so a slow close is no stalled reader.
-/// It can outlast [`OUTPUT_TIMEOUT`] with every sample written. btrfs
+/// It can outlast [`OUTPUT_TIMEOUT`] with every sample written. The
+/// sync in [`finish`] waits until the recording is on storage. btrfs
 /// flushes a file on close after it was truncated, and a network
 /// filesystem sends its cached data then. A close also queues behind the
 /// truncation of a large recording.
@@ -257,9 +261,10 @@ impl Writer {
         Ok((self, result))
     }
 
-    /// Flush and close the destination. A regular file is waited for as
-    /// [`wait_for_file`] describes. Without `stop` nobody can end that
-    /// wait, so the file gets the limit of a stream.
+    /// Flush and close the destination, as [`finish`] describes. A
+    /// regular file is waited for as [`wait_for_file`] describes. Without
+    /// `stop` nobody can end that wait, so the file gets the limit of a
+    /// stream.
     pub(super) fn finish(
         self,
         params: WavParams,
@@ -293,29 +298,53 @@ fn write_placeholder(destination: &mut Destination) -> io::Result<()> {
     Ok(())
 }
 
+/// Flush what is buffered, finish a WAV header, and close.
+///
+/// A regular file is synced before it is dropped. Dropping a `File`
+/// closes it and discards the result, and a filesystem may say only
+/// then that it could not store an earlier write. NFS sends its cached
+/// data when a file is closed, and a quota can run out there. The
+/// standard library names `sync_all` for an error that must be seen.
+/// `File` has no close that returns one, and closing its descriptor by
+/// hand is `unsafe`.
+///
+/// The cost: a sync returns once the recording is on storage, where a
+/// close leaves that to the kernel. The tool waits for it as it waits
+/// for the close, under [`wait_for_file`]. An error that a filesystem
+/// keeps for the close itself, with nothing left to write, is still
+/// not seen.
+///
+/// The directory that holds a new recording is not synced, so this
+/// reports errors and promises nothing about a power loss. That sync
+/// needs a handle that may list the directory, which a capture does
+/// not otherwise need, and the recording may have been moved since.
+///
+/// `airspy_rx.c` ignores the result of `fclose` and reports success.
 fn finish(mut destination: Destination, params: WavParams, rate: u32) -> Completion {
-    let flush_error = destination.writer().flush().err();
-    let header_error = match destination {
-        Destination::Stream(stream) | Destination::Redirected(stream) => {
+    let flush = destination.writer().flush().err();
+    let mut header = None;
+    let sync = match destination {
+        // Not synced. `fsync` has nothing to do for a pipe, a FIFO or a
+        // terminal and answers `EINVAL`, and a device named with `-r`
+        // keeps the second that a stream has to close.
+        Destination::Stream(stream) => {
             drop(stream);
             None
         }
-        Destination::File(file) => {
-            drop(file);
-            None
-        }
+        Destination::Redirected(mut file) => file.sync().err(),
+        Destination::File(mut file) => file.sync().err(),
         Destination::Wav(buffer) => {
             // Never retry pending sample bytes over the header on drop.
             // Only describe complete frames on disk.
             let (mut file, _) = buffer.into_parts();
-            let error = rewrite_wav_header(&mut *file, params, rate).err();
-            drop(file);
-            error
+            header = rewrite_wav_header(&mut *file, params, rate).err();
+            file.sync().err()
         }
     };
     Completion {
-        flush_error,
-        header_error,
+        flush,
+        header,
+        sync,
     }
 }
 
@@ -327,7 +356,7 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use super::{Completion, Destination, Request, WavParams, Worker, Writer, io, wait};
-    use crate::{DeferredFile, SampleType};
+    use crate::{DeferredFile, Durable, SampleType};
 
     const WATCHDOG: Duration = Duration::from_secs(5);
 
@@ -357,6 +386,75 @@ mod tests {
             self.note("begin");
             Ok(())
         }
+    }
+
+    impl Durable for Journal {
+        fn sync(&mut self) -> io::Result<()> {
+            self.note("sync");
+            Ok(())
+        }
+    }
+
+    impl Drop for Journal {
+        fn drop(&mut self) {
+            self.note("close");
+        }
+    }
+
+    // Nothing is stored behind a sink.
+    impl Durable for io::Sink {
+        fn sync(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// A regular file that takes every write. Asked to sync, it reports
+    /// that the filesystem did not store them.
+    struct Unstored;
+
+    impl Write for Unstored {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Durable for Unstored {
+        fn sync(&mut self) -> io::Result<()> {
+            Err(io::ErrorKind::QuotaExceeded.into())
+        }
+    }
+
+    /// Serve one finish request for `destination` on this thread.
+    fn finished(destination: Destination) -> Completion {
+        let (writer, parked) = parked(destination);
+        let params = WavParams::for_sample_type(SampleType::Int16Iq);
+        writer.send(Request::Finish(params, 0)).expect("finish");
+        parked.serve();
+        wait(&writer.closed).expect("finished")
+    }
+
+    #[test]
+    fn a_regular_file_is_synced_after_the_last_write_and_before_it_closes() {
+        let journal = Arc::new(Mutex::new(Vec::new()));
+        let completion = finished(Destination::redirected(Journal(Arc::clone(&journal))));
+        assert!(completion.sync.is_none());
+        assert_eq!(
+            *journal.lock().expect("journal"),
+            ["flush", "sync", "close"]
+        );
+    }
+
+    #[test]
+    fn a_sync_error_reaches_the_completion_with_every_write_accepted() {
+        let completion = finished(Destination::redirected(Unstored));
+        assert!(completion.flush.is_none());
+        assert!(completion.header.is_none());
+        let refused = completion.sync.expect("sync error");
+        assert_eq!(refused.kind(), io::ErrorKind::QuotaExceeded);
     }
 
     #[test]
@@ -394,9 +492,11 @@ mod tests {
             .expect("finish queued behind the start");
         parked.expect("worker").serve();
         let completion = wait(&writer.closed).expect("finished");
-        assert!(completion.flush_error.is_none());
-        assert!(completion.header_error.is_none());
-        assert_eq!(*journal.lock().expect("journal"), ["begin", "flush"]);
+        assert!(completion.flush.is_none());
+        assert!(completion.header.is_none());
+        assert!(completion.sync.is_none());
+        let journal = journal.lock().expect("journal");
+        assert_eq!(*journal, ["begin", "flush", "sync", "close"]);
     }
 
     /// A writer whose worker is parked. Nothing answers a request until
@@ -467,8 +567,9 @@ mod tests {
                 // Nobody has read the notice yet. Then the file closes.
                 stop.store(true, Ordering::SeqCst);
                 let done = Completion {
-                    flush_error: None,
-                    header_error: None,
+                    flush: None,
+                    header: None,
+                    sync: None,
                 };
                 parked.complete.send(done).expect("close");
             },

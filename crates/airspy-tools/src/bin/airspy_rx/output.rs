@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 
 use airspy_tools::rx::FD_BUFFER_SIZE;
 
-use super::{DeferredFile, Destination};
+use super::{DeferredFile, Destination, Durable};
 
 /// Bound the fallback walk for missing targets using Linux's
 /// `MAXSYMLINKS` from `include/linux/namei.h`.
@@ -46,19 +46,24 @@ pub(super) fn stdout() -> io::Result<Destination> {
     #[cfg(windows)]
     let handle = std::os::windows::io::AsHandle::as_handle(&io::stdout()).try_clone_to_owned()?;
     let file = File::from(handle);
+    #[cfg(unix)]
+    let regular_file = is_regular_file(&file)?;
+    #[cfg(windows)]
     let regular_file = is_regular_file(&file);
     Ok(connect(file, regular_file))
 }
 
 #[cfg(not(any(unix, windows)))]
 pub(super) fn stdout() -> io::Result<Destination> {
-    Ok(connect(io::stdout(), false))
+    let writer = BufWriter::with_capacity(FD_BUFFER_SIZE, io::stdout());
+    Ok(Destination::stream(writer))
 }
 
 /// Nothing drains a regular file, so stdout in one is finished like a
 /// named recording. A pipe, a terminal or a device keeps the limit of
 /// a stream.
-fn connect(stdout: impl Write + Send + 'static, regular_file: bool) -> Destination {
+#[cfg(any(unix, windows))]
+fn connect(stdout: File, regular_file: bool) -> Destination {
     let writer = BufWriter::with_capacity(FD_BUFFER_SIZE, stdout);
     if regular_file {
         Destination::redirected(writer)
@@ -69,15 +74,17 @@ fn connect(stdout: impl Write + Send + 'static, regular_file: bool) -> Destinati
 
 /// Whether the shell redirected stdout to a regular file.
 #[cfg(unix)]
-fn is_regular_file(stdout: &File) -> bool {
+fn is_regular_file(stdout: &File) -> io::Result<bool> {
     names_regular_file(stdout.metadata())
 }
 
-/// A handle that cannot be examined keeps the limit of a stream. Its
-/// close is then never waited for without a limit.
+/// A handle that cannot be examined fails the setup, as a named
+/// destination does in [`open_existing`]. Taken for a pipe, a file
+/// would get the limit of a stream and no sync, and the capture could
+/// still report success.
 #[cfg(unix)]
-fn names_regular_file(examined: io::Result<std::fs::Metadata>) -> bool {
-    examined.is_ok_and(|opened| opened.is_file())
+fn names_regular_file(examined: io::Result<std::fs::Metadata>) -> io::Result<bool> {
+    Ok(examined?.is_file())
 }
 
 /// On Windows stdout keeps the limit of a stream, whatever it is. The
@@ -322,6 +329,84 @@ impl Output {
     }
 }
 
+/// Have the filesystem store what was written to `file`, and report
+/// what it could not store.
+///
+/// `sync_all` is `fsync`. On Apple systems the standard library asks
+/// for `F_FULLFSYNC` instead, which also empties the drive's cache.
+#[cfg(unix)]
+fn sync_file(file: &File) -> io::Result<()> {
+    settle_sync(file.sync_all(), || Ok(rustix::fs::fsync(file)?))
+}
+
+/// On Windows `sync_all` is `FlushFileBuffers`.
+#[cfg(not(unix))]
+fn sync_file(file: &File) -> io::Result<()> {
+    file.sync_all()
+}
+
+/// What `sync_all` answered on this system. It asks for `F_FULLFSYNC`,
+/// which a volume may not have, on Apple systems only. The standard
+/// library chooses it by the same condition, in `File::fsync` of
+/// `library/std/src/sys/fs/unix.rs`.
+#[cfg(unix)]
+fn settle_sync(first: io::Result<()>, plain: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
+    or_plain_sync(cfg!(target_vendor = "apple"), first, plain)
+}
+
+/// SMB and `WebDAV` mounts and some external drives have no
+/// `F_FULLFSYNC` and answer it with `ENOTSUP` or `ENOTTY` (Go issue
+/// 64215, JDK-8232861). A recording there must not fail for that, so
+/// it gets the `fsync` that such a volume does have, as Go's
+/// `File.Sync` does.
+///
+/// Every other answer stands, and so does every answer where the
+/// first request was `fsync` itself: a second sync could return
+/// success after the first one took the error.
+#[cfg(unix)]
+fn or_plain_sync(
+    full_sync: bool,
+    first: io::Result<()>,
+    plain: impl FnOnce() -> io::Result<()>,
+) -> io::Result<()> {
+    use rustix::io::Errno;
+    match first {
+        Err(refused)
+            if full_sync
+                && matches!(
+                    Errno::from_io_error(&refused),
+                    Some(Errno::NOTSUP | Errno::NOTTY)
+                ) =>
+        {
+            plain()
+        }
+        answer => answer,
+    }
+}
+
+impl Durable for File {
+    fn sync(&mut self) -> io::Result<()> {
+        sync_file(self)
+    }
+}
+
+// The worker flushes the buffer first and reports that on its own.
+impl<W: Write + Durable> Durable for BufWriter<W> {
+    fn sync(&mut self) -> io::Result<()> {
+        self.get_mut().sync()
+    }
+}
+
+impl Durable for Output {
+    fn sync(&mut self) -> io::Result<()> {
+        match self {
+            Self::Streaming(file) => file.sync(),
+            // Nothing was written before the start, or after a failed one.
+            Self::Existing(_) | Self::New(_) | Self::Failed => Ok(()),
+        }
+    }
+}
+
 impl DeferredFile for Output {
     /// A failed transition must never let a retry skip these checks.
     fn begin(&mut self) -> io::Result<()> {
@@ -365,213 +450,5 @@ impl Write for Output {
 }
 
 #[cfg(test)]
-mod tests {
-    use std::fs;
-    use std::io::Write;
-
-    use crate::DeferredFile;
-
-    #[test]
-    fn nothing_but_the_start_truncates_the_open_handle() {
-        let dir = tempfile::tempdir().expect("capture directory");
-        let path = dir.path().join("samples");
-        let link = dir.path().join("link");
-        fs::write(&path, b"prior capture").expect("original");
-        fs::hard_link(&path, &link).expect("link");
-        let mut output = super::open_path(path.to_str().expect("fixture path")).expect("open");
-        assert_eq!(output.write(&[]).expect("empty write"), 0);
-        output.flush().expect("early flush");
-        // A write must never pay for the truncation, or skip it.
-        assert!(output.write_all(b"one").is_err());
-        assert_eq!(fs::read(&link).expect("original"), b"prior capture");
-        output.begin().expect("start");
-        assert_eq!(fs::read(&link).expect("truncated"), b"");
-        output.write_all(b"one").expect("first block");
-        output.flush().expect("first flush");
-        output.write_all(b"two").expect("second block");
-        output.flush().expect("flush");
-        assert_eq!(fs::read(&link).expect("recording"), b"onetwo");
-    }
-
-    #[test]
-    fn nothing_but_the_start_creates_a_new_file() {
-        let dir = tempfile::tempdir().expect("capture directory");
-        let path = dir.path().join("samples");
-        let mut output = super::open_path(path.to_str().expect("fixture path")).expect("open");
-        output.flush().expect("early flush");
-        assert!(output.write_all(b"first").is_err());
-        assert_eq!(dir.path().read_dir().expect("files").count(), 0);
-        output.begin().expect("start");
-        assert_eq!(fs::read(&path).expect("created"), b"");
-        output.write_all(b"first").expect("first block");
-        output.flush().expect("first flush");
-        output.write_all(b"second").expect("second block");
-        output.flush().expect("flush");
-        assert_eq!(fs::read(&path).expect("recording"), b"firstsecond");
-    }
-
-    #[test]
-    fn a_failed_start_cannot_be_retried_over_another_file() {
-        let dir = tempfile::tempdir().expect("capture directory");
-        let path = dir.path().join("samples");
-        let mut output = super::open_path(path.to_str().expect("fixture path")).expect("open");
-        fs::write(&path, b"concurrent").expect("other recording");
-        assert_eq!(
-            output.begin().expect_err("collision").kind(),
-            std::io::ErrorKind::AlreadyExists
-        );
-        assert!(output.begin().is_err());
-        assert!(output.write_all(b"one").is_err());
-        assert_eq!(fs::read(&path).expect("other recording"), b"concurrent");
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn replacing_a_checked_link_target_cannot_redirect_the_write() {
-        use std::os::unix::fs::{MetadataExt, symlink};
-        let dir = tempfile::tempdir().expect("capture directory");
-        let target = dir.path().join("samples");
-        let link = dir.path().join("link");
-        fs::write(&target, b"original").expect("original");
-        symlink(&target, &link).expect("link");
-        // Exercise the foreign owner check without privileges or chown.
-        let other_uid = target.metadata().expect("metadata").uid().wrapping_add(1);
-        let checked = super::check_destination(&link, other_uid).expect("private directory");
-        fs::rename(&target, dir.path().join("saved")).expect("move original");
-        fs::write(&target, b"other").expect("replacement");
-        let opened = fs::File::open(&link)
-            .expect("open")
-            .metadata()
-            .expect("metadata");
-        assert!(super::verify_opened(&checked, &opened).is_err());
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn sticky_shared_directories_reject_another_users_entry() {
-        for mode in [0o1777, 0o1770] {
-            let error = super::check_shared_owner(mode, 0, 1001).expect_err("foreign file");
-            assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
-            assert!(super::check_shared_owner(mode, 1001, 1001).is_ok());
-        }
-        assert!(super::check_shared_owner(0o0777, 0, 1001).is_ok());
-        assert!(super::check_shared_owner(0o1755, 0, 1001).is_ok());
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn only_a_regular_file_on_stdout_is_closed_like_a_recording() {
-        let dir = tempfile::tempdir().expect("capture directory");
-        let file = fs::File::create(dir.path().join("samples")).expect("regular file");
-        assert!(super::is_regular_file(&file));
-        // A reader can stop draining a pipe, a terminal or a device.
-        let (_reader, pipe) = std::io::pipe().expect("pipe");
-        let pipe = fs::File::from(std::os::fd::OwnedFd::from(pipe));
-        assert!(!super::is_regular_file(&pipe));
-        let device = fs::File::options().write(true).open("/dev/null");
-        assert!(!super::is_regular_file(&device.expect("character device")));
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn stdout_that_cannot_be_examined_keeps_the_limit_of_a_stream() {
-        let stale = std::io::Error::from(rustix::io::Errno::STALE);
-        assert!(!super::names_regular_file(Err(stale)));
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn stdout_on_windows_keeps_the_limit_of_a_stream_even_for_a_file() {
-        let dir = tempfile::tempdir().expect("capture directory");
-        let file = fs::File::create(dir.path().join("samples")).expect("regular file");
-        assert!(!super::is_regular_file(&file));
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn link_loop_introduced_after_open_fails_before_recording() {
-        let dir = tempfile::tempdir().expect("capture directory");
-        let path = dir.path().join("loop");
-        std::os::unix::fs::symlink("loop", &path).expect("loop");
-        assert!(super::prepare_new(path).is_err());
-        assert_eq!(dir.path().read_dir().expect("files").count(), 1);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn path_only_creation_also_protects_a_competing_file() {
-        let dir = tempfile::tempdir().expect("capture directory");
-        let path = dir.path().join("samples");
-        super::check_directory(dir.path(), None).expect("check access without a directory handle");
-        let new = || super::NewRecording {
-            directory: None,
-            path: path.clone(),
-        };
-        new().create().expect("exclusive create");
-        fs::write(&path, b"first").expect("first writer");
-        assert_eq!(
-            new().create().expect_err("collision").kind(),
-            std::io::ErrorKind::AlreadyExists
-        );
-        assert_eq!(fs::read(&path).expect("original"), b"first");
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn writable_searchable_directory_does_not_need_listing_access() {
-        use std::os::unix::fs::PermissionsExt;
-        const OWNER_WRITE_SEARCH: u32 = 0o300;
-        const OWNER_FULL_ACCESS: u32 = 0o700;
-        let dir = tempfile::tempdir().expect("capture directory");
-        let path = dir.path().join("samples");
-        fs::set_permissions(dir.path(), fs::Permissions::from_mode(OWNER_WRITE_SEARCH))
-            .expect("write and search");
-        let result =
-            super::open_path(path.to_str().expect("fixture path")).and_then(|mut output| {
-                output.begin()?;
-                output.write_all(b"data")?;
-                output.flush()
-            });
-        fs::set_permissions(dir.path(), fs::Permissions::from_mode(OWNER_FULL_ACCESS))
-            .expect("restore listing");
-        result.expect("capture without listing");
-        assert_eq!(fs::read(path).expect("capture"), b"data");
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn new_file_uses_the_same_permissions_as_an_ordinary_recording() {
-        use std::os::unix::fs::PermissionsExt;
-        let dir = tempfile::tempdir().expect("capture directory");
-        let ordinary = dir.path().join("ordinary");
-        let path = dir.path().join("samples");
-        fs::File::create(&ordinary).expect("ordinary file");
-        let mut output = super::open_path(path.to_str().expect("fixture path")).expect("open");
-        output.begin().expect("create");
-        assert_eq!(
-            path.metadata().expect("samples").permissions().mode(),
-            ordinary.metadata().expect("ordinary").permissions().mode()
-        );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn rotating_the_directory_before_samples_cannot_redirect_a_recording() {
-        let dir = tempfile::tempdir().expect("capture directory");
-        let active = dir.path().join("active");
-        let saved = dir.path().join("saved");
-        let path = active.join("samples");
-        fs::create_dir(&active).expect("original directory");
-        let mut output = super::open_path(path.to_str().expect("fixture path")).expect("open");
-        fs::rename(&active, &saved).expect("rotate directory");
-        fs::create_dir(&active).expect("replacement directory");
-        output.begin().expect("create");
-        output.write_all(b"data").expect("samples");
-        output.flush().expect("flush");
-        assert!(!path.exists());
-        assert_eq!(
-            fs::read(saved.join("samples")).expect("original directory"),
-            b"data"
-        );
-    }
-}
+#[path = "output/tests.rs"]
+mod tests;
