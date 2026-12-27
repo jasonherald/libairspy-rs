@@ -482,6 +482,35 @@ fn device_streams_skip_truncation_and_report_flush_errors() {
     }
 }
 
+/// Runs only when `AIRSPY_RX_TEST_BLOCK_DEVICE` names a block device
+/// that may be overwritten, such as a loop device. Opening one takes
+/// root or its group, so an ordinary run has none to write to.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_named_block_device_takes_a_capture_and_stays_a_device() {
+    use std::io::Read;
+    use std::os::unix::fs::FileTypeExt;
+
+    let Some(device) = std::env::var_os("AIRSPY_RX_TEST_BLOCK_DEVICE") else {
+        return;
+    };
+    let path = Path::new(&device);
+    let is_device = || {
+        let node = path.metadata().expect("device node");
+        node.file_type().is_block_device()
+    };
+    assert!(is_device(), "{} is no block device", path.display());
+    let script = Script::default();
+    assert_eq!(capture(&script, path, "1", || {}), 0);
+    assert!(script.steps().ends_with(&[On, Stream, Off, Stop]));
+    // Nothing replaced the node, and the samples are at its start.
+    assert!(is_device());
+    let mut written = [0; 4];
+    let mut reader = fs::File::open(path).expect("device");
+    reader.read_exact(&mut written).expect("samples");
+    assert_eq!(written, *SETTLED_IQ.map(i16::to_le_bytes).as_flattened());
+}
+
 #[cfg(unix)]
 #[test]
 fn missing_link_target_is_created_only_after_setup_and_without_clobbering() {

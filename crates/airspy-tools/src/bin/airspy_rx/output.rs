@@ -14,6 +14,76 @@ use super::{DeferredFile, Destination, Durable};
 /// `MAXSYMLINKS` from `include/linux/namei.h`.
 const MAX_CAPTURE_SYMLINKS: usize = 40;
 
+/// What an open handle is, by what finishing it takes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    /// Nothing drains a regular file. Its close can take as long as
+    /// the filesystem needs, and the sync says what was not stored.
+    File,
+    /// Nothing drains a block device either. Writes go to the page
+    /// cache as for a file, and Linux writes that cache to the device
+    /// when its last open handle closes (`blkdev_put_whole` in
+    /// `block/bdev.c`, through `sync_blockdev`), without reporting an
+    /// error. So it is finished like a file: synced, and waited for.
+    /// `airspy_rx.c` leaves both to `fclose` and ignores its result.
+    BlockDevice,
+    /// A pipe, a FIFO, a terminal, a character device or a socket. A
+    /// reader drains it, and one that stops must not hold the tool.
+    Stream,
+}
+
+impl Kind {
+    fn of(opened: &std::fs::Metadata) -> Self {
+        if opened.is_file() {
+            Self::File
+        } else if is_block_device(opened) {
+            Self::BlockDevice
+        } else {
+            Self::Stream
+        }
+    }
+}
+
+#[cfg(unix)]
+fn is_block_device(opened: &std::fs::Metadata) -> bool {
+    std::os::unix::fs::FileTypeExt::is_block_device(&opened.file_type())
+}
+
+/// The standard library's file type names a block device on Unix only.
+#[cfg(not(unix))]
+fn is_block_device(_: &std::fs::Metadata) -> bool {
+    false
+}
+
+/// A named destination as opened. Only a regular file has anything
+/// left to start once samples flow. FIFOs and devices take samples as
+/// opened.
+enum Named {
+    Stream(BufWriter<File>),
+    Device(BufWriter<File>),
+    Recording(Output),
+}
+
+impl Named {
+    fn opened(file: File, kind: Kind) -> Self {
+        match kind {
+            Kind::File => Self::Recording(Output::Existing(file)),
+            Kind::BlockDevice => Self::Device(buffered(file)),
+            Kind::Stream => Self::Stream(buffered(file)),
+        }
+    }
+}
+
+impl From<Named> for Destination {
+    fn from(named: Named) -> Self {
+        match named {
+            Named::Stream(writer) => Self::stream(writer),
+            Named::Device(writer) => Self::storage(writer),
+            Named::Recording(file) => Self::file(file),
+        }
+    }
+}
+
 enum Output {
     Existing(File),
     New(NewRecording),
@@ -47,10 +117,10 @@ pub(super) fn stdout() -> io::Result<Destination> {
     let handle = std::os::windows::io::AsHandle::as_handle(&io::stdout()).try_clone_to_owned()?;
     let file = File::from(handle);
     #[cfg(unix)]
-    let regular_file = is_regular_file(&file)?;
+    let kind = stdout_kind(&file)?;
     #[cfg(windows)]
-    let regular_file = is_regular_file(&file);
-    Ok(connect(file, regular_file))
+    let kind = stdout_kind(&file);
+    Ok(connect(file, kind))
 }
 
 #[cfg(not(any(unix, windows)))]
@@ -59,23 +129,22 @@ pub(super) fn stdout() -> io::Result<Destination> {
     Ok(Destination::stream(writer))
 }
 
-/// Nothing drains a regular file, so stdout in one is finished like a
-/// named recording. A pipe, a terminal or a device keeps the limit of
-/// a stream.
+/// Nothing drains a regular file or a block device, so stdout on one
+/// is finished like a named recording. A pipe, a terminal or a
+/// character device keeps the limit of a stream.
 #[cfg(any(unix, windows))]
-fn connect(stdout: File, regular_file: bool) -> Destination {
-    let writer = BufWriter::with_capacity(FD_BUFFER_SIZE, stdout);
-    if regular_file {
-        Destination::redirected(writer)
-    } else {
-        Destination::stream(writer)
+fn connect(stdout: File, kind: Kind) -> Destination {
+    let writer = buffered(stdout);
+    match kind {
+        Kind::File | Kind::BlockDevice => Destination::storage(writer),
+        Kind::Stream => Destination::stream(writer),
     }
 }
 
-/// Whether the shell redirected stdout to a regular file.
+/// What the shell connected stdout to.
 #[cfg(unix)]
-fn is_regular_file(stdout: &File) -> io::Result<bool> {
-    names_regular_file(stdout.metadata())
+fn stdout_kind(stdout: &File) -> io::Result<Kind> {
+    examined(stdout.metadata())
 }
 
 /// A handle that cannot be examined fails the setup, as a named
@@ -83,8 +152,8 @@ fn is_regular_file(stdout: &File) -> io::Result<bool> {
 /// would get the limit of a stream and no sync, and the capture could
 /// still report success.
 #[cfg(unix)]
-fn names_regular_file(examined: io::Result<std::fs::Metadata>) -> io::Result<bool> {
-    Ok(examined?.is_file())
+fn examined(opened: io::Result<std::fs::Metadata>) -> io::Result<Kind> {
+    Ok(Kind::of(&opened?))
 }
 
 /// On Windows stdout keeps the limit of a stream, whatever it is. The
@@ -95,41 +164,34 @@ fn names_regular_file(examined: io::Result<std::fs::Metadata>) -> io::Result<boo
 /// the cleanup request (`IRP_MJ_CLEANUP`) with the last handle to the
 /// open file, and the handle that this one duplicates stays open.
 #[cfg(windows)]
-fn is_regular_file(_: &File) -> bool {
-    false
+fn stdout_kind(_: &File) -> Kind {
+    Kind::Stream
 }
 
-/// Only a regular file has anything left to start once samples flow.
-/// FIFOs and devices stream as opened.
 pub(super) fn open(name: &str) -> io::Result<Destination> {
-    Ok(match open_path(name)? {
-        Output::Streaming(writer) => Destination::stream(writer),
-        file => Destination::file(file),
-    })
+    open_path(name).map(Destination::from)
 }
 
-fn open_path(name: &str) -> io::Result<Output> {
+fn open_path(name: &str) -> io::Result<Named> {
     let path = Path::new(name);
     match open_existing(path) {
-        Err(err) if err.kind() == io::ErrorKind::NotFound => prepare_new(path.to_owned()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            prepare_new(path.to_owned()).map(Named::Recording)
+        }
         result => result,
     }
 }
 
-fn open_existing(path: &Path) -> io::Result<Output> {
+fn open_existing(path: &Path) -> io::Result<Named> {
     #[cfg(target_os = "linux")]
     let checked = check_destination(path, rustix::process::geteuid().as_raw())?;
     let file = File::options().write(true).open(path)?;
     let opened = file.metadata()?;
     #[cfg(target_os = "linux")]
     verify_opened(&checked, &opened)?;
-    // Classify the open handle so FIFOs and character devices
-    // (including symlinks to them) never receive a truncate request.
-    if opened.is_file() {
-        Ok(Output::Existing(file))
-    } else {
-        Ok(Output::streaming(file))
-    }
+    // Classify the open handle so FIFOs and devices (including
+    // symlinks to them) never receive a truncate request.
+    Ok(Named::opened(file, Kind::of(&opened)))
 }
 
 // Opening without O_CREAT skips Linux's protected_regular and
@@ -323,9 +385,13 @@ impl NewRecording {
     }
 }
 
+fn buffered(file: File) -> BufWriter<File> {
+    BufWriter::with_capacity(FD_BUFFER_SIZE, file)
+}
+
 impl Output {
     fn streaming(file: File) -> Self {
-        Self::Streaming(BufWriter::with_capacity(FD_BUFFER_SIZE, file))
+        Self::Streaming(buffered(file))
     }
 }
 

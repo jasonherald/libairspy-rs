@@ -97,7 +97,7 @@ fn a_recording_that_was_not_stored_fails_with_every_sample_written() {
     let (status, held) = unstored_capture(&config, Destination::file);
     assert_eq!((status, held.as_slice()), (1, samples.as_flattened()));
     // `-r - > FILE` is such a recording too.
-    let (status, held) = unstored_capture(&config, Destination::redirected);
+    let (status, held) = unstored_capture(&config, Destination::storage);
     assert_eq!((status, held.as_slice()), (1, samples.as_flattened()));
 }
 

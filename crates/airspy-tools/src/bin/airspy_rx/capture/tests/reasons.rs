@@ -110,7 +110,7 @@ fn slow_file(stdout: bool, close: impl FnOnce() + Send + 'static) -> i32 {
     let file = SlowClose::new(close);
     let output = if stdout {
         assert_eq!(config.path, "-");
-        Destination::redirected(file)
+        Destination::storage(file)
     } else {
         config.path = "recording.iq".into();
         Destination::file(file)
@@ -159,7 +159,7 @@ fn stuck_close(stdout: bool) -> i32 {
 fn unstored(case: &str) -> i32 {
     let mut config = capture_config(&["-n", "1"]);
     let (status, _) = match case {
-        "unstored-stdout" => unstored_capture(&config, Destination::redirected),
+        "unstored-stdout" => unstored_capture(&config, Destination::storage),
         "unstored-wav" => {
             config = capture_config(&["-w", "-n", "1"]);
             config.path = "recording.wav".into();

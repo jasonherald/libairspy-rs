@@ -337,8 +337,8 @@ fn open_configured_device<D: ReceiverSetup>(
     Ok((device, wav_sample_per_sec))
 }
 
-/// A regular file that can say whether the filesystem stored what was
-/// written to it.
+/// A regular file or a block device that can say whether what was
+/// written to it was stored.
 trait Durable {
     /// Called on the output worker once, after the last write and before
     /// the file is dropped.
@@ -349,9 +349,9 @@ trait Durable {
 trait WavFile: Write + Seek + Send + Durable {}
 impl<T: Write + Seek + Send + Durable> WavFile for T {}
 
-// Stdout that the shell redirected to a regular file needs no start.
-trait RedirectedFile: Write + Send + Durable {}
-impl<T: Write + Send + Durable> RedirectedFile for T {}
+// A file on stdout and a block device take samples as they were opened.
+trait Storage: Write + Send + Durable {}
+impl<T: Write + Send + Durable> Storage for T {}
 
 // A failed tune or RX startup must leave an earlier recording alone.
 // A regular file is opened during setup and started once samples flow.
@@ -362,12 +362,15 @@ trait DeferredFile: Write + Send + Durable {
 }
 
 enum Destination {
-    /// A pipe, a FIFO, a terminal or a device. A reader drains it.
+    /// A pipe, a FIFO, a terminal or a character device. A reader
+    /// drains it.
     Stream(Box<dyn Write + Send>),
-    /// Stdout that the shell redirected to a regular file. The shell
-    /// truncated or created it, so nothing is left to start. Nothing
-    /// drains it, so it is closed like a named recording.
-    Redirected(Box<dyn RedirectedFile>),
+    /// A regular file that the shell redirected stdout to, or a block
+    /// device, named or on stdout. The shell truncated or created the
+    /// file and a device has no length to cut, so nothing is left to
+    /// start. Nothing drains either, so both are closed like a named
+    /// recording.
+    Storage(Box<dyn Storage>),
     File(Box<dyn DeferredFile>),
     Wav(BufWriter<Box<dyn WavFile>>),
 }
@@ -377,8 +380,8 @@ impl Destination {
         Self::Stream(Box::new(writer))
     }
 
-    fn redirected(file: impl RedirectedFile + 'static) -> Self {
-        Self::Redirected(Box::new(file))
+    fn storage(file: impl Storage + 'static) -> Self {
+        Self::Storage(Box::new(file))
     }
 
     fn file(file: impl DeferredFile + 'static) -> Self {
@@ -392,7 +395,7 @@ impl Destination {
     fn writer(&mut self) -> &mut dyn Write {
         match self {
             Self::Stream(writer) => writer.as_mut(),
-            Self::Redirected(file) => file.as_mut(),
+            Self::Storage(file) => file.as_mut(),
             Self::File(file) => file.as_mut(),
             Self::Wav(writer) => writer,
         }
@@ -401,7 +404,7 @@ impl Destination {
     fn begin(&mut self) -> io::Result<()> {
         match self {
             Self::File(file) => file.begin(),
-            Self::Stream(_) | Self::Redirected(_) | Self::Wav(_) => Ok(()),
+            Self::Stream(_) | Self::Storage(_) | Self::Wav(_) => Ok(()),
         }
     }
 }

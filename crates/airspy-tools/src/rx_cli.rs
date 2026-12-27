@@ -76,8 +76,8 @@ fn capture_notice() -> String {
 /// Only Unix tells a file on stdout from a pipe there.
 fn close_limits() -> &'static str {
     if cfg!(unix) {
-        "So does closing a pipe, FIFO, terminal or device that takes as long, by name or as stdout.\n\
-         A named file, a WAV or a file that stdout is redirected to may take longer to close.\n\
+        "So does closing a pipe, FIFO, terminal or character device that takes as long, by name or as stdout.\n\
+         A file or block device, by name or as stdout, and a WAV may take longer to close.\n\
          Once the tool says so, Ctrl-C ends the wait with status 1."
     } else {
         "So does closing a pipe, FIFO, device or stdout that takes as long.\n\
@@ -692,8 +692,8 @@ mod tests {
         // Only Unix tells a file on stdout from a pipe there.
         let limits: [&str; 2] = if cfg!(unix) {
             [
-                "closing a pipe, FIFO, terminal or device that takes as long, by name or as stdout",
-                "A named file, a WAV or a file that stdout is redirected to may take longer to close",
+                "closing a pipe, FIFO, terminal or character device that takes as long, by name or as stdout",
+                "A file or block device, by name or as stdout, and a WAV may take longer to close",
             ]
         } else {
             [
