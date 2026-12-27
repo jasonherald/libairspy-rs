@@ -226,8 +226,9 @@ probe releases it without sending receiver OFF. Explicit `stop_rx()`
 remains available for maintenance. Reopen the device to retry.
 
 Diagnostics and verified maintenance remain available after a failed
-probe. `Device::open_verified` wraps claim and board identity read errors
-in `SelectionError::Device` and reports a serial mismatch as
+probe. `Device::open_verified` reports a failed claim as
+`SelectionError::Claim`, a failed board identity read as
+`SelectionError::Identity` and a serial mismatch as
 `SelectionError::Mismatch`. Once the open succeeds, `try_samplerates()`
 returns rate errors directly, for example
 `Err(Error::InvalidSamplerateCount { count })`.
@@ -365,6 +366,61 @@ changing the sample type while RX runs. The other kinds are
 `InvalidArgument`, `NotFound`, `Unsupported`, `Rejected` (the radio
 stalled a request), `TimedOut`, `Protocol` (an unusable answer),
 `Internal` and `Other`.
+
+### When a verified open fails
+
+`Device::open_verified` fails if any connected Airspy cannot be opened
+or identified, because that radio could be a second match. Its
+`SelectionError` says which stage failed and which radio the failure is
+about:
+
+| Variant | Failed stage | Radio |
+|---|---|---|
+| `Scan` | listing USB devices | none, the whole scan failed |
+| `Open` | opening a connected Airspy | `radio` and `role` |
+| `SerialRead` | reading its serial descriptor | `radio` and `role` |
+| `UnusableSerial` | checking that serial: it is absent, malformed or zero | `radio` and `role` |
+| `Claim` | claiming the selected radio | `serial` |
+| `Identity` | reading its board identity | `serial` |
+| `Mismatch` | comparing both identities | `descriptor` and `board` |
+
+`radio` is a `UsbLocation`: the bus, the device address and the serial
+that the operating system read when it enumerated the radio, if it read
+one. `role` is `RadioRole::Requested` when that serial is the one you
+asked for and `RadioRole::Other` when it is a different one. It is
+`RadioRole::Unknown` when you requested no serial or none was read.
+The scan stops at the first radio that it cannot open or identify, so
+`Other` says nothing about the requested radio: it can still be absent
+or fail later.
+
+`Scan`, `Open`, `SerialRead`, `Claim` and `Identity` also carry the
+driver's `Error`, so `kind()` and `message()` apply:
+
+```rust
+use libairspy_rs::{ErrorKind, RadioRole, SelectionError};
+
+fn explain(error: &SelectionError) -> String {
+    match error {
+        SelectionError::Claim { error, .. } if error.kind() == ErrorKind::InUse => {
+            "Another program is using the selected radio.".into()
+        }
+        SelectionError::Open { role: RadioRole::Requested, error, .. }
+            if error.kind() == ErrorKind::PermissionDenied =>
+        {
+            "Allow this user to access the selected radio.".into()
+        }
+        SelectionError::Open { radio, role: RadioRole::Other, .. } => {
+            format!("A different Airspy at {radio} cannot be opened. Unplug it or fix access to it.")
+        }
+        // More variants can be added, so keep a fallback.
+        other => other.to_string(),
+    }
+}
+```
+
+Each of these variants prints its cause as part of its own message and
+returns no `source()`, so a report that walks the error chain prints the
+cause once.
 
 ## SPI flash
 

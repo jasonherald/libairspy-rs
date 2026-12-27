@@ -132,7 +132,7 @@ mod transport;
 
 pub use board::PartIdSerial;
 pub use conversion::Samples;
-pub use device::{Device, SelectionError, list_devices};
+pub use device::{Device, RadioRole, SelectionError, UsbLocation, list_devices};
 pub use error::{Error, ErrorKind, Result};
 pub use nusb::transfer::TransferError;
 pub use stream::{RxRetryCause, RxStopReason, RxTermination};

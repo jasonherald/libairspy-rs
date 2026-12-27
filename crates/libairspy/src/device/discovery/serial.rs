@@ -24,9 +24,15 @@ pub(super) fn parse(descriptor: &[u8]) -> Option<u64> {
         }
         *byte = low;
     }
-    let digits = str::from_utf8(&ascii).ok()?.strip_prefix("AIRSPY SN:")?;
+    parse_text(str::from_utf8(&ascii).ok()?)
+}
+
+/// Apply the same rules to a serial that is already text, such as the
+/// one the operating system reads when it enumerates the radio.
+pub(super) fn parse_text(text: &str) -> Option<u64> {
+    let digits = text.strip_prefix("AIRSPY SN:")?;
     // from_str_radix accepts a leading '+', which cannot identify a board.
-    if !digits.bytes().all(|digit| digit.is_ascii_hexdigit()) {
+    if text.len() != SERIAL_LEN || !digits.bytes().all(|digit| digit.is_ascii_hexdigit()) {
         return None;
     }
     super::serial_filter(u64::from_str_radix(digits, 16).ok()?)
@@ -53,6 +59,7 @@ mod tests {
             ("AIRSPY SN:0000000000000001", 1),
         ] {
             assert_eq!(parse(&usb_string(text)), Some(expected), "{text}");
+            assert_eq!(parse_text(text), Some(expected), "{text}");
         }
     }
 
@@ -79,6 +86,7 @@ mod tests {
             "AIRSPY SN:0123456789ABCDEı",
         ] {
             assert_eq!(parse(&usb_string(text)), None, "{text:?}");
+            assert_eq!(parse_text(text), None, "{text:?}");
         }
     }
 
