@@ -9,6 +9,20 @@ by crates.io publishes of `libairspy-rs`.
 
 ## [Unreleased]
 
+## [0.4.6] - 2026-12-27
+
+This release adds to the driver's API for applications that wrap it: a
+simulated radio for their tests, error kinds and plain messages, the
+receiver's limits as constants and verified-open errors that name the
+stage and the radio. Nothing is removed, so existing code compiles
+unchanged. One behaviour changes: `Device::open_verified` reports its
+failures through new `SelectionError` variants, so a `match` arm for
+`SelectionError::Device` or `SelectionError::Unidentified` no longer
+receives them. The minimum Rust version remains 1.95. Only the driver
+is published to crates.io. The eight CLI tools ship in the tagged
+workspace. They behave as before, except that `airspy_spiflash` and
+`airspy_calibrate` print the new messages when a verified open fails.
+
 ### Simulated radio for tests
 
 - The new `test-util` feature adds `libairspy_rs::test_util`. Its

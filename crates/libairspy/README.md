@@ -19,15 +19,25 @@ for USB access.
 
 ```toml
 [dependencies]
-libairspy-rs = "0.4.5"
+libairspy-rs = "0.4.6"
 ```
 
 For an existing compatible 0.4.x requirement, run
-`cargo update -p libairspy-rs --precise 0.4.5` to update the lockfile.
+`cargo update -p libairspy-rs --precise 0.4.6` to update the lockfile.
 
 ### Updating from an earlier 0.4.x release
 
-0.4.5 changes only the CLI tools in the workspace. The driver is the
+0.4.6 adds API and removes none, so existing code compiles unchanged.
+One behaviour changes: `Device::open_verified` reports its failures
+through [new `SelectionError` variants](#when-a-verified-open-fails)
+that name the stage and the radio. A `match` arm for
+`SelectionError::Device` or `SelectionError::Unidentified` no longer
+receives them. Also new are
+[`Error::kind()` and `Error::message()`](#showing-errors-to-a-user),
+the [tuning range and gain limits](#tuning-and-gain-limits) as constants
+and a [simulated radio](#testing-without-a-radio) for your tests.
+
+0.4.5 changed only the CLI tools in the workspace. Its driver is the
 same as in 0.4.4.
 
 In 0.4.4, [async startup and shutdown](#async-startup-and-shutdown)
@@ -429,7 +439,7 @@ for the tests of code that uses a `Device`. Enable it for your tests only:
 
 ```toml
 [dev-dependencies]
-libairspy-rs = { version = "0.4", features = ["test-util"] }
+libairspy-rs = { version = "0.4.6", features = ["test-util"] }
 ```
 
 `SimulatedRadio::open()` returns a real `Device`. Your code runs against
@@ -521,7 +531,7 @@ to the handle throughout programming and verification.
 
 The driver returns `Error::Busy` for overlapping flash requests or
 attempts to modify flash before the driver confirms RX shutdown.
-See [range validation and a chunked read example](https://docs.rs/libairspy-rs/0.4.5/libairspy_rs/spiflash/index.html).
+See [range validation and a chunked read example](https://docs.rs/libairspy-rs/0.4.6/libairspy_rs/spiflash/index.html).
 
 ## Differences from the C API
 

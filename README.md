@@ -65,14 +65,26 @@ the blocking, callback, Tokio and smol examples for this checkout.
 
 ```toml
 [dependencies]
-libairspy-rs = "0.4.5"
+libairspy-rs = "0.4.6"
 ```
 
 For an existing compatible 0.4.x requirement, run
-`cargo update -p libairspy-rs --precise 0.4.5` to update the lockfile.
+`cargo update -p libairspy-rs --precise 0.4.6` to update the lockfile.
 
-**Upgrading to 0.4.5** — The driver is unchanged from 0.4.4. This
-release fixes the CLI tools. Check the
+**Upgrading to 0.4.6** — Existing code compiles unchanged. If you match
+on the error of `Device::open_verified`, add arms for the new
+`SelectionError` variants: its failures no longer arrive as
+`SelectionError::Device` or `SelectionError::Unidentified`. New for
+applications are
+[error kinds and plain messages](crates/libairspy/README.md#showing-errors-to-a-user),
+the [tuning range and gain limits](crates/libairspy/README.md#tuning-and-gain-limits)
+as constants and a
+[simulated radio](crates/libairspy/README.md#testing-without-a-radio)
+for your tests. See the
+[0.4.6 release notes](CHANGELOG.md#046---2026-12-27).
+
+**Upgrading from 0.4.4** — 0.4.5 fixed the CLI tools and left the driver
+unchanged. Check the
 [0.4.5 release notes](CHANGELOG.md#045---2026-12-26) if your scripts
 run `airspy_rx` under `nohup`, replace existing recordings or run the
 flash tools in the background.
