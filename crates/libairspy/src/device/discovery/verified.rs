@@ -6,10 +6,10 @@ use super::{Candidate, Device, Error, RadioRole, Scanned, UsbLocation, located_a
 ///
 /// The variant says which stage failed, and through it which radio the
 /// failure is about: [`Scan`](Self::Scan) concerns the whole scan,
-/// [`Open`](Self::Open) and [`UnusableSerial`](Self::UnusableSerial)
-/// name a radio and its [`RadioRole`], and [`Claim`](Self::Claim),
-/// [`Identity`](Self::Identity) and [`Mismatch`](Self::Mismatch) concern
-/// the radio that was selected.
+/// [`Open`](Self::Open), [`SerialRead`](Self::SerialRead) and
+/// [`UnusableSerial`](Self::UnusableSerial) name a radio and its
+/// [`RadioRole`], and [`Claim`](Self::Claim), [`Identity`](Self::Identity)
+/// and [`Mismatch`](Self::Mismatch) concern the radio that was selected.
 ///
 /// A variant that carries an [`Error`] prints it as part of its own
 /// message and does not return it from `source()`, so a report that walks
@@ -68,8 +68,20 @@ pub enum SelectionError {
         /// Why it could not be opened.
         error: Error,
     },
-    /// A connected Airspy was opened, but its serial descriptor is absent,
-    /// malformed or zero. It could hide another match.
+    /// A connected Airspy was opened, but the read of its serial
+    /// descriptor failed, for example because it timed out or the radio
+    /// was unplugged. It could hide another match.
+    #[error("cannot read the USB serial of {role} at {radio}: {error}")]
+    SerialRead {
+        /// Where enumeration found the radio.
+        radio: UsbLocation,
+        /// Whether it is the requested radio.
+        role: RadioRole,
+        /// Why the read failed.
+        error: Error,
+    },
+    /// A connected Airspy was opened, but it has no serial descriptor, or
+    /// the descriptor is malformed or zero. It could hide another match.
     #[error("cannot identify {role} at {radio}, its USB serial is missing or malformed")]
     UnusableSerial {
         /// Where enumeration found the radio.
@@ -114,13 +126,15 @@ pub enum SelectionError {
     /// A descriptor is absent, malformed or zero.
     ///
     /// [`Device::open_verified`] no longer returns this. It returns
-    /// [`UnusableSerial`](Self::UnusableSerial), which names the radio.
+    /// [`SerialRead`](Self::SerialRead) or
+    /// [`UnusableSerial`](Self::UnusableSerial), which name the radio.
     #[error("cannot identify every connected Airspy, disconnect other radios and check USB access")]
     Unidentified,
     /// A device error that has no stage.
     ///
     /// [`Device::open_verified`] no longer returns this. It reports a
-    /// failed scan, open, claim or identity read by its own variant. This
+    /// failed scan, open, serial read, claim or identity read by its own
+    /// variant. This
     /// one remains for an [`Error`] that a caller converts with `From`.
     #[error(transparent)]
     Device(#[from] Error),
@@ -139,8 +153,9 @@ impl Device {
     /// different radio. Use this for operations such as firmware updates.
     ///
     /// Each failure names its stage. A failed scan returns
-    /// [`SelectionError::Scan`]. A radio that cannot be opened or has no
-    /// usable serial returns [`SelectionError::Open`] or
+    /// [`SelectionError::Scan`]. A radio that cannot be opened, whose
+    /// serial cannot be read or that has no usable serial returns
+    /// [`SelectionError::Open`], [`SelectionError::SerialRead`] or
     /// [`SelectionError::UnusableSerial`] with its [`UsbLocation`]. A
     /// failed claim or board identity read of the selected radio returns
     /// [`SelectionError::Claim`] or [`SelectionError::Identity`] with its
@@ -159,23 +174,30 @@ impl Device {
     }
 }
 
+/// One radio of the scan with its serial, or the error that names it.
+fn identify<C: Candidate>(
+    (radio, opened): Scanned<C>,
+    requested: Option<u64>,
+) -> Result<(C, u64), SelectionError> {
+    let role = RadioRole::of(&radio, requested);
+    let candidate = match opened {
+        Ok(candidate) => candidate,
+        Err(error) => return Err(SelectionError::Open { radio, role, error }),
+    };
+    match candidate.read_serial() {
+        Ok(Some(serial)) => Ok((candidate, serial)),
+        Ok(None) => Err(SelectionError::UnusableSerial { radio, role }),
+        Err(error) => Err(SelectionError::SerialRead { radio, role, error }),
+    }
+}
+
 fn select<C: Candidate>(
     scan: impl IntoIterator<Item = Scanned<C>>,
     requested: Option<u64>,
 ) -> Result<(C, u64), SelectionError> {
     let mut selected = None;
-    for (radio, opened) in scan {
-        let candidate = match opened {
-            Ok(candidate) => candidate,
-            Err(error) => {
-                let role = RadioRole::of(&radio, requested);
-                return Err(SelectionError::Open { radio, role, error });
-            }
-        };
-        let Some(serial) = candidate.serial() else {
-            let role = RadioRole::of(&radio, requested);
-            return Err(SelectionError::UnusableSerial { radio, role });
-        };
+    for scanned in scan {
+        let (candidate, serial) = identify(scanned, requested)?;
         if requested.is_some_and(|wanted| wanted != serial) {
             continue;
         }

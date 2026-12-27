@@ -12,16 +12,18 @@ by crates.io publishes of `libairspy-rs`.
 ### Verified open errors
 
 - `Device::open_verified` now says which stage failed and which radio
-  the failure is about. `SelectionError` has five new variants: `Scan`
+  the failure is about. `SelectionError` has six new variants: `Scan`
   for a failed USB scan, `Open` for a connected Airspy that cannot be
-  opened, `UnusableSerial` for one whose serial descriptor is absent,
-  malformed or zero, `Claim` for a failed claim of the selected radio
-  and `Identity` for a failed read of its board identity.
-- `Open` and `UnusableSerial` name the radio by the new `UsbLocation`:
-  its bus, its device address and the serial that the operating system
-  read at enumeration, if any. The new `RadioRole` says whether that
-  radio is the requested one. `Claim` and `Identity` carry the serial of
-  the selected radio.
+  opened, `SerialRead` for one whose serial descriptor read fails, for
+  example by a timeout or an unplugged radio, `UnusableSerial` for one
+  whose serial descriptor is absent, malformed or zero, `Claim` for a
+  failed claim of the selected radio and `Identity` for a failed read
+  of its board identity.
+- `Open`, `SerialRead` and `UnusableSerial` name the radio by the new
+  `UsbLocation`: its bus, its device address and the serial that the
+  operating system read at enumeration, if any. The new `RadioRole`
+  says whether that radio is the requested one. `Claim` and `Identity`
+  carry the serial of the selected radio.
 - These failures no longer arrive as `SelectionError::Device` or
   `SelectionError::Unidentified`, and `open_verified` returns neither
   any more. Both variants remain, so existing code compiles, but a

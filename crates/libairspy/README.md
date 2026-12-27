@@ -378,7 +378,8 @@ about:
 |---|---|---|
 | `Scan` | listing USB devices | none, the whole scan failed |
 | `Open` | opening a connected Airspy | `radio` and `role` |
-| `UnusableSerial` | reading its serial descriptor | `radio` and `role` |
+| `SerialRead` | reading its serial descriptor | `radio` and `role` |
+| `UnusableSerial` | checking that serial: it is absent, malformed or zero | `radio` and `role` |
 | `Claim` | claiming the selected radio | `serial` |
 | `Identity` | reading its board identity | `serial` |
 | `Mismatch` | comparing both identities | `descriptor` and `board` |
@@ -392,8 +393,8 @@ The scan stops at the first radio that it cannot open or identify, so
 `Other` says nothing about the requested radio: it can still be absent
 or fail later.
 
-`Scan`, `Open`, `Claim` and `Identity` also carry the driver's `Error`,
-so `kind()` and `message()` apply:
+`Scan`, `Open`, `SerialRead`, `Claim` and `Identity` also carry the
+driver's `Error`, so `kind()` and `message()` apply:
 
 ```rust
 use libairspy_rs::{ErrorKind, RadioRole, SelectionError};

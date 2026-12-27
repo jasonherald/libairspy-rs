@@ -17,6 +17,11 @@ pub(super) fn selection_failures() -> Vec<SelectionError> {
             role: RadioRole::Unknown,
             error: Error::Busy,
         },
+        SelectionError::SerialRead {
+            radio: radio(),
+            role: RadioRole::Unknown,
+            error: Error::Busy,
+        },
         SelectionError::UnusableSerial {
             radio: radio(),
             role: RadioRole::Unknown,

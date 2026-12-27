@@ -9,7 +9,7 @@ mod verified;
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use nusb::MaybeFuture as _;
+use nusb::{GetDescriptorError, MaybeFuture as _};
 
 use super::{AIRSPY_USB_PID, AIRSPY_USB_VID, Device, USB_INTERFACE, serial_filter};
 use crate::error::{Error, Result};
@@ -29,11 +29,21 @@ const USB_CONFIGURATION: u8 = 1;
 /// An opened candidate, before any interface is claimed. Listing and
 /// selecting by serial must never configure an unrelated radio.
 trait Candidate {
-    fn serial_descriptor(&self) -> Option<Vec<u8>>;
+    /// `Err` if the read fails in transit. `Ok(None)` if the radio has no
+    /// serial descriptor.
+    fn serial_descriptor(&self) -> Result<Option<Vec<u8>>>;
     fn claim(self) -> Result<Arc<dyn UsbTransport>>;
 
+    /// The serial for a verified open, which reports a failed read.
+    /// `Ok(None)` if the descriptor is absent, malformed or zero.
+    fn read_serial(&self) -> Result<Option<u64>> {
+        Ok(self.serial_descriptor()?.as_deref().and_then(serial::parse))
+    }
+
+    /// The serial for a best-effort scan, which skips a radio that it
+    /// cannot read.
     fn serial(&self) -> Option<u64> {
-        serial::parse(&self.serial_descriptor()?)
+        self.read_serial().ok().flatten()
     }
 }
 
@@ -83,13 +93,16 @@ fn located_airspy_devices() -> Result<impl Iterator<Item = Scanned<nusb::Device>
 /// even for a present device — dropping a supported Airspy and making
 /// `open_serial` return `NotFound` (issue #75, finding #1).
 ///
-/// Returns `None` when the device has no serial descriptor index, the
-/// descriptor read fails or the string is unavailable.
+/// Returns `Ok(None)` when the device has no serial descriptor index, and
+/// `Err` when the read fails in transit, for example because it timed out
+/// or the radio was unplugged.
 ///
 /// [`nusb::DeviceInfo::serial_number`]: https://docs.rs/nusb/0.2.10/nusb/struct.DeviceInfo.html#method.serial_number
-fn read_serial_descriptor(device: &nusb::Device) -> Option<Vec<u8>> {
+fn read_serial_descriptor(device: &nusb::Device) -> Result<Option<Vec<u8>>> {
     // C only reads when iSerialNumber > 0.
-    let index = device.device_descriptor().serial_number_string_index()?;
+    let Some(index) = device.device_descriptor().serial_number_string_index() else {
+        return Ok(None);
+    };
     // libusb_get_string_descriptor_ascii reads the language-ID table and
     // uses the first entry; fall back to US English (the Airspy firmware's
     // language) if that query fails or is empty.
@@ -99,19 +112,24 @@ fn read_serial_descriptor(device: &nusb::Device) -> Option<Vec<u8>> {
         .ok()
         .and_then(|mut langs| langs.next())
         .unwrap_or(nusb::descriptors::language_id::US_ENGLISH);
-    device
+    let read = device
         .get_descriptor(
             serial::STRING_DESCRIPTOR,
             index.get(),
             language_id,
             DESCRIPTOR_TIMEOUT,
         )
-        .wait()
-        .ok()
+        .wait();
+    match read {
+        Ok(descriptor) => Ok(Some(descriptor)),
+        Err(GetDescriptorError::Transfer(status)) => Err(Error::Transfer(status)),
+        // nusb's other failure is a reply that is not a descriptor.
+        Err(GetDescriptorError::InvalidDescriptor) => Ok(None),
+    }
 }
 
 impl Candidate for nusb::Device {
-    fn serial_descriptor(&self) -> Option<Vec<u8>> {
+    fn serial_descriptor(&self) -> Result<Option<Vec<u8>>> {
         read_serial_descriptor(self)
     }
 
@@ -262,6 +280,7 @@ mod tests {
 
     use super::*;
     use crate::transport::mock::{MockTransport, wire};
+    use nusb::transfer::TransferError;
     use std::cell::Cell;
 
     #[test]
@@ -283,6 +302,8 @@ mod tests {
     #[derive(Default)]
     struct MockCandidate {
         descriptor: Option<Vec<u8>>,
+        /// The serial descriptor read fails in transit with this status.
+        read_failure: Option<TransferError>,
         board_reply: Option<Vec<u8>>,
         missing_rates: bool,
         busy: bool,
@@ -300,6 +321,14 @@ mod tests {
             }
         }
 
+        /// A radio that is unplugged while its serial descriptor is read.
+        fn failing_read(serial: u64) -> Self {
+            Self {
+                read_failure: Some(TransferError::Disconnected),
+                ..Self::with_serial(serial)
+            }
+        }
+
         fn identity_bytes(serial: u64) -> Vec<u8> {
             // Two part ID words and two unused serial words precede
             // the high and low serial words on the wire.
@@ -312,9 +341,12 @@ mod tests {
     }
 
     impl Candidate for &MockCandidate {
-        fn serial_descriptor(&self) -> Option<Vec<u8>> {
+        fn serial_descriptor(&self) -> Result<Option<Vec<u8>>> {
             self.reads.set(self.reads.get() + 1);
-            self.descriptor.clone()
+            match self.read_failure {
+                Some(status) => Err(Error::Transfer(status)),
+                None => Ok(self.descriptor.clone()),
+            }
         }
 
         fn claim(self) -> Result<Arc<dyn UsbTransport>> {
@@ -353,10 +385,17 @@ mod tests {
     fn listing_skips_failed_opens_and_missing_serials_without_claiming() {
         let first = MockCandidate::with_serial(42);
         let unreadable = MockCandidate::default();
+        let failing = MockCandidate::failing_read(9);
         let last = MockCandidate::with_serial(7);
-        let scan = [Ok(&first), Err(Error::Busy), Ok(&unreadable), Ok(&last)];
+        let scan = [
+            Ok(&first),
+            Err(Error::Busy),
+            Ok(&unreadable),
+            Ok(&failing),
+            Ok(&last),
+        ];
         assert_eq!(list_serials(scan), [42, 7]);
-        for candidate in [&first, &unreadable, &last] {
+        for candidate in [&first, &unreadable, &failing, &last] {
             assert_eq!(candidate.reads.get(), 1);
             assert_eq!(candidate.claims.get(), 0);
         }
@@ -601,11 +640,15 @@ mod tests {
     fn unknown_serial_never_claims_a_radio() {
         let other = MockCandidate::with_serial(7);
         let unreadable = MockCandidate::default();
+        // Its descriptor holds the wanted serial, but the read fails.
+        let failing = MockCandidate::failing_read(42);
+        let scan = [Err(Error::Busy), Ok(&other), Ok(&unreadable), Ok(&failing)];
         assert!(matches!(
-            Device::open_matching([Err(Error::Busy), Ok(&other), Ok(&unreadable)], Some(42)),
+            Device::open_matching(scan, Some(42)),
             Err(Error::NotFound)
         ));
-        assert_eq!(other.claims.get(), 0);
-        assert_eq!(unreadable.claims.get(), 0);
+        for candidate in [&other, &unreadable, &failing] {
+            assert_eq!(candidate.claims.get(), 0);
+        }
     }
 }
