@@ -5,7 +5,7 @@
 //!
 //! ```toml
 //! [dev-dependencies]
-//! libairspy-rs = { version = "0.4", features = ["test-util"] }
+//! libairspy-rs = { version = "0.4.6", features = ["test-util"] }
 //! ```
 //!
 //! [`SimulatedRadio::open`] returns a real [`Device`]. Everything above
