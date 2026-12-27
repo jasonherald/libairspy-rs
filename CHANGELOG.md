@@ -35,11 +35,11 @@ by crates.io publishes of `libairspy-rs`.
   recording may be incomplete` and status 1. After one second the tool
   prints `Still waiting for stdout to close`. From then on a stop
   request ends the wait with status 1. A pipe, a FIFO, a terminal or a
-  device on stdout keeps the one-second limit. So does stdout on
-  Windows, where the tool does not tell a file from a pipe. `--help`
-  names both cases. The failure and the fix were reproduced on a FUSE
-  mount whose flush takes three seconds, and on the radio with a delay
-  injected into `close`. NFS and SMB were not tried
+  character device on stdout keeps the one-second limit. So does
+  stdout on Windows, where the tool does not tell a file from a pipe.
+  `--help` names both cases. The failure and the fix were reproduced
+  on a FUSE mount whose flush takes three seconds, and on the radio
+  with a delay injected into `close`. NFS and SMB were not tried
   ([#252](https://github.com/jasonherald/libairspy-rs/issues/252)).
 
 ### Recordings that the filesystem did not store
@@ -56,9 +56,9 @@ by crates.io publishes of `libairspy-rs`.
   takes longer than a close. The tool waits for it as for the close,
   with the `Still waiting for FILE to close` notice after one second.
   On macOS a volume without `F_FULLFSYNC` gets `fsync`. A pipe, a
-  FIFO, a terminal or a device is not synced, and neither is the
-  directory that holds a new recording. The unreported error and the
-  fix were reproduced on a FUSE mount that accepts every write and
+  FIFO, a terminal or a character device is not synced, and neither is
+  the directory that holds a new recording. The unreported error and
+  the fix were reproduced on a FUSE mount that accepts every write and
   then answers the sync and the close with `EDQUOT`. NFS was not
   tried. `-r -` now fails before the receiver starts when stdout
   cannot be examined, because the tool could not tell a file from a
