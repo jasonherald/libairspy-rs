@@ -4,6 +4,7 @@ use crate::transport::mock::{WriteCompletion::SyntheticLength, wire};
 use nusb::transfer::TransferError;
 
 mod session;
+mod timing;
 
 /// Establish an idle receiver for tests of individual flash requests.
 fn idle_device() -> (
@@ -25,7 +26,7 @@ fn spiflash_erase_variants() {
     assert_eq!(calls.len(), 2);
     for c in &calls {
         assert_eq!(c.request_type, wire::VENDOR_OUT);
-        assert_eq!(c.timeout, wire::CTRL_TIMEOUT);
+        assert_eq!(c.timeout, wire::FLASH_TIMEOUT);
         assert_eq!(c.data, []);
     }
     assert_eq!(calls[0].request, wire::SPIFLASH_ERASE);
@@ -43,7 +44,7 @@ fn spiflash_write_splits_address_and_validates() {
     let c = &calls[0];
     assert_eq!(c.request_type, wire::VENDOR_OUT);
     assert_eq!(c.request, wire::SPIFLASH_WRITE);
-    assert_eq!(c.timeout, wire::CTRL_TIMEOUT);
+    assert_eq!(c.timeout, wire::FLASH_TIMEOUT);
     // address >> 16 = 0x0A; address & 0xFFFF = 0xBCDE.
     assert_eq!((c.value, c.index), (0x0A, 0xBCDE));
     assert_eq!(c.data, vec![1, 2, 3]);
@@ -69,7 +70,7 @@ fn spiflash_read_splits_address_and_fills() {
     let c = &calls[0];
     assert_eq!(c.request_type, wire::VENDOR_IN);
     assert_eq!(c.request, wire::SPIFLASH_READ);
-    assert_eq!(c.timeout, wire::CTRL_TIMEOUT);
+    assert_eq!(c.timeout, wire::FLASH_TIMEOUT);
     assert_eq!((c.value, c.index), (0x01, 0x0002));
     assert_eq!(c.data.len(), 4);
 }

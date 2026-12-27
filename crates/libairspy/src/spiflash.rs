@@ -23,6 +23,17 @@
 //! calls return [`Error::Thread`]. The lock is released between requests,
 //! so callers must coordinate multi-request operations themselves.
 //!
+//! # Timing
+//!
+//! The reference firmware starts an erase and answers at once. It answers
+//! the next flash request, whichever it is, when the erase has finished.
+//! The flash chips that the firmware accepts may take up to two seconds
+//! for that, so the driver allows each flash request five seconds. The C
+//! library allows 500 ms. A request that gets no answer in that time
+//! returns [`Error::Transfer`], and its [`kind`](Error::kind) is
+//! [`ErrorKind::TimedOut`](crate::ErrorKind::TimedOut). The driver sends
+//! each request once and leaves the decision to repeat it to the caller.
+//!
 //! # Larger transfers
 //!
 //! For larger operations, check the **entire** range with [`validate_range`]

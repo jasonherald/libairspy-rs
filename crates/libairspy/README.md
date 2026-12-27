@@ -531,6 +531,12 @@ to the handle throughout programming and verification.
 
 The driver returns `Error::Busy` for overlapping flash requests or
 attempts to modify flash before the driver confirms RX shutdown.
+
+The firmware starts an erase and answers at once. It answers the next
+flash request when the erase has finished, which can take up to two
+seconds. The driver therefore allows each flash request five seconds.
+A request that gets no answer returns `Error::Transfer`, and its
+`kind()` is `ErrorKind::TimedOut`.
 See [range validation and a chunked read example](https://docs.rs/libairspy-rs/0.4.6/libairspy_rs/spiflash/index.html).
 
 ## Differences from the C API
@@ -556,6 +562,9 @@ See [range validation and a chunked read example](https://docs.rs/libairspy-rs/0
   IQ table even for real and RAW output. Rust also starts each capture
   with fully initialized converter state, handles partial buffers safely
   and checks [flash ranges and receiver shutdown](#spi-flash).
+- A flash request may take five seconds. The C library allows it 500 ms,
+  like every other request. The request that follows an erase has to
+  wait for the erase, which can take longer than that.
 
 ## License
 

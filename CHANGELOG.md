@@ -9,6 +9,21 @@ by crates.io publishes of `libairspy-rs`.
 
 ## [Unreleased]
 
+### Flash request timeout
+
+- Flash requests now wait up to five seconds for an answer. The C
+  library and earlier releases wait 500 ms. The firmware starts a
+  64 KiB erase and answers at once, then holds the next flash request
+  until the erase has finished. The datasheets allow the two flash
+  chips that the firmware accepts 1 s (W25Q80BV) and 2 s (S25FL032P)
+  for that erase, so the first write of `airspy_spiflash -w` or
+  `airspy_calibrate -w` could time out and leave the sector erased.
+  Every other request keeps 500 ms. If the radio stops answering during
+  a flash request, the error now comes after five seconds. This
+  deviation from C follows from the firmware source and the datasheets.
+  It was not measured on a radio
+  ([#235](https://github.com/jasonherald/libairspy-rs/issues/235)).
+
 ## [0.4.6] - 2026-12-27
 
 This release adds to the driver's API for applications that wrap it: a

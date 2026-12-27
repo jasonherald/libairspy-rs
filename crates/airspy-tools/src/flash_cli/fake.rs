@@ -2,7 +2,7 @@
 //! are checked independently of the production constants.
 
 use super::program::{Flash, Target};
-use libairspy_rs::{Error, RadioRole, SelectionError, UsbLocation};
+use libairspy_rs::{Error, RadioRole, SelectionError, TransferError, UsbLocation};
 
 /// Every way a verified open can fail. Neither writer may erase or
 /// program after any of them.
@@ -101,6 +101,8 @@ pub(super) enum Fault {
     ReceiverOff,
     Erase,
     Write(u32),
+    /// The write at this address gets no answer before its timeout.
+    WriteTimeout(u32),
     ShortRead(u32),
     Disconnect(u32),
     Corrupt(usize),
@@ -199,6 +201,10 @@ impl Flash for FakeHandle<'_> {
         self.flash.writes.push((address, page.len()));
         if self.flash.fault == Some(Fault::Write(address)) {
             return Err(Error::Other);
+        }
+        if self.flash.fault == Some(Fault::WriteTimeout(address)) {
+            // nusb reports a transfer that ran into its timeout as cancelled.
+            return Err(Error::Transfer(TransferError::Cancelled));
         }
         self.flash.memory[start..start + page.len()].copy_from_slice(page);
         (self.flash.on_step)(Step::Programmed(address));
