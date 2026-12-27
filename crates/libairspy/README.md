@@ -174,6 +174,22 @@ Since 0.4.3, gain and AGC calls on the same device wait for each other.
 If a grouped update fails, earlier commands can remain in effect.
 Reapply the complete setting to restore a known configuration.
 
+### Tuning and gain limits
+
+`device.set_freq(hz)` sends any frequency to the radio and leaves the
+decision to the firmware. To refuse a request first, check it against
+one of the two ranges in `libairspy_rs::device`:
+
+- `DOCUMENTED_FREQ_RANGE_HZ` is the range in the [C header][header],
+  24 MHz to 1.75 GHz.
+- `AIRSPY_RX_FREQ_RANGE_HZ` is the range that the reference `airspy_rx`
+  tool accepts, 24 MHz up to but not including 1.9 GHz.
+
+The same module exports the highest value of each gain setter:
+`LNA_GAIN_MAX` (14), `MIXER_GAIN_MAX` (15), `VGA_GAIN_MAX` (15),
+`LINEARITY_GAIN_MAX` (21) and `SENSITIVITY_GAIN_MAX` (21). The setters
+clamp larger values, as the C library does.
+
 ### Tuner registers
 
 Use `Device::r820t_read` for registers 0–31 and `Device::r820t_write`

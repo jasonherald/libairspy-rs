@@ -6,6 +6,7 @@
 
 use libairspy_rs::Samples;
 use libairspy_rs::commands::SampleType;
+use libairspy_rs::device;
 
 mod budget;
 
@@ -17,9 +18,9 @@ pub const FREQ_ONE_MHZ: u32 = 1_000_000;
 /// `DEFAULT_FREQ_HZ` (900 MHz) in `airspy_rx.c`.
 pub const DEFAULT_FREQ_HZ: u32 = 900_000_000;
 /// `FREQ_HZ_MIN` (24 MHz) in `airspy_rx.c`.
-pub const FREQ_HZ_MIN: u32 = 24_000_000;
+pub const FREQ_HZ_MIN: u32 = device::AIRSPY_RX_FREQ_RANGE_HZ.start;
 /// `FREQ_HZ_MAX` in `airspy_rx.c` — "1900MHz (officially 1750MHz)".
-pub const FREQ_HZ_MAX: u32 = 1_900_000_000;
+pub const FREQ_HZ_MAX: u32 = device::AIRSPY_RX_FREQ_RANGE_HZ.end;
 /// `DEFAULT_VGA_IF_GAIN` in `airspy_rx.c`.
 pub const DEFAULT_VGA_IF_GAIN: u32 = 5;
 /// `DEFAULT_LNA_GAIN` in `airspy_rx.c`.
@@ -27,15 +28,15 @@ pub const DEFAULT_LNA_GAIN: u32 = 1;
 /// `DEFAULT_MIXER_GAIN` in `airspy_rx.c`.
 pub const DEFAULT_MIXER_GAIN: u32 = 5;
 /// `VGA_GAIN_MAX` in `airspy_rx.c`.
-pub const VGA_GAIN_MAX: u32 = 15;
+pub const VGA_GAIN_MAX: u32 = device::VGA_GAIN_MAX as u32;
 /// `MIXER_GAIN_MAX` in `airspy_rx.c`.
-pub const MIXER_GAIN_MAX: u32 = 15;
+pub const MIXER_GAIN_MAX: u32 = device::MIXER_GAIN_MAX as u32;
 /// `LNA_GAIN_MAX` in `airspy_rx.c`.
-pub const LNA_GAIN_MAX: u32 = 14;
+pub const LNA_GAIN_MAX: u32 = device::LNA_GAIN_MAX as u32;
 /// `LINEARITY_GAIN_MAX` in `airspy_rx.c`.
-pub const LINEARITY_GAIN_MAX: u32 = 21;
+pub const LINEARITY_GAIN_MAX: u32 = device::LINEARITY_GAIN_MAX as u32;
 /// `SENSITIVITY_GAIN_MAX` in `airspy_rx.c`.
-pub const SENSITIVITY_GAIN_MAX: u32 = 21;
+pub const SENSITIVITY_GAIN_MAX: u32 = device::SENSITIVITY_GAIN_MAX as u32;
 /// `BIAST_MAX` in `airspy_rx.c`.
 pub const BIAST_MAX: u32 = 1;
 /// `FD_BUFFER_SIZE` in `airspy_rx.c` — the `setvbuf` output buffer.
