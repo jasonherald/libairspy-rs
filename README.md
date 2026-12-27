@@ -47,6 +47,10 @@ all-MIT upstream revision, hence `AND MIT`), airspy-tools are GPL. See
 - **Sync first-class, async opt-in.** Callback and `Iterator` sample
   delivery works without an async runtime. The `tokio` and `smol` feature
   flags add `Stream` adapters (same pattern as [`librtlsdr-rs`]).
+- **Testable without a radio.** The `test-util` feature adds a
+  [simulated radio](crates/libairspy/README.md#testing-without-a-radio)
+  that opens a real `Device`, for the tests of code that uses the
+  driver.
 - **No `unsafe` in the library.** `unsafe_code = "deny"`
   workspace-wide; the tools crate carries three documented exceptions.
   Each is one libc call on a signal disposition: `signal(SIGPIPE,

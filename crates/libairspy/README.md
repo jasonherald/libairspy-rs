@@ -422,6 +422,78 @@ Each of these variants prints its cause as part of its own message and
 returns no `source()`, so a report that walks the error chain prints the
 cause once.
 
+## Testing without a radio
+
+The `test-util` feature adds `libairspy_rs::test_util`, a simulated radio
+for the tests of code that uses a `Device`. Enable it for your tests only:
+
+```toml
+[dev-dependencies]
+libairspy-rs = { version = "0.4", features = ["test-util"] }
+```
+
+`SimulatedRadio::open()` returns a real `Device`. Your code runs against
+the driver's own request encoding, receive workers, errors and
+[termination report](#why-rx-ended). Only the radio is replaced.
+
+```rust
+use libairspy_rs::commands::Command;
+use libairspy_rs::test_util::SimulatedRadio;
+use libairspy_rs::{ErrorKind, RxStopReason, TransferError};
+use std::sync::mpsc;
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let radio = SimulatedRadio::r2();
+    let mut device = radio.open();
+
+    // Three blocks, then the radio is unplugged.
+    radio.queue_blocks(3);
+    radio.fail_stream(TransferError::Disconnected);
+    let (blocks, received) = mpsc::channel();
+    device.start_rx(move |transfer| blocks.send(transfer.dropped_samples).is_ok())?;
+    assert_eq!(received.iter().count(), 3);
+    let report = device.rx_termination().expect("the stream ended");
+    assert_eq!(report.reason, RxStopReason::Transfer(TransferError::Disconnected));
+
+    // One request fails, with the driver's own error.
+    radio.fail_next(Command::SetFreq, TransferError::Stall);
+    let error = device.set_freq(100_000_000).expect_err("stalled");
+    assert_eq!(error.kind(), ErrorKind::Rejected);
+
+    // What the driver sent, in order.
+    let sent = radio.requests();
+    assert_eq!(sent.last().map(|request| request.command), Some(Command::SetFreq));
+    Ok(())
+}
+```
+
+The radio sends its queue in order. It holds a block back until the
+driver has room for it, and it holds a failure back until the callback
+has returned for every block before it. So no queued block is lost and a
+test gives the same result on every run, however slow the callback is.
+To test how your code handles lost samples, `flood_blocks` sends blocks
+without waiting.
+
+`SimulatedRadio` answers every vendor request. By default it reports the
+serial, sample rates and firmware version it was built with, and zeros
+for everything else. `set_reply` replaces the reply to one command. It
+is a scripted peer and no model of the firmware: it checks no ranges and
+reads back nothing that was written.
+
+The feature adds no dependency and changes no existing function.
+`Device::open`, `Device::open_verified` and `list_devices` still scan the
+USB bus and never find a simulated radio. Keep your own tests off the bus
+by injecting the function that opens the radio, and return
+`SimulatedRadio::open()` from it.
+
+### Stability of the test utilities
+
+`test_util` follows the crate's version like the rest of the API, with
+one exception. Which requests the driver sends for a call, and in what
+order, is not part of the API and can change in a patch release. Assert
+the requests that your test is about, such as receiver OFF before the
+bias tee is switched, and not the whole log.
+
 ## SPI flash
 
 Keep raw reads and writes to 1–256 bytes per request, entirely within

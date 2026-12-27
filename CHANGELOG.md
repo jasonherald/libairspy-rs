@@ -9,6 +9,24 @@ by crates.io publishes of `libairspy-rs`.
 
 ## [Unreleased]
 
+### Simulated radio for tests
+
+- The new `test-util` feature adds `libairspy_rs::test_util`. Its
+  `SimulatedRadio` opens a real `Device` with no hardware, for the tests
+  of applications and libraries that use the driver. A test queues
+  sample blocks and stream failures, makes a chosen vendor request
+  fail, replaces the reply to a request and reads back the requests
+  that the driver sent. Queued blocks arrive in order and none is lost,
+  so a test gives the same result on every run. `flood_blocks` makes
+  the consumer fall behind on purpose.
+- The feature is off by default and adds no dependency. With it off,
+  the public API is unchanged. With it on, no existing function behaves
+  differently: `Device::open`, `Device::open_verified` and
+  `list_devices` still scan the USB bus. Enable it under
+  `[dev-dependencies]`. Which requests the driver sends for a call is
+  not part of the API, so assert the requests that a test is about
+  ([#257](https://github.com/jasonherald/libairspy-rs/issues/257)).
+
 ### Verified open errors
 
 - `Device::open_verified` now says which stage failed and which radio

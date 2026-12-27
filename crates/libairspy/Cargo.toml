@@ -36,6 +36,15 @@ default = []
 # either feature. The synchronous Tokio constructor keeps its mpsc bridge.
 tokio = ["dep:tokio", "dep:futures-core", "dep:async-channel"]
 smol = ["dep:async-channel", "dep:futures-core"]
+# A simulated radio for the tests of crates that use the driver. It adds
+# the `test_util` module and changes nothing else. Enable it from
+# `[dev-dependencies]`.
+test-util = []
+
+# Uses only the public facade, as a dependent crate would.
+[[test]]
+name = "test_util"
+required-features = ["test-util"]
 
 [package.metadata.docs.rs]
 all-features = true
