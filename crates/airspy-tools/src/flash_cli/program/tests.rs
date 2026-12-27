@@ -4,8 +4,7 @@ use crate::flash_cli::fake::{
     FakeFlash, Fault, IMAGE_LEN, IMAGE_TRANSFERS, PAGE, RECORD, RECORD_ADDRESS, RECORD_LEN,
     RECORD_TRANSFER, SECTOR, image,
 };
-use libairspy_rs::{Error, ErrorKind};
-use nusb::transfer::TransferError;
+use libairspy_rs::{Error, ErrorKind, TransferError};
 
 fn record() -> [u8; CALIB_LEN] {
     Calib {

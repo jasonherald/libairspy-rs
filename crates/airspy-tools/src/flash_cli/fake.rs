@@ -2,8 +2,7 @@
 //! are checked independently of the production constants.
 
 use super::program::{Flash, Target};
-use libairspy_rs::{Error, RadioRole, SelectionError, UsbLocation};
-use nusb::transfer::TransferError;
+use libairspy_rs::{Error, RadioRole, SelectionError, TransferError, UsbLocation};
 
 /// Every way a verified open can fail. Neither writer may erase or
 /// program after any of them.
