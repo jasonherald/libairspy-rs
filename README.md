@@ -799,6 +799,12 @@ flash address and never retry an erase automatically. If a firmware
 update fails, keep the radio powered and check the image and backup
 before attempting recovery.
 
+The first write waits for the flash chip to finish the erase. The
+datasheets of the two chips that the firmware accepts allow that erase
+1 s (W25Q80BV) and 2 s (S25FL032P). Both writers allow each flash
+request five seconds. The C tools allow 500 ms
+([#235](https://github.com/jasonherald/libairspy-rs/issues/235)).
+
 On success or a returned error, both tools release the device before
 exiting. After successful sample-rate discovery, the driver makes a
 final best-effort receiver OFF request before releasing interface 0.
@@ -818,6 +824,10 @@ verifying the target and before erasing. Reads remain available during RX.
 Only one flash request can run at a time per device handle. A competing
 request returns `Error::Busy` immediately. Keep exclusive access to the
 handle through the entire erase, program and verification sequence.
+
+An erase returns before the chip has finished it, and the next flash
+request is answered when it has. The driver allows each flash request
+five seconds and sends it once.
 
 The tools check the entire range before transferring data in chunks of
 up to 256 bytes. Each raw `Device::spiflash_read` or `spiflash_write` call

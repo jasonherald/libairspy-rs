@@ -21,6 +21,60 @@ use crate::transport::UsbTransport;
 /// `LIBUSB_CTRL_TIMEOUT_MS` (500) in airspy.c.
 const CTRL_TIMEOUT: Duration = Duration::from_millis(500);
 
+/// The time allowed for one SPI flash request.
+///
+/// Deviation from C, which allows a flash request the same 500 ms as any
+/// other. The [firmware] starts a 64 KiB erase and answers at once. It
+/// answers the next flash request, whichever it is, only when the chip is
+/// ready again: `w25q80bv_setup` repeats the device ID instruction, which
+/// the chip ignores during an erase, and the erase, program and read
+/// routines wait while the status register reports busy. So that request
+/// has to outlast the erase.
+///
+/// The firmware accepts two chips. A 64 KiB erase takes the W25Q80BV up
+/// to 1 s (`tBE2`) and the S25FL032P up to 2 s (`tSE`). Five seconds is
+/// 2.5 times the slower maximum. A request that times out here leaves an
+/// erased sector unprogrammed. The margin costs nothing but a later report
+/// of a radio that has stopped answering.
+///
+/// [firmware]: https://github.com/airspy/airspyone_firmware/blob/v1.0.0-rc10-6/common/w25q80bv.c
+const FLASH_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// The time the host allows `command` before it gives up. The match has
+/// no fallback arm, so a new command cannot get a timeout by default.
+const fn timeout(command: Command) -> Duration {
+    match command {
+        Command::SpiflashErase
+        | Command::SpiflashWrite
+        | Command::SpiflashRead
+        | Command::SpiflashEraseSector => FLASH_TIMEOUT,
+        Command::Invalid
+        | Command::ReceiverMode
+        | Command::Si5351cWrite
+        | Command::Si5351cRead
+        | Command::R820tWrite
+        | Command::R820tRead
+        | Command::BoardIdRead
+        | Command::VersionStringRead
+        | Command::BoardPartIdSerialNoRead
+        | Command::SetSamplerate
+        | Command::SetFreq
+        | Command::SetLnaGain
+        | Command::SetMixerGain
+        | Command::SetVgaGain
+        | Command::SetLnaAgc
+        | Command::SetMixerAgc
+        | Command::MsVendorCmd
+        | Command::SetRfBias
+        | Command::GpioWrite
+        | Command::GpioRead
+        | Command::GpiodirWrite
+        | Command::GpiodirRead
+        | Command::GetSamplerates
+        | Command::SetPacking => CTRL_TIMEOUT,
+    }
+}
+
 /// Zero `wValue` for requests that carry no value parameter — the
 /// literal `0` wValue argument in e.g. `airspy_set_freq`'s
 /// `libusb_control_transfer` call (airspy.c).
@@ -45,7 +99,7 @@ pub(crate) fn vendor_in(
         index,
         length: u16::try_from(data.len()).map_err(|_| Error::InvalidParam)?,
     };
-    let reply = handle.read_control(request, CTRL_TIMEOUT)?;
+    let reply = handle.read_control(request, timeout(command))?;
     let count = reply.len().min(data.len());
     data[..count].copy_from_slice(&reply[..count]);
     Ok(count)
@@ -69,7 +123,7 @@ pub(crate) fn vendor_out(
         index,
         data,
     };
-    let actual = handle.write_control(request, CTRL_TIMEOUT)?;
+    let actual = handle.write_control(request, timeout(command))?;
     if actual != data.len() {
         return Err(Error::TransferLengthMismatch {
             expected: data.len(),
@@ -119,7 +173,7 @@ mod tests {
                     value: 0x01,
                     index: 0x2345,
                     data: vec![0; 4],
-                    timeout: wire::CTRL_TIMEOUT,
+                    timeout: wire::FLASH_TIMEOUT,
                 },
                 ControlCall {
                     request_type: wire::VENDOR_OUT,
@@ -127,7 +181,7 @@ mod tests {
                     value: 0x0A,
                     index: 0xBCDE,
                     data: vec![1, 2, 3],
-                    timeout: wire::CTRL_TIMEOUT,
+                    timeout: wire::FLASH_TIMEOUT,
                 },
             ]
         );

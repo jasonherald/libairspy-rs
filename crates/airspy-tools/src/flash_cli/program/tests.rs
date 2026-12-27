@@ -4,6 +4,8 @@ use crate::flash_cli::fake::{
     FakeFlash, Fault, IMAGE_LEN, IMAGE_TRANSFERS, PAGE, RECORD, RECORD_ADDRESS, RECORD_LEN,
     RECORD_TRANSFER, SECTOR, image,
 };
+use libairspy_rs::{Error, ErrorKind};
+use nusb::transfer::TransferError;
 
 fn record() -> [u8; CALIB_LEN] {
     Calib {
@@ -115,6 +117,38 @@ fn erase_and_program_failures_prevent_verification() {
             assert_eq!(flash.writes.len(), writes);
             assert_eq!(flash.reads, []);
         }
+    }
+}
+
+#[test]
+fn a_write_that_gets_no_answer_reports_the_address_and_the_recovery_advice() {
+    let timeout = Error::Transfer(TransferError::Cancelled);
+    for (target, data, address, advice) in [
+        (
+            Target::Firmware,
+            image(IMAGE_LEN),
+            0,
+            "Firmware may be incomplete. Keep the radio powered. Check the image and backup before retrying.",
+        ),
+        (
+            Target::Calibration,
+            record().to_vec(),
+            RECORD_ADDRESS,
+            "Calibration may be incomplete. Check the record against your backup before retrying.",
+        ),
+    ] {
+        let mut flash = FakeFlash::new();
+        flash.fault = Some(Fault::WriteTimeout(address));
+        let error = replace(flash.open(), target, &data, || Ok(())).expect_err("no answer");
+        assert_eq!(
+            error,
+            format!("write failed at 0x{address:06X}: {timeout}. {advice}")
+        );
+        assert_eq!(timeout.kind(), ErrorKind::TimedOut);
+        // The erase is never repeated, and neither is the write.
+        assert_eq!(flash.erases, 1);
+        assert_eq!(flash.writes.len(), 1);
+        assert_eq!(flash.reads, []);
     }
 }
 

@@ -73,6 +73,8 @@ pub(crate) const VENDOR_OUT: u8 = 0x40;
 pub(crate) const VENDOR_IN: u8 = 0xC0;
 /// `LIBUSB_CTRL_TIMEOUT_MS = 500` (airspy.c).
 pub(crate) const CTRL_TIMEOUT: Duration = Duration::from_millis(500);
+/// The four flash requests wait longer than C does (#235).
+pub(crate) const FLASH_TIMEOUT: Duration = Duration::from_secs(5);
 /// R2 IQ table, also the fixed rc3 indices in `airspy_commands.h`.
 pub(crate) const R2_SAMPLERATES: [u32; 2] = [10_000_000, 2_500_000];
 /// Test-only sentinel recorded by the mock's `clear_halt` so its

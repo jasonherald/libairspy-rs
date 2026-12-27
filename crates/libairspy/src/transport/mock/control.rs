@@ -74,6 +74,14 @@ impl MockTransport {
         *self.read_responses.lock().expect("mock lock") = responses.into();
     }
 
+    /// Say how long the radio takes to answer each control transfer, in
+    /// order. A transfer that allows less time fails with `Cancelled`, as
+    /// nusb reports a timeout, and uses up no scripted reply. Transfers
+    /// beyond the script are answered at once.
+    pub(crate) fn script_latencies(&self, latencies: Vec<Duration>) {
+        *self.latencies.lock().expect("mock lock") = latencies.into();
+    }
+
     /// Drain the recorded calls (e.g. to discard construction-time
     /// traffic before the assertion window).
     pub(crate) fn take_recorded(&self) -> Vec<ControlCall> {
@@ -89,6 +97,14 @@ impl MockTransport {
     fn record_control(&self, call: ControlCall) {
         self.calls.lock().expect("mock lock").push(call);
         Pause::wait(&self.pause);
+    }
+
+    fn answer_within(&self, timeout: Duration) -> Result<()> {
+        let latency = self.latencies.lock().expect("mock lock").pop_front();
+        match latency {
+            Some(latency) if latency > timeout => Err(TransferError::Cancelled.into()),
+            _ => Ok(()),
+        }
     }
 
     fn next_write_response(&self) -> Option<WriteReply> {
@@ -108,6 +124,7 @@ impl MockTransport {
             data: request.data.to_vec(),
             timeout,
         });
+        self.answer_within(timeout)?;
         match self.next_write_response().transpose()? {
             None | Some(WriteCompletion::Full) => Ok(request.data.len()),
             Some(WriteCompletion::SyntheticLength(count)) => Ok(count),
@@ -123,6 +140,7 @@ impl MockTransport {
             data: vec![0; usize::from(request.length)],
             timeout,
         });
+        self.answer_within(timeout)?;
         // Unscripted reads fail so missing test expectations are visible.
         self.next_read_response()
             .unwrap_or(Err(TransferError::Disconnected))

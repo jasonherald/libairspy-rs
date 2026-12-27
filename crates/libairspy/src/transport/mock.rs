@@ -57,6 +57,7 @@ pub(crate) struct MockTransport {
     pub(crate) bulk_calls: Mutex<Vec<BulkCall>>,
     write_responses: Mutex<VecDeque<WriteReply>>,
     read_responses: Mutex<VecDeque<ReadReply>>,
+    latencies: Mutex<VecDeque<Duration>>,
     bulk: Mutex<VecDeque<BulkRead>>,
     bulk_open_error: Mutex<Option<Error>>,
     initial: Mutex<VecDeque<BulkRead>>,
