@@ -15,7 +15,7 @@
 use core::marker::PhantomData;
 use core::task::{Context, Poll, Waker};
 use core::time::Duration;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::task::Wake;
 use std::thread::Thread;
 use std::time::Instant;
@@ -41,22 +41,36 @@ impl Wake for Unpark {
 /// waker, or the reader registered after the stop cleared the live flag
 /// and sees that before it parks.
 #[derive(Default)]
-pub(super) struct ReaderWaker(Mutex<Option<Waker>>);
+pub(super) struct ReaderWaker {
+    registered: Mutex<Option<Waker>>,
+    /// Lets a test see who has asked for a wake so far, without waiting
+    /// for the reader to act on it.
+    #[cfg(test)]
+    requests: std::sync::atomic::AtomicUsize,
+}
 
 impl ReaderWaker {
     fn register(&self) -> Waker {
         let waker = Waker::from(Arc::new(Unpark(std::thread::current())));
-        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = Some(waker.clone());
+        *self.lock() = Some(waker.clone());
         waker
     }
 
     /// End the reader's wait. If it is not waiting, its next park returns
     /// at once, so a wake is never lost.
     pub(super) fn wake(&self) {
-        let registered = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(waker) = registered.as_ref() {
+        #[cfg(test)]
+        self.requests
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if let Some(waker) = self.lock().as_ref() {
             waker.wake_by_ref();
         }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Option<Waker>> {
+        self.registered
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -212,9 +226,10 @@ mod tests {
         assert!(polls >= 2, "polled {polls} times");
     }
 
-    /// Long enough for a reader that was woken by mistake to cancel its
-    /// transfers. The check that follows can only pass too easily.
-    const SETTLE: Duration = Duration::from_millis(50);
+    /// Wakes requested for this stream's reader so far.
+    fn wake_requests(shared: &StreamShared) -> usize {
+        shared.reader_waker.requests.load(Ordering::SeqCst)
+    }
 
     /// Reports that the consumer thread has finished with the callback.
     struct ConsumerGone(mpsc::Sender<()>);
@@ -301,26 +316,26 @@ mod tests {
         });
     }
 
-    /// A stop from the owner leaves the reader in its wait until receiver
-    /// OFF is sent, as C cancels its transfers after OFF. The stop reason
-    /// is on record before OFF, so a radio that fails its transfers at OFF
-    /// does not have them counted as retries.
+    /// A stop from the owner wakes the reader only once receiver OFF is
+    /// sent, as C cancels its transfers after OFF. The stop reason is on
+    /// record before OFF, so a radio that fails its transfers at OFF does
+    /// not have them counted as retries.
     #[test]
-    fn stop_records_its_reason_and_sends_off_before_the_reader_cancels() {
+    fn stop_records_its_reason_and_sends_off_before_it_wakes_the_reader() {
         bounded(|| {
             let (usb, mut device) = mock_device();
             park_stream(&usb, &mut device, true).resume();
-            let status = Arc::clone(&device.stream_workers().expect("workers").shared.status);
+            let shared = Arc::clone(&device.stream_workers().expect("workers").shared);
             let (off, resume) = usb.pause_next_control();
             std::thread::scope(|scope| {
                 let stop = scope.spawn(|| device.stop_rx());
                 off.recv_timeout(WAIT).expect("receiver OFF in flight");
-                assert!(status.stopped());
-                std::thread::sleep(SETTLE);
-                assert_eq!(usb.cancelled.load(Ordering::SeqCst), 0);
+                assert!(shared.status.stopped());
+                assert_eq!(wake_requests(&shared), 0);
                 resume.send(()).expect("finish OFF");
                 stop.join().expect("owner").expect("stop");
             });
+            assert!(wake_requests(&shared) > 0);
             assert_eq!(usb.cancelled.load(Ordering::SeqCst), TRANSFER_COUNT);
             let end = device.rx_termination().expect("report");
             assert_eq!(end.reason, RxStopReason::Requested);
@@ -334,6 +349,7 @@ mod tests {
         bounded(|| {
             let (usb, mut device) = mock_device();
             let parked = park_stream(&usb, &mut device, true);
+            let shared = Arc::clone(&device.stream_workers().expect("workers").shared);
             let (off, resume) = usb.pause_next_control();
             std::thread::scope(|scope| {
                 let stop = scope.spawn(|| device.stop_rx());
@@ -343,11 +359,11 @@ mod tests {
                     .consumer_gone
                     .recv_timeout(WAIT)
                     .expect("consumer exit");
-                std::thread::sleep(SETTLE);
-                assert_eq!(usb.cancelled.load(Ordering::SeqCst), 0);
+                assert_eq!(wake_requests(&shared), 0);
                 resume.send(()).expect("finish OFF");
                 stop.join().expect("owner").expect("stop");
             });
+            assert!(wake_requests(&shared) > 0);
             assert_eq!(usb.cancelled.load(Ordering::SeqCst), TRANSFER_COUNT);
         });
     }
