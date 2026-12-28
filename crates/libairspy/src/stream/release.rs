@@ -1,9 +1,14 @@
 //! When the driver lets go of the callback. An application can give the
 //! closure a value whose `Drop` tells another thread that no more
 //! samples will come, as `airspy_rx` does to end a capture at once.
+//!
+//! The cause of the stream's end is recorded by then, and the first
+//! cause stays. A callback that told the other thread itself, before it
+//! returned `false`, would race that thread's `stop_rx` for it.
 
 use std::sync::mpsc;
 
+use super::teardown::wait_for_shutdown;
 use super::test_support::{WAIT, bounded};
 use super::*;
 use crate::TransferError;
@@ -55,7 +60,40 @@ fn the_callback_is_dropped_when_delivery_ends_without_a_stop() {
             assert!(!device.is_streaming());
             let end = device.rx_termination().expect("report");
             assert_eq!(end.reason, reason);
+            // A stop that follows does not replace the cause.
             device.stop_rx().expect("stop");
+            let end = device.rx_termination().expect("report");
+            assert_eq!(end.reason, reason);
         }
+    });
+}
+
+#[test]
+fn a_stop_during_the_last_callback_is_the_cause_of_the_end() {
+    bounded(|| {
+        let (usb, mut device) = mock_device();
+        usb.script_bulk(vec![BulkRead::Fill(1), BulkRead::WaitForStop]);
+        let (entered, blocked) = mpsc::channel();
+        let (release, resume) = mpsc::channel();
+        device
+            .start_rx(move |_| {
+                entered.send(()).expect("entered");
+                resume.recv_timeout(WAIT).expect("release callback");
+                false
+            })
+            .expect("start");
+        blocked.recv_timeout(WAIT).expect("callback in progress");
+        let shared = Arc::clone(&device.stream_workers().expect("workers").shared);
+        let owner = std::thread::spawn(move || {
+            let result = device.stop_rx();
+            (device, result)
+        });
+        wait_for_shutdown(&shared);
+        release.send(()).expect("release callback");
+        let (device, result) = owner.join().expect("owner");
+        result.expect("stop");
+        // The callback ended the stream as well, but the stop came first.
+        let end = device.rx_termination().expect("report");
+        assert_eq!(end.reason, RxStopReason::Requested);
     });
 }

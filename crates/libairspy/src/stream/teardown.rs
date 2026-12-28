@@ -412,7 +412,7 @@ fn dropping_device_from_callback_leaves_off_to_reader() {
     });
 }
 
-fn wait_for_shutdown(shared: &StreamShared) {
+pub(super) fn wait_for_shutdown(shared: &StreamShared) {
     let queue = &shared.queue;
     let (state, _) = queue
         .cv

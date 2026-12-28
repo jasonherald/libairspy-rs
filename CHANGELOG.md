@@ -51,10 +51,11 @@ by crates.io publishes of `libairspy-rs`.
   ([#240](https://github.com/jasonherald/libairspy-rs/issues/240)).
 - The documentation of `Device::start_rx` now says when the driver
   drops the callback: when delivery ends, without waiting for
-  `stop_rx`. A value that the closure owns can tell another thread
-  from its `Drop` that no more samples will come, which is how
-  `airspy_rx` learns that a stream has failed. The driver already did
-  this, and a test now holds it to it
+  `stop_rx`, and with the cause of the end already recorded. A value
+  that the closure owns can tell another thread from its `Drop` that
+  no more samples will come, which is how `airspy_rx` learns that a
+  capture is over. The driver already did this, and tests now hold it
+  to it
   ([#240](https://github.com/jasonherald/libairspy-rs/issues/240)).
 
 ### GPIO tool messages

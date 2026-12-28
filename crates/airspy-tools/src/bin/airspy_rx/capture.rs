@@ -32,8 +32,9 @@ const SETTLING_INTERVALS_PER_SECOND: u32 = 100;
 const BIAS_DRAIN_BLOCKS: usize = MAX_RX_BACKLOG_BLOCKS + 1;
 
 pub(super) trait Radio {
-    /// A radio drops `callback` once it will not call it again, as
-    /// `Device::start_rx` does. [`DeliveryEnd`] depends on that.
+    /// A radio drops `callback` once it will not call it again, and
+    /// has recorded by then why its stream ended, as `Device::start_rx`
+    /// does. [`DeliveryEnd`] depends on both.
     fn start(
         &mut self,
         callback: impl FnMut(Transfer<'_>) -> bool + Send + 'static,
@@ -89,10 +90,16 @@ pub(super) trait StopFlag: Deref<Target = AtomicBool> + Clone + Send + 'static {
 
 impl<T: Deref<Target = AtomicBool> + Clone + Send + 'static> StopFlag for T {}
 
-/// Tells the capture's owner that the callback has run for the last
-/// time. The callback says so when it returns `false`. Dropping says so
-/// too: the driver lets go of the callback when its consumer thread
-/// ends, whatever ended RX.
+/// Tells the capture's owner that the callback will not run again. The
+/// RX callback owns one, and dropping it says so: the driver lets go of
+/// the callback when its consumer thread ends, whatever ended RX.
+///
+/// The callback does not wake the owner itself when it returns `false`.
+/// The driver records why a stream ended only after that return, and it
+/// keeps the first cause. An owner woken from inside the callback could
+/// stop RX before then. A capture that had reached its count would then
+/// report a requested stop with no signal behind it, which counts as
+/// incomplete.
 ///
 /// Unlike `airspy_rx.c`, whose main loop looks at the stream once a
 /// second and learns nothing in between. There a capture that has
@@ -104,17 +111,11 @@ struct DeliveryEnd {
     owner: Thread,
 }
 
-impl DeliveryEnd {
-    fn signal(&self) {
+impl Drop for DeliveryEnd {
+    fn drop(&mut self) {
         // The flag first: the woken owner reads it.
         self.ended.store(true, Ordering::SeqCst);
         self.owner.unpark();
-    }
-}
-
-impl Drop for DeliveryEnd {
-    fn drop(&mut self) {
-        self.signal();
     }
 }
 
@@ -171,9 +172,9 @@ impl<R: Radio> Session<R> {
     }
 
     /// Start RX with the capture's callback. It passes blocks on once
-    /// the session accepts them, and tells the owner when it has run for
-    /// the last time. The owner is the thread that calls this, which
-    /// also runs `stream_loop`.
+    /// the session accepts them. When the radio lets go of it, its
+    /// [`DeliveryEnd`] wakes the owner: the thread that calls this,
+    /// which also runs `stream_loop`.
     fn start_rx(
         &mut self,
         config: &Config,
@@ -191,6 +192,8 @@ impl<R: Radio> Session<R> {
         let mut backlog = if config.biast { BIAS_DRAIN_BLOCKS } else { 0 };
         let mut started = false;
         self.radio.start(move |transfer| {
+            // Owned for its `Drop` alone.
+            let _ = &end;
             if !accepting.load(Ordering::Acquire) {
                 return true;
             }
@@ -207,11 +210,7 @@ impl<R: Radio> Session<R> {
                 return true;
             }
             started = true;
-            let more = on_transfer(&shared, elapsed(), sample_type, packing, &transfer);
-            if !more {
-                end.signal();
-            }
-            more
+            on_transfer(&shared, elapsed(), sample_type, packing, &transfer)
         })
     }
 
@@ -239,9 +238,9 @@ impl<R: Radio> Session<R> {
     }
 
     /// Whether the owner has been told that the capture is over: by a
-    /// stop request, or by the end of delivery. The driver can report a
-    /// stream for a moment after its last callback, so the callback's
-    /// own word counts beside `streaming`.
+    /// stop request, or by the release of the callback. A wake can be
+    /// used up by I/O before the owner waits, so the owner reads these
+    /// flags and does not count on the wake.
     fn over(&self, interrupted: &AtomicBool) -> bool {
         interrupted.load(Ordering::SeqCst) || self.ended.load(Ordering::SeqCst)
     }

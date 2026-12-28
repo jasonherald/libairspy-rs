@@ -2,24 +2,29 @@
 //! and an owner whose wait for the next second never ends by itself. Such
 //! a capture finishes only if its owner is woken, and it prints a
 //! progress line only when the test lets a second pass (#240).
+//!
+//! Like the driver, the radio keeps the first cause that anyone records
+//! for the end of its stream, and it lets go of the callback only after
+//! it has recorded its own.
 
+use std::cell::Cell;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{self, Receiver, SyncSender};
-use std::sync::{Arc, Mutex};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{JoinHandle, Thread};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use libairspy_rs::stream::MAX_RX_BACKLOG_BLOCKS;
 use libairspy_rs::{Error, RxStopReason, TransferError};
 
-use super::super::{Radio, ReceiverStop, prepare_output, progress_line, record_prepared};
+use super::super::{Radio, ReceiverStop, prepare_output, progress_line, record, record_prepared};
 use super::Step::{Data, Flush, Off, On, Start, Stop, Tune};
 use super::stall::{SlowFile, slow_file};
 use super::{
     FIXTURE_RATE_HZ, SETTLED_IQ, Script, Step, Transfer, WATCHDOG, block, capture_config,
     start_file,
 };
-use crate::{Destination, RxShared, SampleType, lock_shared, on_transfer};
+use crate::{Destination, LOOP_SLEEP, RxShared, SampleType, lock_shared, on_transfer};
 
 /// The unit of the fixtures' loss reports.
 const UNIT: &str = "I/Q pairs";
@@ -31,24 +36,41 @@ const NO_TICK: Duration = Duration::from_secs(2 * WATCHDOG.as_secs());
 /// The callback as the driver holds it.
 type Callback = Box<dyn FnMut(Transfer<'_>) -> bool + Send>;
 
+/// What the owner does next, as the radio's thread learns of it.
+enum Owner {
+    /// It waits for its next look at the stream. The handle wakes it.
+    Waits(Thread),
+    /// It stops RX.
+    Stops,
+}
+
 /// What the radio's thread can see and do.
 struct Air {
     callback: Callback,
-    /// The owner's handle, sent each time the owner starts to wait.
-    waits: Receiver<Thread>,
-    /// Receives when the owner stops RX.
-    stopped: Receiver<()>,
+    /// What the owner does, in order.
+    owner: Receiver<Owner>,
+    /// Why the stream ended. The first cause stays.
+    cause: Arc<OnceLock<RxStopReason>>,
     shared: Arc<Mutex<RxShared>>,
     /// The capture's clock in microseconds.
     clock: Arc<AtomicU64>,
 }
 
 impl Air {
+    /// Block until the owner waits or stops RX.
+    fn next_move(&self) -> Owner {
+        self.owner
+            .recv_timeout(WATCHDOG)
+            .expect("the owner neither waited nor stopped RX")
+    }
+
     /// Block until the owner waits for its next look at the stream.
     fn owner_waits(&self) -> Thread {
-        self.waits
-            .recv_timeout(WATCHDOG)
-            .expect("the owner never waited")
+        match self.next_move() {
+            Owner::Waits(owner) => Some(owner),
+            Owner::Stops => None,
+        }
+        .expect("the owner stopped RX instead of waiting")
     }
 
     /// One block of one frame, a microsecond after the last.
@@ -64,22 +86,45 @@ impl Air {
         self.owner_waits()
     }
 
-    /// Keep the callback until the owner stops RX, as a driver does
-    /// whose thread has yet to end.
-    fn hold_until_stopped(self) {
-        let _ = self.stopped.recv_timeout(WATCHDOG);
+    /// Delivery is over. In the driver's order: record why, unless a
+    /// stop got there first, and only then let go of the callback.
+    fn end(self, cause: RxStopReason) {
+        let _ = self.cause.set(cause);
+        drop(self.callback);
     }
 }
 
-/// What the radio's thread does with the callback. Like the driver, it
-/// lets go of the callback when it ends.
-type Delivery = Box<dyn FnOnce(Callback, Receiver<()>) + Send>;
+/// What the radio's thread does with the callback.
+type Delivery = Box<dyn FnOnce(Callback) + Send>;
 
 struct LiveRadio {
     script: Script,
     delivery: Option<Delivery>,
-    reason: RxStopReason,
-    worker: Option<(JoinHandle<()>, SyncSender<()>)>,
+    /// Shared with the radio's thread.
+    cause: Arc<OnceLock<RxStopReason>>,
+    /// Tells the radio's thread of a stop.
+    owner: Sender<Owner>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl LiveRadio {
+    /// `delivery` runs on the radio's thread, with the callback and the
+    /// cause that the radio shares with it.
+    fn new(
+        script: Script,
+        owner: Sender<Owner>,
+        delivery: impl FnOnce(Callback, Arc<OnceLock<RxStopReason>>) + Send + 'static,
+    ) -> Self {
+        let cause = Arc::new(OnceLock::new());
+        let theirs = Arc::clone(&cause);
+        Self {
+            script,
+            delivery: Some(Box::new(move |callback| delivery(callback, theirs))),
+            cause,
+            owner,
+            worker: None,
+        }
+    }
 }
 
 impl Radio for LiveRadio {
@@ -89,9 +134,7 @@ impl Radio for LiveRadio {
     ) -> Result<(), Error> {
         self.script.step(Start);
         let delivery = self.delivery.take().expect("one start");
-        let (stop, stopped) = mpsc::sync_channel(1);
-        let thread = std::thread::spawn(move || delivery(Box::new(callback), stopped));
-        self.worker = Some((thread, stop));
+        self.worker = Some(std::thread::spawn(move || delivery(Box::new(callback))));
         Ok(())
     }
 
@@ -105,20 +148,23 @@ impl Radio for LiveRadio {
         Ok(())
     }
 
-    /// The driver can report a stream for a moment after its last
-    /// callback. This radio does so until it is stopped.
+    /// The driver reports a stream until it has a cause for its end.
+    /// This radio reports one until it is stopped, so a capture here
+    /// ends on the release of the callback alone.
     fn streaming(&mut self) -> bool {
         true
     }
 
     fn stop(&mut self) -> ReceiverStop {
         self.script.step(Stop);
-        if let Some((thread, stop)) = self.worker.take() {
-            let _ = stop.send(());
+        // A stop is the cause only of a stream that has none yet.
+        let _ = self.cause.set(RxStopReason::Requested);
+        let _ = self.owner.send(Owner::Stops);
+        if let Some(thread) = self.worker.take() {
             thread.join().expect("radio thread");
         }
         ReceiverStop {
-            reason: Some(self.reason),
+            reason: self.cause.get().copied(),
             ..ReceiverStop::default()
         }
     }
@@ -130,10 +176,9 @@ fn capture(
     options: &'static [&'static str],
     script: &Script,
     destination: Destination,
-    reason: RxStopReason,
     delivery: impl FnOnce(Air) + Send + 'static,
 ) -> i32 {
-    let (waiting, waits) = mpsc::channel();
+    let (moves, owner) = mpsc::channel();
     let (done, status) = mpsc::channel();
     let script = script.clone();
     std::thread::spawn(move || {
@@ -143,21 +188,16 @@ fn capture(
         let shared = Arc::new(Mutex::new(state));
         let clock = Arc::new(AtomicU64::new(0));
         let air = (Arc::clone(&shared), Arc::clone(&clock));
-        let radio = LiveRadio {
-            script: script.clone(),
-            delivery: Some(Box::new(move |callback, stopped| {
-                let (shared, clock) = air;
-                delivery(Air {
-                    callback,
-                    waits,
-                    stopped,
-                    shared,
-                    clock,
-                });
-            })),
-            reason,
-            worker: None,
-        };
+        let radio = LiveRadio::new(script.clone(), moves.clone(), move |callback, cause| {
+            let (shared, clock) = air;
+            delivery(Air {
+                callback,
+                owner,
+                cause,
+                shared,
+                clock,
+            });
+        });
         let status = record_prepared(
             radio,
             &config,
@@ -166,7 +206,7 @@ fn capture(
             &script.interrupted,
             move || Duration::from_micros(clock.load(Ordering::SeqCst)),
             move || {
-                let _ = waiting.send(std::thread::current());
+                let _ = moves.send(Owner::Waits(std::thread::current()));
                 std::thread::park_timeout(NO_TICK);
             },
         );
@@ -196,7 +236,6 @@ fn the_owner_wakes_when_the_callback_ends_the_capture() {
             },
             &script,
             Destination::stream(script.clone()),
-            RxStopReason::Callback,
             move |mut air| {
                 // Nothing arrives before the owner waits, so only a wake
                 // can end that wait. A second that passes does not end
@@ -207,10 +246,10 @@ fn the_owner_wakes_when_the_callback_ends_the_capture() {
                 for _ in 0..=drained {
                     assert!(air.deliver(0));
                 }
-                // This frame reaches the count. The driver still
-                // reports a stream and still holds the callback.
+                // This frame reaches the count. The radio still reports
+                // a stream when it lets go of the callback.
                 assert!(!air.deliver(0));
-                air.hold_until_stopped();
+                air.end(RxStopReason::Callback);
             },
         );
         assert_eq!(status, 0, "-b {bias}");
@@ -225,20 +264,48 @@ fn count(steps: &[Step], step: Step) -> usize {
 }
 
 #[test]
+fn the_owner_leaves_rx_alone_until_the_radio_has_recorded_the_end() {
+    let script = Script::default();
+    let status = capture(
+        &["-n", "1"],
+        &script,
+        Destination::stream(script.clone()),
+        |mut air| {
+            let owner = air.owner_waits();
+            // One frame settles the stream.
+            assert!(air.deliver(0));
+            // This frame reaches the count. The radio has yet to record
+            // that the callback ended the stream: a stop that arrives
+            // now is the first cause, and it stays.
+            assert!(!air.deliver(0));
+            // A second passes. The owner looks at the stream and waits
+            // again, or it stops RX. The report shows which it was.
+            owner.unpark();
+            air.next_move();
+            air.end(RxStopReason::Callback);
+        },
+    );
+    // The count was reached, and that is what the capture reports.
+    assert_eq!(status, 0);
+    let steps = script.steps();
+    assert!(steps.ends_with(&[Data, Stop, Flush]), "{steps:?}");
+}
+
+#[test]
 fn the_owner_wakes_when_the_driver_ends_rx_itself() {
     let script = Script::default();
     let status = capture(
         &[],
         &script,
         Destination::stream(script.clone()),
-        RxStopReason::Transfer(TransferError::Disconnected),
         |mut air| {
             air.owner_waits();
             assert!(air.deliver(0));
             // Recorded, and the callback asks for more. The radio is
-            // then unplugged: the driver's thread ends and lets go of
-            // the callback, which never returned `false`.
+            // then unplugged: the driver records that, its thread ends
+            // and lets go of the callback, which never returned `false`.
             assert!(air.deliver(0));
+            air.end(RxStopReason::Transfer(TransferError::Disconnected));
         },
     );
     assert_eq!(status, 1);
@@ -246,8 +313,9 @@ fn the_owner_wakes_when_the_driver_ends_rx_itself() {
     assert!(steps.ends_with(&[Data, Stop, Flush]), "{steps:?}");
 }
 
-/// A radio whose last block arrives while the owner looks at the stream,
-/// and which reports a stream all the same.
+/// A radio whose stream ends while the owner looks at it. The look
+/// still shows a stream, and the radio has let go of the callback before
+/// the owner can wait.
 struct LateBlock {
     callback: Option<Callback>,
     looks: usize,
@@ -274,7 +342,7 @@ impl Radio for LateBlock {
         self.looks += 1;
         // The first look is the check after startup.
         if self.looks == 2
-            && let Some(callback) = &mut self.callback
+            && let Some(mut callback) = self.callback.take()
         {
             assert!(callback(block(&SETTLED_IQ, 0)));
             assert!(!callback(block(&SETTLED_IQ, 0)));
@@ -283,7 +351,6 @@ impl Radio for LateBlock {
     }
 
     fn stop(&mut self) -> ReceiverStop {
-        self.callback = None;
         ReceiverStop {
             reason: Some(RxStopReason::Callback),
             ..ReceiverStop::default()
@@ -315,6 +382,86 @@ fn the_owner_does_not_wait_once_the_capture_is_over() {
     assert_eq!(waits, 0);
 }
 
+/// A radio that streams on while the owner looks at it, as a wake for
+/// the owner arrives, and whose stream has failed by the next look.
+struct WokenOwner<'a> {
+    callback: Option<Callback>,
+    looks: usize,
+    /// When the wake arrived.
+    woken: Option<Instant>,
+    /// How long the owner then took to look again.
+    waited: &'a Cell<Option<Duration>>,
+}
+
+impl Radio for WokenOwner<'_> {
+    fn start(
+        &mut self,
+        callback: impl FnMut(Transfer<'_>) -> bool + Send + 'static,
+    ) -> Result<(), Error> {
+        // Kept until the stop, so that only the wake can end the wait.
+        self.callback = Some(Box::new(callback));
+        Ok(())
+    }
+
+    fn tune(&mut self, _: u32) -> Result<(), Error> {
+        Ok(())
+    }
+
+    fn bias(&mut self, _: bool) -> Result<(), Error> {
+        Ok(())
+    }
+
+    fn streaming(&mut self) -> bool {
+        self.looks += 1;
+        match self.looks {
+            // The check after startup.
+            1 => true,
+            2 => {
+                std::thread::current().unpark();
+                self.woken = Some(Instant::now());
+                true
+            }
+            3 => {
+                self.waited.set(self.woken.map(|at| at.elapsed()));
+                false
+            }
+            _ => false,
+        }
+    }
+
+    fn stop(&mut self) -> ReceiverStop {
+        self.callback = None;
+        ReceiverStop {
+            reason: Some(RxStopReason::Transfer(TransferError::Disconnected)),
+            ..ReceiverStop::default()
+        }
+    }
+}
+
+/// The other captures here replace the owner's wait. This one runs
+/// `record` with the wait of the tool itself, a second long.
+#[test]
+fn a_wake_ends_the_tools_own_wait_before_its_second_is_over() {
+    let waited = Cell::new(None);
+    let status = record(
+        WokenOwner {
+            callback: None,
+            looks: 0,
+            woken: None,
+            waited: &waited,
+        },
+        &capture_config(&[]),
+        FIXTURE_RATE_HZ,
+        |_| Ok(Destination::stream(std::io::sink())),
+        || Ok(()),
+        &Script::default().interrupted,
+    );
+    // The stream failed with nothing recorded.
+    assert_eq!(status, 1);
+    let waited = waited.get().expect("a look after the wait");
+    assert!(waited < LOOP_SLEEP, "{waited:?}");
+}
+
 /// A recording of 53 frames to a file that is slow to start. The test
 /// lets four seconds pass: one before the file is ready, one after the
 /// first recorded block, one after the first measured rate and one
@@ -326,38 +473,32 @@ fn slow_start_capture() -> i32 {
         release,
         ..
     } = slow_file();
-    capture(
-        &["-n", "53"],
-        &Script::default(),
-        file,
-        RxStopReason::Callback,
-        move |mut air| {
-            let owner = air.owner_waits();
-            // The first samples start the file on the worker, and more
-            // arrive while the worker is still at it.
+    capture(&["-n", "53"], &Script::default(), file, move |mut air| {
+        let owner = air.owner_waits();
+        // The first samples start the file on the worker, and more
+        // arrive while the worker is still at it.
+        assert!(air.deliver(0));
+        starting
+            .recv_timeout(WATCHDOG)
+            .expect("file start requested");
+        assert!(air.deliver(0));
+        let owner = air.tick(&owner);
+        release.send(()).expect("finish start");
+        start_file(&air.shared);
+        // Recorded, and nothing is measured yet.
+        assert!(air.deliver(0));
+        let owner = air.tick(&owner);
+        // Fifty more blocks complete the first window: 50 frames in
+        // 50 microseconds, and 6 MSPS moves a fifth of the way to 1.
+        for _ in 0..50 {
             assert!(air.deliver(0));
-            starting
-                .recv_timeout(WATCHDOG)
-                .expect("file start requested");
-            assert!(air.deliver(0));
-            let owner = air.tick(&owner);
-            release.send(()).expect("finish start");
-            start_file(&air.shared);
-            // Recorded, and nothing is measured yet.
-            assert!(air.deliver(0));
-            let owner = air.tick(&owner);
-            // Fifty more blocks complete the first window: 50 frames in
-            // 50 microseconds, and 6 MSPS moves a fifth of the way to 1.
-            for _ in 0..50 {
-                assert!(air.deliver(0));
-            }
-            let owner = air.tick(&owner);
-            assert!(air.deliver(5));
-            air.tick(&owner);
-            assert!(!air.deliver(0));
-            air.hold_until_stopped();
-        },
-    )
+        }
+        let owner = air.tick(&owner);
+        assert!(air.deliver(5));
+        air.tick(&owner);
+        assert!(!air.deliver(0));
+        air.end(RxStopReason::Callback);
+    })
 }
 
 #[cfg(target_os = "linux")]
