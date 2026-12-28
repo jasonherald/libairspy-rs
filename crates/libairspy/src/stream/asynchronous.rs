@@ -191,21 +191,29 @@ impl AsyncTransferStream<'_> {
     /// way (#236).
     ///
     /// These setters are blocking calls. Each one holds its thread until
-    /// the radio has answered one USB control request.
+    /// the radio has answered its USB control requests: one for most of
+    /// them, five for [`Device::set_manual_gain`] and for the linearity
+    /// and sensitivity gains.
     ///
     /// ```no_run
     /// use futures_core::Stream;
     /// use libairspy_rs::{Device, Result};
     /// use std::{future::poll_fn, pin::Pin};
     ///
-    /// /// Receive one block on each channel in turn.
-    /// async fn hop(device: &mut Device, channels: &[u32]) -> Result<()> {
+    /// /// Measure one block on each channel in turn, after `settle` blocks
+    /// /// that may still hold samples of the channel before.
+    /// async fn hop(device: &mut Device, channels: &[u32], settle: usize) -> Result<()> {
     ///     let mut stream = device.rx_stream_async().await?;
     ///     for &freq_hz in channels {
     ///         stream.device().set_freq(freq_hz)?;
-    ///         let Some(_block) = poll_fn(|cx| Pin::new(&mut stream).poll_next(cx)).await else {
-    ///             break;
-    ///         };
+    ///         for nth in 0..=settle {
+    ///             let Some(block) = poll_fn(|cx| Pin::new(&mut stream).poll_next(cx)).await else {
+    ///                 return stream.shutdown().await;
+    ///             };
+    ///             if nth == settle {
+    ///                 // Measure `block.samples` here.
+    ///             }
+    ///         }
     ///     }
     ///     stream.shutdown().await
     /// }

@@ -107,12 +107,18 @@ impl BlockIter<'_> {
     /// ```no_run
     /// use libairspy_rs::{Device, Result};
     ///
-    /// /// Receive `dwell` blocks on each channel in turn.
-    /// fn scan(device: &mut Device, channels: &[u32], dwell: usize) -> Result<()> {
+    /// /// Measure `dwell` blocks on each channel in turn, after `settle`
+    /// /// blocks that may still hold samples of the channel before.
+    /// fn scan(
+    ///     device: &mut Device,
+    ///     channels: &[u32],
+    ///     settle: usize,
+    ///     dwell: usize,
+    /// ) -> Result<()> {
     ///     let mut blocks = device.rx_blocks()?;
     ///     for &freq_hz in channels {
     ///         blocks.device().set_freq(freq_hz)?;
-    ///         for block in blocks.by_ref().take(dwell) {
+    ///         for block in blocks.by_ref().skip(settle).take(dwell) {
     ///             // Measure `block.samples` here.
     ///         }
     ///     }
@@ -120,10 +126,10 @@ impl BlockIter<'_> {
     /// }
     /// ```
     ///
-    /// A setter returns when the radio has answered the request. Blocks
+    /// A setter returns when the radio has answered its requests. Blocks
     /// that were already on their way hold samples from before the
-    /// change, and nothing marks them, so a scanner discards blocks
-    /// after a retune. At most the driver holds
+    /// change, and nothing marks them, which is why the example discards
+    /// `settle` blocks after each retune. At most the driver holds
     /// [`MAX_RX_BACKLOG_BLOCKS`](crate::stream::MAX_RX_BACKLOG_BLOCKS)
     /// such blocks and this iterator's channel eight more. That takes
     /// every queue as full. The queues of a loop that keeps up stay

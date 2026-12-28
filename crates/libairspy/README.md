@@ -159,12 +159,18 @@ the pull API.
 ```rust
 use libairspy_rs::{Device, Result};
 
-/// Receive `dwell` blocks on each channel in turn.
-fn scan(device: &mut Device, channels: &[u32], dwell: usize) -> Result<()> {
+/// Measure `dwell` blocks on each channel in turn, after `settle`
+/// blocks that may still hold samples of the channel before.
+fn scan(
+    device: &mut Device,
+    channels: &[u32],
+    settle: usize,
+    dwell: usize,
+) -> Result<()> {
     let mut blocks = device.rx_blocks()?;
     for &freq_hz in channels {
         blocks.device().set_freq(freq_hz)?;
-        for block in blocks.by_ref().take(dwell) {
+        for block in blocks.by_ref().skip(settle).take(dwell) {
             // Measure `block.samples` here.
         }
     }
@@ -176,12 +182,16 @@ A `for` loop over the iterator keeps it borrowed until the loop ends.
 Reach the device between two loops, as above, or call `next()` in a
 `while let` loop. With a stream, call `device()` between two polls.
 
-A setter returns when the radio has answered the request, and it blocks
-its thread until then. Blocks that were already on their way hold samples
-from before the change. Nothing marks them, so discard blocks after a
-retune. See [`BlockIter::device`][lend] for the upper bound. Starting and
-stopping RX, the sample type and packing take `&mut Device` and stay out
-of reach while the adapter lives.
+A setter returns when the radio has answered its requests, and it blocks
+its thread until then. Most setters send one request. `set_manual_gain`,
+`set_linearity_gain` and `set_sensitivity_gain` send five.
+
+Blocks that were already on their way hold samples from before the
+change. Nothing marks them, so the example discards `settle` blocks after
+each retune. See [`BlockIter::device`][lend] for the upper bound.
+
+Starting and stopping RX, the sample type and packing take `&mut Device`
+and stay out of reach while the adapter lives.
 
 The C library has no pull API. Its callback leaves the handle free for
 these calls, and `device()` gives the pull adapters the same.

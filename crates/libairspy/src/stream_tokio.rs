@@ -53,7 +53,9 @@ impl TokioTransferStream<'_> {
     /// way (#236).
     ///
     /// These setters are blocking calls. Each one holds its thread until
-    /// the radio has answered one USB control request.
+    /// the radio has answered its USB control requests: one for most of
+    /// them, five for [`Device::set_manual_gain`] and for the linearity
+    /// and sensitivity gains.
     #[must_use]
     pub fn device(&self) -> &Device {
         self.device

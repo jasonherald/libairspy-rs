@@ -220,17 +220,21 @@ mod tests {
     #[test]
     fn a_scan_retunes_through_the_iterator_between_blocks() {
         bounded(|| {
+            // The loop of the example on `BlockIter::device`.
+            const SETTLE: usize = 1;
             const DWELL: usize = 2;
             let channels = [100_000_000_u32, 101_000_000];
             let radio = SimulatedRadio::r2();
             let mut device = radio.open();
-            radio.queue_blocks(DWELL * channels.len());
+            radio.queue_blocks((SETTLE + DWELL) * channels.len());
             let mut blocks = device.rx_blocks().expect("blocks");
             radio.take_requests();
             for freq_hz in channels {
                 blocks.device().set_freq(freq_hz).expect("retune");
-                assert_eq!(blocks.by_ref().take(DWELL).count(), DWELL);
+                let measured = blocks.by_ref().skip(SETTLE).take(DWELL).count();
+                assert_eq!(measured, DWELL);
             }
+            assert_eq!(radio.queued_blocks(), 0);
             assert!(blocks.device().is_streaming());
             // The stream is still running, so its workers have sent
             // nothing: the log holds the two retunes and no more.
