@@ -73,11 +73,12 @@ by crates.io publishes of `libairspy-rs`.
   and how the register tools answer a wrong register or value. The
   option parser used to refuse the value with a message of its own,
   no usage and status 2. That check was older than the validation of
-  the whole command and had no other reason. The C tools send any
-  value from 0 to 255 to the radio, print their usage alone for
-  anything else, and return status 0 either way, as they do after
-  their range message. The README now says so, and why the Rust
-  tools differ
+  the whole command and had no other reason. `airspy_gpiodir` now
+  asks for a missing `--force` before it judges the value, where the
+  option parser used to answer first. The C tools send any value from
+  0 to 255 to the radio, print their usage alone for anything else,
+  and return status 0 either way, as they do after their range
+  message. The README now says so, and why the Rust tools differ
   ([#131](https://github.com/jasonherald/libairspy-rs/issues/131),
   [#282](https://github.com/jasonherald/libairspy-rs/issues/282)).
 

@@ -871,6 +871,8 @@ radio. Use 0 for low and 1 for high with `airspy_gpio`. With
 writes also require `--force`. Any other value ends the command with a
 line that quotes it, for example `error: -w "2" is not 0 or 1`, then
 usage and status 1, even if an earlier write has a valid value.
+`airspy_gpiodir` asks for a missing `--force` first, whatever the
+value is, and judges the value once `--force` is there.
 
 A port or pin outside its range ends the command with the C tools'
 message, for example `Error parameter -p shall be between 0 and 7`,
