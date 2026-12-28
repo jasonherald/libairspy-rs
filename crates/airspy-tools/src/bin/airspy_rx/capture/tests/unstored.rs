@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use super::super::{record_prepared, setup_capture};
-use super::{FIXTURE_RATE_HZ, FakeRadio, SETTLED_IQ, Script, WAV_HEADER_LEN, capture_config};
+use super::{FIXTURE_RATE_HZ, FakeRadio, SETTLED_IQ, Script, WAV_HEADER_LEN, capture_config, tick};
 use crate::{Config, DeferredFile, Destination, Durable, wav_header_finalized};
 
 /// What the file held when the worker synced it.
@@ -85,6 +85,7 @@ pub(super) fn unstored_capture(
         &shared,
         &script.interrupted,
         move || started.elapsed(),
+        tick,
     );
     let held = held.lock().expect("copy").take();
     (status, held.expect("the worker synced the file"))

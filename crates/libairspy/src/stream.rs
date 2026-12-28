@@ -694,6 +694,19 @@ impl Device {
     /// a callback returning `false`. Restart waits for both workers.
     /// See [`Device::rx_termination`] for the cause and cleanup errors.
     ///
+    /// The driver drops the callback when delivery ends: after a `false`
+    /// return, a failed stream or a stop. It does not wait for
+    /// [`Device::stop_rx`]. By then [`Device::is_streaming`] is false
+    /// and [`Device::rx_termination`] has the cause, which a later
+    /// `stop_rx` does not replace. A value that the closure owns can
+    /// therefore tell another thread from its `Drop` that no more
+    /// samples will come.
+    ///
+    /// Send that word from `Drop`, not from the callback before it
+    /// returns `false`. The driver has yet to see that return, and a
+    /// `stop_rx` from the other thread would then be recorded first, as
+    /// [`RxStopReason::Requested`].
+    ///
     /// ## Wait up to two seconds for one block
     ///
     /// Configure the radio first. The callback borrows its samples only for
@@ -2160,6 +2173,9 @@ mod adapters;
 
 #[cfg(test)]
 mod loss;
+
+#[cfg(test)]
+mod release;
 
 #[cfg(test)]
 mod scheduling;

@@ -220,17 +220,9 @@ fn check_diagnostics(log: &str) {
         log.matches("Warning: the driver dropped samples").count(),
         5
     );
-    let progress = log
-        .lines()
-        .filter(|line| line.starts_with("Streaming at"))
-        .collect::<Vec<_>>();
-    assert_eq!(
-        progress,
-        [
-            "Streaming at 6.000 MSPS",
-            "Streaming at 6.000 MSPS, dropped 5 I/Q pairs"
-        ]
-    );
+    // None of these captures records the fifty blocks that measure a
+    // rate, so none reports one. `live.rs` has the progress lines.
+    assert!(!log.contains("Streaming at"), "{log}");
     assert!(log.contains("Failed to write file"), "{log}");
     assert!(log.contains("airspy_stop_rx() failed"), "{log}");
 }

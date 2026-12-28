@@ -31,6 +31,44 @@ by crates.io publishes of `libairspy-rs`.
   R2 this order makes a stop about 0.3 ms slower
   ([#246](https://github.com/jasonherald/libairspy-rs/issues/246)).
 
+### Capture progress and the end of a capture
+
+- `airspy_rx` now prints `Streaming at … MSPS` only once it has
+  measured a rate. The C tool starts its average at the nominal rate
+  and prints it from the first second on, so its first line can show a
+  number that nothing measured. The Rust tool also printed it before
+  the first sample and while a file was still being truncated or
+  created. The first line now follows the first 50 recorded blocks, a
+  third of a second of samples at 10 MSPS and 1.3 seconds at 2.5 MSPS.
+  The lines still come once a second
+  ([#240](https://github.com/jasonherald/libairspy-rs/issues/240)).
+- A capture that ends by itself now finishes at once. The tool is
+  woken when it reaches the `-n` count or the WAV size limit, when a
+  write fails and when the stream fails. It used to look at the stream
+  once a second, as the C tool does, so such a capture ran up to a
+  second longer, counted that wait in `Total time` and, with `-b 1`,
+  left bias power on for it
+  ([#240](https://github.com/jasonherald/libairspy-rs/issues/240)).
+- The documentation of `Device::start_rx` now says when the driver
+  drops the callback: when delivery ends, without waiting for
+  `stop_rx`, and with the cause of the end already recorded. A value
+  that the closure owns can tell another thread from its `Drop` that
+  no more samples will come, which is how `airspy_rx` learns that a
+  capture is over. The driver already did this, and tests now hold it
+  to it
+  ([#240](https://github.com/jasonherald/libairspy-rs/issues/240)).
+
+### GPIO tool messages
+
+- `airspy_gpio` and `airspy_gpiodir` now take a negative number after
+  `-p`, `-n` and `-w` as the value, as `getopt` does in the C tools.
+  `-p -1` and `-n -1` get the C tools' range message, such as
+  `Error parameter -p shall be between 0 and 7`, then usage and
+  status 1. `-w -1` is refused like any other value that is not 0 or
+  1. The option parser used to answer `unexpected argument '-1' found`
+  for all three
+  ([#282](https://github.com/jasonherald/libairspy-rs/issues/282)).
+
 ### Settings during a pull stream
 
 - The blocking iterator and the three async streams now have a

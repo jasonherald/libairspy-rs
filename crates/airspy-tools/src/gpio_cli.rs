@@ -320,6 +320,12 @@ pub fn open_from_matches<D>(
 /// `getopt_long(argc, argv, "p:n:rw:s:", long_options, ...)` option
 /// table. Every operation option repeats, and the original
 /// command-line order is recovered with [`ops_from_matches`].
+///
+/// `-p`, `-n` and `-w` accept a negative number as their value.
+/// `getopt` hands `-1` to them as their argument, and the C tools then
+/// judge the number. Without this the parser would take `-1` for an
+/// option and answer with its own error, before the check that names
+/// the number (#282).
 pub fn gpio_command(name: &'static str, about: &'static str) -> clap::Command {
     clap::Command::new(name)
         .about(about)
@@ -335,6 +341,7 @@ pub fn gpio_command(name: &'static str, about: &'static str) -> clap::Command {
                 .short('p')
                 .long("port_no")
                 .value_name("p")
+                .allow_negative_numbers(true)
                 .action(clap::ArgAction::Append)
                 .help("set port number<p>[0,7] for subsequent read/write operations"),
         )
@@ -343,6 +350,7 @@ pub fn gpio_command(name: &'static str, about: &'static str) -> clap::Command {
                 .short('n')
                 .long("pin_no")
                 .value_name("n")
+                .allow_negative_numbers(true)
                 .action(clap::ArgAction::Append)
                 .help("set pin number<n>[0,31] for subsequent read/write operations"),
         )
@@ -362,6 +370,7 @@ pub fn gpio_command(name: &'static str, about: &'static str) -> clap::Command {
                 .short('w')
                 .long("write")
                 .value_name("v")
+                .allow_negative_numbers(true)
                 .action(clap::ArgAction::Append)
                 // Check every write before opening USB. replay_ops also
                 // accepts operations constructed directly by callers.
@@ -488,6 +497,45 @@ mod tests {
             calls,
             messages.lines().map(str::to_owned).collect(),
         )
+    }
+
+    #[test]
+    fn a_negative_number_is_a_value_and_reaches_the_tools_checks() {
+        // getopt hands "-1" to -p, -n and -w as their argument, and the
+        // C tools then judge the number. A parser that took it for an
+        // option would answer with its own error instead (#282).
+        for (flag, message) in [
+            ("-p", "Error parameter -p shall be between 0 and 7"),
+            ("-n", "Error parameter -n shall be between 0 and 31"),
+        ] {
+            let matches = gpio_command("t", "t")
+                .try_get_matches_from(["t", flag, "-1", "-r"])
+                .expect("parse");
+            let ops = ops_from_matches(&matches);
+            assert_eq!(ops.len(), 2, "{ops:?}");
+            let (outcome, log, out) = run(&ops);
+            assert_eq!(outcome, ReplayOutcome::Invalid);
+            assert_eq!(log, Vec::<String>::new());
+            assert_eq!(out, [message]);
+        }
+        // -w has its check in the parser, which answers as it does for 2.
+        for write in ["-w", "--write"] {
+            let error = gpio_command("t", "t")
+                .try_get_matches_from(["t", "-p", "0", "-n", "1", write, "-1"])
+                .expect_err("a level below 0");
+            assert_eq!(error.kind(), clap::error::ErrorKind::ValueValidation);
+            let text = error.to_string();
+            assert!(text.contains("'-1'"), "{text}");
+            assert!(text.contains("-w requires 0 or 1"), "{text}");
+        }
+        // An option after one of them is still an option, and the first
+        // lacks its value.
+        for flag in ["-p", "-n", "-w"] {
+            let error = gpio_command("t", "t")
+                .try_get_matches_from(["t", flag, "-r"])
+                .expect_err("a missing value");
+            assert_eq!(error.kind(), clap::error::ErrorKind::InvalidValue);
+        }
     }
 
     #[test]

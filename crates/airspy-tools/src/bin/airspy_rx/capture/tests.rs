@@ -13,6 +13,8 @@ use Step::{Data, Flush, Handler, Header, Off, On, Open, Ready, Start, Stop, Stre
 
 #[path = "tests/command.rs"]
 mod command;
+#[path = "tests/live.rs"]
+mod live;
 #[path = "tests/loss.rs"]
 mod loss;
 #[path = "tests/named.rs"]
@@ -237,6 +239,11 @@ const FILE_WATCHDOG: Duration = Duration::from_secs(60);
 /// the stop flag.
 const ASK_AGAIN: Duration = Duration::from_millis(10);
 
+/// The wait of the tool itself between two looks at the stream.
+fn tick() {
+    std::thread::park_timeout(crate::LOOP_SLEEP);
+}
+
 /// A live radio streams on while the output worker truncates or creates a
 /// file. This script is finite. Stretch its settling interval one frame at
 /// a time instead, so that no scripted block arrives before the file is ready.
@@ -278,7 +285,12 @@ fn start_file(shared: &Mutex<crate::RxShared>) {
 
 struct FakeRadio<'a> {
     script: &'a Script,
-    deliver: Option<Box<dyn FnOnce(bool) -> bool>>,
+    /// The scripted blocks, which own the callback.
+    deliver: Option<Box<dyn FnMut(bool) -> bool>>,
+    /// The same once delivered, for as long as the radio streams. Like
+    /// the driver, the radio lets go of the callback when its stream has
+    /// ended, and no sooner.
+    held: Option<Box<dyn FnMut(bool) -> bool>>,
     /// One driver loss report per settled one-frame IQ block.
     settled_drops: &'static [u64],
     /// The capture's own state, for a radio that outlasts a file start.
@@ -307,6 +319,7 @@ impl<'a> FakeRadio<'a> {
         Self {
             script,
             deliver: None,
+            held: None,
             settled_drops: &[0],
             output: None,
             before_settled: None,
@@ -347,7 +360,7 @@ impl Radio for FakeRadio<'_> {
         let queued = [vec![22; QUEUED_FRAMES * 2], vec![33; QUEUED_FRAMES * 2]];
         let settled_drops = self.settled_drops;
         let output = self.output.clone();
-        let before_settled = self.before_settled.take();
+        let mut before_settled = self.before_settled.take();
         self.deliver = Some(Box::new(move |powered| {
             if powered {
                 // The last block includes the tail of the device buffer.
@@ -369,7 +382,7 @@ impl Radio for FakeRadio<'_> {
             if !callback(block(last, 1)) {
                 return false;
             }
-            if let Some(check) = before_settled {
+            if let Some(check) = before_settled.take() {
                 check();
             }
             settled_drops
@@ -398,10 +411,12 @@ impl Radio for FakeRadio<'_> {
         }
         if self.script.step(Stream)
             && (self.in_flight || !self.script.interrupted.load(Ordering::SeqCst))
-            && let Some(deliver) = self.deliver.take()
+            && let Some(mut deliver) = self.deliver.take()
         {
             let running = deliver(self.powered);
-            if !running {
+            if running {
+                self.held = Some(deliver);
+            } else {
                 self.end.reason.get_or_insert(RxStopReason::Callback);
             }
             if let Some(action) = self.after_delivery {
@@ -409,6 +424,7 @@ impl Radio for FakeRadio<'_> {
             }
             return running;
         }
+        (self.deliver, self.held) = (None, None);
         false
     }
 
@@ -419,6 +435,7 @@ impl Radio for FakeRadio<'_> {
         if self.checked_ready {
             self.end.reason.get_or_insert(RxStopReason::Requested);
         }
+        (self.deliver, self.held) = (None, None);
         std::mem::take(&mut self.end)
     }
 }
@@ -744,6 +761,7 @@ fn unwinding_with_unconfirmed_power_requests_off() {
             radio: FakeRadio::new(&script),
             accepting: Arc::default(),
             bias_pending: true,
+            ended: Arc::default(),
         };
         std::panic::resume_unwind(Box::new("capture interrupted"));
     });

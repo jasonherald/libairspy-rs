@@ -13,7 +13,7 @@ use super::stall::{SlowClose, announced};
 use super::unstored::unstored_capture;
 use super::{
     FIXTURE_RATE_HZ, FakeRadio, SETTLED_IQ, Script, Step, WATCHDOG, capture_config, command,
-    interrupt, record, stop_with,
+    interrupt, record, stop_with, tick,
 };
 use crate::test_signals::{rerun, signal_bits, signal_set};
 use crate::{DO_EXIT, Destination, install_signal_handler, lock_shared};
@@ -98,6 +98,7 @@ fn wav_limit() -> i32 {
             assert!(!observer.steps().contains(&Off), "timed cleanup as capture");
             Duration::from_millis(ticks.fetch_add(250, Ordering::Relaxed))
         },
+        tick,
     )
 }
 
@@ -133,6 +134,7 @@ fn slow_file(stdout: bool, close: impl FnOnce() + Send + 'static) -> i32 {
         &shared,
         &&DO_EXIT,
         move || started.elapsed(),
+        tick,
     )
 }
 
