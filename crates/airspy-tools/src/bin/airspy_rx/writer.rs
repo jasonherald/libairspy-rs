@@ -16,7 +16,7 @@ use super::{Destination, WavParams, rewrite_wav_header};
 /// stall. `airspy_rx.c` has no limit, so a reader that stops draining
 /// holds it for good. A regular file or a block device is closed under
 /// [`wait_for_file`] instead.
-const OUTPUT_TIMEOUT: Duration = Duration::from_secs(1);
+pub(super) const OUTPUT_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// How often a regular file or a block device that is slow to close
 /// checks for a stop request.

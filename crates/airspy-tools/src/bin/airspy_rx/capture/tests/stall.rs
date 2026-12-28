@@ -10,6 +10,7 @@ use super::super::prepare_output;
 use super::{
     FIXTURE_RATE_HZ, FakeRadio, SETTLED_IQ, Script, Step, block, capture_config, finalize, record,
 };
+use crate::writer::OUTPUT_TIMEOUT;
 use crate::{
     DeferredFile, Destination, Durable, SampleType, finalize_output, lock_shared, on_transfer,
 };
@@ -256,6 +257,22 @@ fn a_wav_file_that_is_slow_to_close_still_succeeds() {
 #[test]
 fn a_regular_file_on_stdout_that_is_slow_to_close_still_succeeds() {
     close_after_the_notice(&["-n", "0"], Destination::storage);
+}
+
+/// The capture tests finalize their recordings through `finalize`,
+/// and most of those are real files. On a busy disk a sync takes longer
+/// than a stream may take to close, which fails no capture (#277).
+#[test]
+fn the_capture_tests_wait_for_a_slow_file_as_the_tool_does() {
+    let (closed, done) = mpsc::sync_channel(1);
+    let file = SlowClose::new(move || {
+        std::thread::sleep(OUTPUT_TIMEOUT + OUTPUT_TIMEOUT / 4);
+        let _ = closed.send(());
+    });
+    let config = capture_config(&["-n", "0"]);
+    let state = prepare_output(&config, Destination::file(file), FIXTURE_RATE_HZ).expect("setup");
+    assert!(finalize(&config, &Mutex::new(state), FIXTURE_RATE_HZ));
+    done.recv_timeout(WATCHDOG).expect("worker closed the file");
 }
 
 #[test]

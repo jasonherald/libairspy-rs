@@ -56,9 +56,13 @@ fn stop_with(signal: rustix::process::Signal) {
     }
 }
 
-/// Finalize the output of a capture that has no stop handler.
+/// Finalize the output as the tool does after a capture, with a stop
+/// flag that nobody sets. A regular file then gets as long to sync and
+/// close as its filesystem needs. Without the flag it gets the second
+/// that a stream gets, and a sync on a busy disk takes longer (#277).
 fn finalize(config: &crate::Config, shared: &Mutex<crate::RxShared>, rate: u32) -> bool {
-    crate::finalize_output(config, shared, rate, None)
+    let unasked = AtomicBool::new(false);
+    crate::finalize_output(config, shared, rate, Some(&unasked))
 }
 
 // At 32 bits per IQ pair, 2^59 pairs overflow a u64 bit counter (#110).
