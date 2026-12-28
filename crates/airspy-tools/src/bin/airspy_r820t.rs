@@ -29,6 +29,16 @@ fn register_help() -> String {
     )
 }
 
+/// What `-c` does here, for `--help`. `configure_registers` writes
+/// the radio, which the word "configuration" alone does not say.
+fn config_help() -> String {
+    format!(
+        "write the default tuner values to registers {min}–{max}",
+        min = R820T_SPEC.write_min,
+        max = R820T_SPEC.register_max
+    )
+}
+
 /// The C tool's `usage()` with distinct read and write ranges.
 fn usage(out: &mut impl Write) -> io::Result<()> {
     writeln!(out, "Usage:")?;
@@ -99,6 +109,7 @@ fn command() -> clap::Command {
     reg_command(
         "airspy_r820t",
         "Read and write the Airspy R820T tuner registers",
+        &config_help(),
         false,
     )
     .mut_arg("register", |arg| arg.help(register_help()))
@@ -220,6 +231,18 @@ mod tests {
             assert!(trace.text.starts_with(&format!("{diagnostic}\nUsage:")));
             assert!(trace.text.contains(ranges));
         }
+    }
+
+    #[test]
+    fn help_says_that_config_writes_the_tuner_registers() {
+        let help = command().render_help().to_string();
+        let config = "write the default tuner values to registers 5–31";
+        assert!(help.contains(config), "{help}");
+        // And that is what it does.
+        let trace = trace_command(&["t", "-c"], None);
+        let written: Vec<u8> = trace.writes.iter().map(|(register, _)| *register).collect();
+        assert_eq!(written, (5..=31).collect::<Vec<_>>());
+        assert_eq!(trace.reads, []);
     }
 
     fn dump_then_configure(failure: Option<u8>) -> Trace {

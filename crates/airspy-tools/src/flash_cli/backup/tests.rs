@@ -28,6 +28,40 @@ fn args(path: &Path, address: u32, length: usize, overwrite: bool) -> clap::ArgM
         .expect("parse read")
 }
 
+/// The write bits of a Unix mode, for the owner, the group and others.
+/// These belong to the fixtures. No C source defines them.
+#[cfg(unix)]
+const ANY_WRITE: u32 = 0o222;
+/// The owner's write bit. `set_readonly(false)` would set all three.
+#[cfg(unix)]
+const OWNER_WRITE: u32 = 0o200;
+
+/// Take away or give back the user's own right to write `path`.
+fn set_read_only(path: &Path, read_only: bool) {
+    let mut permissions = fs::metadata(path).expect("fixture").permissions();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = permissions.mode();
+        permissions.set_mode(if read_only {
+            mode & !ANY_WRITE
+        } else {
+            mode | OWNER_WRITE
+        });
+    }
+    #[cfg(not(unix))]
+    permissions.set_readonly(read_only);
+    fs::set_permissions(path, permissions).expect("change permissions");
+}
+
+/// Root writes any file and adds to any directory, whatever the mode.
+fn permissions_bind_this_user() -> bool {
+    #[cfg(unix)]
+    return !rustix::process::geteuid().is_root();
+    #[cfg(not(unix))]
+    true
+}
+
 fn check_only_file(path: &Path, bytes: &[u8]) {
     let directory = path.parent().expect("fixture parent");
     assert_eq!(fs::read_dir(directory).expect("list backups").count(), 1);
@@ -250,19 +284,127 @@ fn concurrent_creator_wins_even_if_overwrite_was_requested_for_an_unused_name() 
 }
 
 #[test]
-fn failed_staging_directory_does_not_publish_a_backup() {
+fn a_missing_directory_stops_the_backup_before_any_flash_read() {
     let dir = tempfile::tempdir().expect("backup directory");
-    let path = dir.path().join("missing").join("backup");
+    let missing = dir.path().join("missing");
+    let path = missing.join("backup");
+    let mut flash = FakeFlash::new();
+    for overwrite in [false, true] {
+        let result = read_from_args(
+            &args(&path, 0, 1, overwrite),
+            || Ok(flash.open()),
+            &mut Vec::new(),
+        );
+        let error = result.expect_err("nowhere to stage the backup").to_string();
+        let expected = format!(
+            "cannot use {}: cannot create a file in {}: ",
+            path.display(),
+            missing.display()
+        );
+        assert!(error.starts_with(&expected), "{error}");
+    }
+    assert_eq!(flash.releases, 0, "opened the radio");
+    assert_eq!(flash.reads, []);
+    assert_eq!(fs::read_dir(dir.path()).expect("list").count(), 0);
+}
+
+// Windows lets a user add a file to a directory marked read-only.
+#[cfg(unix)]
+#[test]
+fn a_directory_that_takes_no_file_stops_the_backup_before_any_flash_read() {
+    if !permissions_bind_this_user() {
+        return;
+    }
+    let dir = tempfile::tempdir().expect("backup directory");
+    let path = dir.path().join("backup");
+    let unused = dir.path().join("new");
+    fs::write(&path, ORIGINAL).expect("previous backup");
+    set_read_only(dir.path(), true);
+    let mut flash = FakeFlash::new();
+    let errors = [(&unused, false), (&path, true)].map(|(destination, overwrite)| {
+        read_from_args(
+            &args(destination, 0, 1, overwrite),
+            || Ok(flash.open()),
+            &mut Vec::new(),
+        )
+        .expect_err("nowhere to stage the backup")
+        .to_string()
+    });
+    // The fixture cannot be removed from a directory left like this.
+    set_read_only(dir.path(), false);
+    for error in errors {
+        assert!(error.contains(": cannot create a file in "), "{error}");
+    }
+    assert_eq!(flash.releases, 0, "opened the radio");
+    assert_eq!(flash.reads, []);
+    check_only_file(&path, ORIGINAL);
+}
+
+#[test]
+fn overwrite_refuses_a_read_only_backup_before_any_flash_read() {
+    if !permissions_bind_this_user() {
+        return;
+    }
+    let dir = tempfile::tempdir().expect("backup directory");
+    let path = dir.path().join("backup");
+    fs::write(&path, ORIGINAL).expect("previous backup");
+    set_read_only(&path, true);
     let mut flash = FakeFlash::new();
     let result = read_from_args(
-        &args(&path, 0, 1, false),
+        &args(&path, 0, 1, true),
         || Ok(flash.open()),
         &mut Vec::new(),
     );
-    let error = result.expect_err("cannot create staged file");
-    assert_eq!(flash.releases, 1);
-    assert!(error.to_string().contains("cannot save"), "{error}");
-    assert_eq!(fs::read_dir(dir.path()).expect("list").count(), 0);
+    let protected = fs::metadata(&path).expect("backup").permissions();
+    set_read_only(&path, false);
+    assert_eq!(
+        result.expect_err("protected backup").to_string(),
+        format!(
+            "cannot use {}: backup is read-only, choose a new name or make the file writable",
+            path.display()
+        )
+    );
+    assert!(protected.readonly(), "the refusal changed the permissions");
+    assert_eq!(flash.releases, 0, "opened the radio");
+    assert_eq!(flash.reads, []);
+    check_only_file(&path, ORIGINAL);
+
+    // Writable again, the same request replaces it.
+    read_from_args(
+        &args(&path, 0, 1, true),
+        || Ok(flash.open()),
+        &mut Vec::new(),
+    )
+    .expect("replacement");
+    check_only_file(&path, &[0x55]);
+}
+
+#[test]
+fn a_backup_that_turns_read_only_during_the_read_is_kept() {
+    if !permissions_bind_this_user() {
+        return;
+    }
+    let dir = tempfile::tempdir().expect("backup directory");
+    let path = dir.path().join("backup");
+    fs::write(&path, ORIGINAL).expect("previous backup");
+    let protect = path.clone();
+    let mut flash = FakeFlash::new();
+    flash.on_step = Box::new(move |_| set_read_only(&protect, true));
+    let result = read_from_args(
+        &args(&path, 0, IMAGE_LEN, true),
+        || Ok(flash.open()),
+        &mut Vec::new(),
+    );
+    set_read_only(&path, false);
+    assert_eq!(
+        result.expect_err("protected meanwhile").to_string(),
+        format!(
+            "cannot save {}: backup is read-only, choose a new name or make the file writable",
+            path.display()
+        )
+    );
+    assert_eq!(flash.reads, IMAGE_TRANSFERS);
+    check_only_file(&path, ORIGINAL);
 }
 
 struct FailedSave<'a> {

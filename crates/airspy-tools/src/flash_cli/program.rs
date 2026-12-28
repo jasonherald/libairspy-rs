@@ -25,8 +25,10 @@ impl Target {
             Self::Firmware => {
                 "Firmware may be incomplete. Keep the radio powered. Check the image and backup before retrying."
             }
+            // The calibration writer prints the record that it found
+            // before it calls `replace`. The tool makes no other copy.
             Self::Calibration => {
-                "Calibration may be incomplete. Check the record against your backup before retrying."
+                "Calibration may be incomplete. The previous record was printed before the erase. Read the record with -r before retrying."
             }
         }
     }

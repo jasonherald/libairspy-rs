@@ -87,7 +87,7 @@ fn control_args() -> Vec<clap::Arg> {
             .long("overwrite")
             .conflicts_with("write")
             .action(clap::ArgAction::SetTrue)
-            .help("Allow -r to replace a regular file after the complete backup has been saved"),
+            .help("Allow -r to replace a regular file that you may write, after the complete backup has been saved"),
         clap::Arg::new("help")
             .long("help")
             .action(clap::ArgAction::Help)

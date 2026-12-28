@@ -9,6 +9,60 @@ by crates.io publishes of `libairspy-rs`.
 
 ## [Unreleased]
 
+### Register tool messages
+
+- `airspy_si5351c` now says why it rejects a number. A register or a
+  value outside 0–255, or text that is not a number, gets a line such
+  as `error: -n "300" is not a register between 0 and 255` before the
+  usage text. The tool printed usage alone, so nothing said what was
+  wrong. The C tool has no message to copy. It shows usage alone for
+  text that is not a number, and for `-n 300` it reads register 44.
+  `airspy_r820t` keeps the C tool's range messages
+  ([#242](https://github.com/jasonherald/libairspy-rs/issues/242)).
+- `--help` of both register tools now says what `-c` does. The two
+  shared the text `the tool-specific configuration operation`. In
+  `airspy_r820t`, `-c` writes the default tuner values to registers
+  5–31. In `airspy_si5351c` it reads registers and prints the clock
+  configuration
+  ([#242](https://github.com/jasonherald/libairspy-rs/issues/242)).
+
+### Calibration writes
+
+- `airspy_calibrate -w` now reads the record that the sector holds and
+  prints it before the planned one, and only then erases. The tool
+  erased without a look at the old record, and after a failed write it
+  told the user to check a backup that it had never made. That advice
+  now points to the printed record and to `-r`. A sector without the
+  record's header is printed as its 12 bytes. If the record cannot be
+  read, the tool stops without erasing. The C tool does not read the
+  record either
+  ([#247](https://github.com/jasonherald/libairspy-rs/issues/247)).
+- `airspy_calibrate -w` now takes a correction from -1000000 to
+  1000000 ppb and refuses one outside that range before it opens the
+  radio. It took any 32-bit number, as the C tool does. The limit is
+  1000 ppm either way, ten times what the loosest quartz references
+  are specified at, so it turns away a typing error or a number in
+  another unit before the erase. `-r` still shows whatever the record
+  holds
+  ([#247](https://github.com/jasonherald/libairspy-rs/issues/247)).
+
+### Flash backup destinations
+
+- `airspy_spiflash -r` now checks that it can create a file in the
+  destination's directory before it opens the radio. A directory that
+  was missing or took no new file was noticed after the whole flash
+  had been read
+  ([#247](https://github.com/jasonherald/libairspy-rs/issues/247)).
+- `airspy_spiflash -r --overwrite` no longer replaces a file that the
+  user may not write. The backup is renamed over the old file, which a
+  directory permits whatever the file's own permissions say, so a
+  backup made read-only for safekeeping was replaced. The tool now
+  fails before it opens the radio and asks for another name or a
+  writable file. On Unix the system is asked whether the user may
+  write the file, so root can still replace any file. Elsewhere the
+  read-only attribute decides
+  ([#247](https://github.com/jasonherald/libairspy-rs/issues/247)).
+
 ## [0.4.7] - 2026-12-27
 
 This release lets a flash write wait for the erase before it, and

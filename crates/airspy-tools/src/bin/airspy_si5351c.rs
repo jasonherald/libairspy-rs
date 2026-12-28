@@ -124,10 +124,16 @@ fn dump_configuration(
     Ok(())
 }
 
+/// What `-c` does here, for `--help`. `dump_configuration` reads the
+/// multisynth registers and writes none.
+const CONFIG_HELP: &str =
+    "print the clock generator's configuration (reads registers, writes none)";
+
 fn command() -> clap::Command {
     reg_command(
         "airspy_si5351c",
         "Read and write the Airspy si5351c clock generator registers",
+        CONFIG_HELP,
         true,
     )
 }
@@ -224,6 +230,38 @@ mod tests {
                 ..trace.into_inner()
             },
         )
+    }
+
+    #[test]
+    fn a_rejected_register_number_is_named_before_usage_and_opens_nothing() {
+        let matches = command()
+            .try_get_matches_from(["t", "-n", "300", "-r"])
+            .expect("parse");
+        let mut output = Vec::new();
+        let code = run(
+            &matches,
+            |_| -> libairspy_rs::Result<()> { unreachable!("opened the radio") },
+            |(), _| unreachable!("read a register"),
+            |(), _, _| unreachable!("wrote a register"),
+            &mut output,
+        )
+        .expect("output");
+        assert_eq!(code, ExitCode::FAILURE);
+        let text = String::from_utf8(output).expect("text");
+        let expected = "error: -n \"300\" is not a register between 0 and 255\n\nUsage:\n";
+        assert!(text.starts_with(expected), "{text}");
+    }
+
+    #[test]
+    fn help_says_that_config_reads_and_prints() {
+        let help = command().render_help().to_string();
+        let config = "print the clock generator's configuration (reads registers, writes none)";
+        assert!(help.contains(config), "{help}");
+        // And that is what it does: 54 reads, and no write but the -w.
+        let (code, trace) = run_configuration(None);
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert_eq!(trace.configuration, expected_registers());
+        assert_eq!(trace.writes, [(5, 42)]);
     }
 
     #[test]

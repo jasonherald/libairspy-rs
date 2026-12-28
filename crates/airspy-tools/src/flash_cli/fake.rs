@@ -110,8 +110,12 @@ pub(super) enum Fault {
 
 #[derive(Clone, Copy)]
 pub(super) enum Step {
+    /// The first read of a flash that has not been erased: a backup,
+    /// or the look at a record before it is replaced.
+    Reading,
     Erased(Target),
     Programmed(u32),
+    /// The first read after the erase.
     Verifying,
 }
 
@@ -121,7 +125,10 @@ pub(super) struct FakeFlash {
     pub on_step: Box<dyn FnMut(Step)>,
     pub erases: usize,
     pub writes: Vec<(u32, usize)>,
+    /// Reads since the erase, or all of them where nothing was erased.
     pub reads: Vec<(u32, usize)>,
+    /// What was read before the erase.
+    pub reads_before_erase: Vec<(u32, usize)>,
     pub memory: Vec<u8>,
     pub fault: Option<Fault>,
     region: std::ops::Range<usize>,
@@ -156,6 +163,7 @@ impl FakeFlash {
             erases: 0,
             writes: Vec::new(),
             reads: Vec::new(),
+            reads_before_erase: Vec::new(),
             memory: vec![0x55; (CALIBRATION_SECTOR + 1) * SECTOR],
             fault: None,
             region: 0..0,
@@ -177,6 +185,7 @@ impl Flash for FakeHandle<'_> {
         assert!(self.rx_off, "erase without confirmed receiver OFF");
         self.flash.erases += 1;
         assert_eq!(self.flash.erases, 1, "unexpected erase retry");
+        self.flash.reads_before_erase = std::mem::take(&mut self.flash.reads);
         if self.flash.fault == Some(Fault::Erase) {
             return Err(Error::Other);
         }
@@ -215,7 +224,11 @@ impl Flash for FakeHandle<'_> {
         let start = address as usize;
         self.flash.reads.push((address, page.len()));
         if self.flash.reads.len() == 1 {
-            (self.flash.on_step)(Step::Verifying);
+            (self.flash.on_step)(if self.flash.erases == 0 {
+                Step::Reading
+            } else {
+                Step::Verifying
+            });
         }
         match self.flash.fault {
             Some(Fault::ShortRead(at)) if at == address => {

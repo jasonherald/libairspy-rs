@@ -1,5 +1,7 @@
-//! Flash backups are bounded to 1 MiB. Finish reading before creating
-//! a temporary file, then publish it without opening the destination.
+//! Flash backups are bounded to 1 MiB. Check that the destination can
+//! take the backup before reading. Finish reading before creating a
+//! temporary file that has a name, then publish it without opening
+//! the destination.
 
 use std::io::{self, Write};
 use std::path::Path;
@@ -34,6 +36,7 @@ fn read_from_args<T: Flash>(
         ),
     }))?;
     let mode = destination(path, matches.get_flag("overwrite"))
+        .and_then(|mode| check_directory(path).map(|()| mode))
         .map_err(|e| io::Error::other(format!("cannot use {}: {e}", path.display())))?;
     let device = open()
         .map_err(|e| io::Error::new(e.kind(), format!("cannot open Airspy for reading: {e}")))?;
@@ -75,6 +78,58 @@ enum Destination {
     Replace,
 }
 
+/// The directory that holds the destination, where the backup is staged.
+fn directory_of(path: &Path) -> &Path {
+    path.parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or(Path::new("."))
+}
+
+/// Find out before the flash read whether the backup can be staged. A
+/// directory that is missing or takes no new file used to be noticed
+/// after the whole read (#247).
+///
+/// The check creates a file as staging does, and so meets what staging
+/// would meet. The file has no name, so nothing is left behind if the
+/// tool is stopped during the read that follows.
+fn check_directory(path: &Path) -> io::Result<()> {
+    let directory = directory_of(path);
+    tempfile::tempfile_in(directory).map(drop).map_err(|e| {
+        let reason = format!("cannot create a file in {}: {e}", directory.display());
+        io::Error::new(e.kind(), reason)
+    })
+}
+
+/// Whether the user is denied writing to the file that `--overwrite`
+/// names. Publishing renames the staged file over it, which the
+/// directory permits whatever the file's own permissions say. So a
+/// file that its owner protected is refused here (#247).
+///
+/// Unix answers as `access(2)` does for the effective user. That
+/// counts group rights and ACLs, and lets root replace any file.
+#[cfg(unix)]
+fn read_only(path: &Path, _: &std::fs::Metadata) -> io::Result<bool> {
+    use rustix::fs::{Access, AtFlags, CWD, accessat};
+    use rustix::io::Errno;
+    #[cfg(not(target_os = "android"))]
+    let flags = AtFlags::EACCESS;
+    // Android's libc does not expose AT_EACCESS.
+    #[cfg(target_os = "android")]
+    let flags = AtFlags::empty();
+    match accessat(CWD, path, Access::WRITE_OK, flags) {
+        Ok(()) => Ok(false),
+        Err(Errno::ACCESS | Errno::ROFS) => Ok(true),
+        Err(other) => Err(other.into()),
+    }
+}
+
+/// Elsewhere the read-only attribute of the file decides.
+#[cfg(not(unix))]
+#[allow(clippy::unnecessary_wraps)]
+fn read_only(_: &Path, entry: &std::fs::Metadata) -> io::Result<bool> {
+    Ok(entry.permissions().readonly())
+}
+
 fn destination(path: &Path, overwrite: bool) -> io::Result<Destination> {
     if path.file_name().is_none() {
         return Err(io::Error::new(
@@ -89,7 +144,15 @@ fn destination(path: &Path, overwrite: bool) -> io::Result<Destination> {
             io::ErrorKind::InvalidInput,
             "backup destination must be a regular file",
         )),
-        Ok(_) if overwrite => Ok(Destination::Replace),
+        Ok(meta) if overwrite => {
+            if read_only(path, &meta)? {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "backup is read-only, choose a new name or make the file writable",
+                ));
+            }
+            Ok(Destination::Replace)
+        }
         Ok(_) => Err(io::Error::new(
             io::ErrorKind::AlreadyExists,
             "backup already exists, choose a new name or use --overwrite",
@@ -107,11 +170,7 @@ fn stage_and_publish(
     mode: Destination,
     fill: impl FnOnce(&mut NamedTempFile) -> io::Result<()>,
 ) -> io::Result<()> {
-    let directory = path
-        .parent()
-        .filter(|dir| !dir.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    let mut staged = NamedTempFile::new_in(directory)?;
+    let mut staged = NamedTempFile::new_in(directory_of(path))?;
     fill(&mut staged)?;
     staged.as_file().sync_all()?;
 
