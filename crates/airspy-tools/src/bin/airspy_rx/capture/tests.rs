@@ -1,6 +1,6 @@
 use std::io::{self, Write};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use airspy_tools::wav::WAV_HEADER_LEN;
@@ -57,12 +57,48 @@ fn stop_with(signal: rustix::process::Signal) {
 }
 
 /// Finalize the output as the tool does after a capture, with a stop
-/// flag that nobody sets. A regular file then gets as long to sync and
-/// close as its filesystem needs. Without the flag it gets the second
-/// that a stream gets, and a sync on a busy disk takes longer (#277).
+/// flag. A regular file then gets as long to sync and close as its
+/// filesystem needs. Without the flag it gets the second that a stream
+/// gets, and a sync on a busy disk takes longer (#277).
 fn finalize(config: &crate::Config, shared: &Mutex<crate::RxShared>, rate: u32) -> bool {
-    let unasked = AtomicBool::new(false);
-    crate::finalize_output(config, shared, rate, Some(&unasked))
+    finalize_within(FILE_WATCHDOG, config, shared, rate)
+}
+
+/// [`finalize`] with the limit of its watchdog. A worker that never
+/// finishes the file would hold the test for good. After `limit` the
+/// watchdog sets the stop flag, which ends the tool's wait as a second
+/// Ctrl-C does, and the test fails.
+///
+/// The tool clears the flag once, when it announces the wait. A single
+/// request from just before that would be lost, so the watchdog asks
+/// every [`ASK_AGAIN`] until finalization returns.
+fn finalize_within(
+    limit: Duration,
+    config: &crate::Config,
+    shared: &Mutex<crate::RxShared>,
+    rate: u32,
+) -> bool {
+    let stop = AtomicBool::new(false);
+    let (finished, watched) = mpsc::channel::<()>();
+    std::thread::scope(|scope| {
+        let stop = &stop;
+        let watchdog = scope.spawn(move || {
+            let waiting = |time| watched.recv_timeout(time) == Err(mpsc::RecvTimeoutError::Timeout);
+            let overdue = waiting(limit);
+            let mut asking = overdue;
+            while asking {
+                stop.store(true, Ordering::SeqCst);
+                asking = waiting(ASK_AGAIN);
+            }
+            overdue
+        });
+        let ok = crate::finalize_output(config, shared, rate, Some(stop));
+        // Moved in here, so a panic above releases the watchdog too.
+        drop(finished);
+        let overdue = watchdog.join().expect("watchdog");
+        assert!(!overdue, "the output worker never finished the file");
+        ok
+    })
 }
 
 // At 32 bits per IQ pair, 2^59 pairs overflow a u64 bit counter (#110).
@@ -190,6 +226,16 @@ const STARTING_IQ: [i16; 2] = [28, -29];
 
 /// Longest wait for the output worker before a test gives up.
 const WATCHDOG: Duration = Duration::from_secs(5);
+
+/// Longest wait for the output worker to sync and close a file. On a
+/// busy disk one sync took seconds, so this is far above [`WATCHDOG`].
+/// Only a worker that never finishes reaches it (#277).
+const FILE_WATCHDOG: Duration = Duration::from_secs(60);
+
+/// How often that watchdog repeats its stop request once it is overdue.
+/// Well under the tenth of a second between two looks of the tool at
+/// the stop flag.
+const ASK_AGAIN: Duration = Duration::from_millis(10);
 
 /// A live radio streams on while the output worker truncates or creates a
 /// file. This script is finite. Stretch its settling interval one frame at
