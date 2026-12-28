@@ -6,8 +6,8 @@
 use std::io;
 use std::process::ExitCode;
 
-use airspy_tools::{output, parse_u64};
-use clap::Parser;
+use airspy_tools::{output, parse_u64, refusal};
+use clap::{CommandFactory, Parser};
 use libairspy_rs::Device;
 
 #[path = "airspy_info/discovery.rs"]
@@ -27,8 +27,12 @@ struct Args {
 }
 
 fn main() -> ExitCode {
+    let args = match Args::try_parse() {
+        Ok(args) => args,
+        Err(error) => return refusal::answer(error, &mut Args::command()),
+    };
     output::finish(inventory::run(
-        Args::parse().serial_number,
+        args.serial_number,
         discovery::inventory_opener(Device::open_available, Device::open_serial),
         &mut io::stdout(),
         &mut io::stderr(),

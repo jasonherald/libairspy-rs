@@ -9,16 +9,17 @@ mod tests {
 
     #[test]
     fn unknown_option_fails_with_usage_before_any_read() {
-        for (binary, name) in [(GPIO, "airspy_gpio"), (GPIODIR, "airspy_gpiodir")] {
+        // The C tools run the -r first, print getopt's line for the
+        // unknown option and return 0. These refuse the whole command
+        // like any other that they refuse (#289).
+        for binary in [GPIO, GPIODIR] {
             let output = Command::new(binary)
                 .args(["-r", "--invalid-flag"])
                 .output()
                 .expect("run GPIO tool");
-            assert_eq!(output.status.code(), Some(2), "{output:?}");
-            assert_eq!(output.stdout, b"");
-            let error = String::from_utf8(output.stderr).expect("usage");
-            assert!(error.contains(&format!("Usage: {name} ")), "{error}");
-            assert!(error.contains("--invalid-flag"), "{error}");
+            // The answer comes first: a read would have printed its
+            // rows before it.
+            assert_refused(&output, "error: unexpected argument '--invalid-flag' found");
         }
     }
 
@@ -104,10 +105,14 @@ mod tests {
                     .args(["-s", "1", flag, "-r"])
                     .output()
                     .expect("run GPIO tool");
-                assert_eq!(output.status.code(), Some(2), "{flag} {output:?}");
-                assert_eq!(output.stdout, b"");
-                let error = String::from_utf8(output.stderr).expect("parser error");
-                assert!(error.contains("a value is required"), "{flag} {error}");
+                assert_eq!(output.status.code(), Some(1), "{flag} {output:?}");
+                assert_eq!(output.stderr, b"", "{flag} {output:?}");
+                let text = String::from_utf8_lossy(&output.stdout);
+                assert!(
+                    text.starts_with("error: a value is required for "),
+                    "{flag} {text}"
+                );
+                assert!(text.lines().any(|line| line == "Usage:"), "{flag} {text}");
             }
         }
     }

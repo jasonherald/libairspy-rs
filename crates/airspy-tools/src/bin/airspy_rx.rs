@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
+use airspy_tools::refusal;
 use airspy_tools::rx::{
     FD_BUFFER_SIZE, RateTracker, apply_byte_budget, extend_sample_bytes, frame_count,
 };
@@ -158,11 +159,15 @@ fn on_transfer(
 fn main() {
     // Keep Rust's ignored SIGPIPE. A closed pipe must reach bias cleanup.
     let args = Args::try_parse().unwrap_or_else(|error| {
-        if error.use_stderr() {
-            diagnostic(error.to_string().into_bytes());
-            std::process::exit(error.exit_code());
+        if !refusal::is_refusal(&error) {
+            // Help: on stdout, status 0.
+            error.exit()
         }
-        error.exit()
+        // As for an argument that this tool refuses itself in
+        // `run_cli`: the line, the usage and status 1.
+        diagnostic(refusal::message(error).into_bytes());
+        usage();
+        std::process::exit(1);
     });
     std::process::exit(run_cli(&args, |config| {
         run(

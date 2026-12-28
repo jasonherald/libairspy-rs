@@ -16,6 +16,26 @@ mod tests {
         ("airspy_spiflash", env!("CARGO_BIN_EXE_airspy_spiflash")),
     ];
 
+    /// Where each tool prints what it refuses, as its C original does
+    /// for its own messages: the GPIO and register tools on stdout,
+    /// the others on stderr.
+    const ON_STDOUT: [&str; 4] = [
+        "airspy_gpio",
+        "airspy_gpiodir",
+        "airspy_r820t",
+        "airspy_si5351c",
+    ];
+
+    /// The tools with a usage text of their own, ported from C. The
+    /// other three have the option parser's.
+    const OWN_USAGE: [&str; 5] = [
+        "airspy_gpio",
+        "airspy_gpiodir",
+        "airspy_r820t",
+        "airspy_rx",
+        "airspy_si5351c",
+    ];
+
     fn assert_usage(text: &str, name: &str) {
         // Clap can include the platform executable suffix from argv[0].
         let shown = text
@@ -38,19 +58,83 @@ mod tests {
         }
     }
 
+    /// A command line that the option parser refuses is a refused
+    /// command: the line that names the argument, then the tool's usage,
+    /// and status 1, all before any radio is opened (#289).
+    fn assert_refused(name: &str, binary: &str, args: &[&str], named: &[&str]) {
+        let output = Command::new(binary)
+            .args(args)
+            .output()
+            .expect("refused command");
+        assert_eq!(output.status.code(), Some(1), "{name} {args:?}: {output:?}");
+        let (answer, other) = if ON_STDOUT.contains(&name) {
+            (output.stdout, output.stderr)
+        } else {
+            (output.stderr, output.stdout)
+        };
+        assert!(other.is_empty(), "{name} {args:?}: {other:?}");
+        let answer = String::from_utf8(answer).expect("answer");
+        assert!(answer.starts_with("error: "), "{name} {args:?}: {answer}");
+        let first = answer.lines().next().expect("message");
+        for word in named {
+            assert!(first.contains(word), "{name} {args:?}: {answer}");
+        }
+        let own = answer.lines().position(|line| line == "Usage:");
+        let parsers = answer.lines().position(|line| line.starts_with("Usage: "));
+        if OWN_USAGE.contains(&name) {
+            assert!(
+                own.is_some_and(|line| line > 0),
+                "{name} {args:?}: {answer}"
+            );
+            assert_eq!(parsers, None, "{name} {args:?}: {answer}");
+        } else {
+            assert_eq!(own, None, "{name} {args:?}: {answer}");
+            assert_usage(&answer, name);
+        }
+    }
+
     #[test]
-    fn unknown_options_fail_on_stderr_for_every_tool() {
-        const INVALID: &str = "--invalid-option";
+    fn an_unknown_option_is_refused_with_usage_and_status_1_by_every_tool() {
         for (name, binary) in TOOLS {
-            let output = Command::new(binary)
-                .arg(INVALID)
-                .output()
-                .expect("bad option");
-            assert_eq!(output.status.code(), Some(2), "{name}: {output:?}");
-            assert!(output.stdout.is_empty(), "{name}: {output:?}");
-            let error = String::from_utf8(output.stderr).expect("argument error");
-            assert!(error.contains(INVALID), "{name}: {error}");
-            assert_usage(&error, name);
+            assert_refused(name, binary, &["--invalid-option"], &["--invalid-option"]);
+        }
+    }
+
+    #[test]
+    fn a_missing_value_is_refused_with_usage_and_status_1_by_every_tool() {
+        for (name, binary) in TOOLS {
+            assert_refused(
+                name,
+                binary,
+                &["-s"],
+                &["a value is required", "serial_number_64bits"],
+            );
+        }
+    }
+
+    #[test]
+    fn a_serial_that_is_no_number_is_refused_with_usage_and_status_1_by_every_tool() {
+        // The C GPIO tool ignores the failed parse and opens the first
+        // board. No tool here opens one.
+        for (name, binary) in TOOLS {
+            assert_refused(
+                name,
+                binary,
+                &["-s", "zzz"],
+                &["'zzz'", "serial_number_64bits"],
+            );
+        }
+    }
+
+    #[test]
+    fn a_repeated_option_is_refused_with_usage_and_status_1_by_every_tool() {
+        for (name, binary) in TOOLS {
+            assert_refused(
+                name,
+                binary,
+                &["-s", "1", "-s", "2"],
+                &["serial_number_64bits", "multiple times"],
+            );
         }
     }
 }
