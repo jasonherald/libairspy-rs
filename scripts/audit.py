@@ -6,12 +6,31 @@ import re
 import sys
 from pathlib import Path
 
+# The exit status that asks scripts/audit_scan.sh for another run: the scan
+# did not finish, so there is nothing to judge. It is EX_TEMPFAIL of
+# sysexits.h, and neither a clean lockfile (0) nor a finding (1).
+UNFINISHED = 75
+
+
+def finished(status, text):
+    """Return the report of a scan that finished, or None."""
+    # The exit status alone does not say. cargo-audit returns 0 without
+    # vulnerabilities and 1 with a report of them, but also 1 with no report
+    # if it cannot fetch the advisory database. timeout(1) ends a stalled
+    # scan with 124, or 137 after a kill, whatever it has written by then.
+    if status not in (0, 1):
+        return None
+    try:
+        return json.loads(text)
+    except ValueError:
+        return None
+
 
 def audit(status, stream):
-    # cargo-audit 0.23 returns 1 with a report for vulnerabilities, 2 on error.
-    if status not in (0, 1):
-        raise ValueError(f"cargo-audit failed with exit status {status}")
-    report = json.load(stream)
+    report = finished(status, stream.read())
+    if report is None:
+        print(f"cargo-audit ended with exit status {status} and no report")
+        sys.exit(UNFINISHED)
     vulnerabilities = report["vulnerabilities"]
     findings = vulnerabilities["list"]
     warnings = report["warnings"]
