@@ -60,8 +60,9 @@ mod tests {
 
     /// A command line that the option parser refuses is a refused
     /// command: the line that names the argument, then the tool's usage,
-    /// and status 1, all before any radio is opened (#289).
-    fn assert_refused(name: &str, binary: &str, args: &[&str], named: &[&str]) {
+    /// and status 1, all before any radio is opened (#289). Returns the
+    /// answer.
+    fn assert_refused(name: &str, binary: &str, args: &[&str], named: &[&str]) -> String {
         let output = Command::new(binary)
             .args(args)
             .output()
@@ -91,6 +92,7 @@ mod tests {
             assert_eq!(own, None, "{name} {args:?}: {answer}");
             assert_usage(&answer, name);
         }
+        answer
     }
 
     #[test]
@@ -114,8 +116,8 @@ mod tests {
 
     #[test]
     fn a_serial_that_is_no_number_is_refused_with_usage_and_status_1_by_every_tool() {
-        // The C GPIO tool ignores the failed parse and opens the first
-        // board. No tool here opens one.
+        // The C GPIO and register tools ignore the failed parse and
+        // open the first board. No tool here opens one.
         for (name, binary) in TOOLS {
             assert_refused(
                 name,
@@ -135,6 +137,50 @@ mod tests {
                 &["-s", "1", "-s", "2"],
                 &["serial_number_64bits", "multiple times"],
             );
+        }
+    }
+
+    #[test]
+    fn the_rules_between_flash_and_calibration_options_are_refused_the_same_way() {
+        // The parser holds three rules of these two tools: one of -r
+        // and -w, not both, and --force with -w. Serial 1 is no radio's
+        // and the files are in no directory, so a tool that went on
+        // would find no radio to write to and no place for a file.
+        const FILE: &str = "no-such-directory/image.bin";
+        const MISSING: &str = "required arguments were not provided";
+        const BOTH: &str = "cannot be used with";
+        let cases: [(&str, &[&str], &str, &str); 6] = [
+            ("airspy_spiflash", &[], MISSING, "--read <filename>"),
+            (
+                "airspy_spiflash",
+                &["-r", FILE, "-w", FILE],
+                BOTH,
+                "--write <filename>",
+            ),
+            ("airspy_spiflash", &["-w", FILE], MISSING, "--force"),
+            (
+                "airspy_calibrate",
+                &[],
+                MISSING,
+                "<-r|-w <calibration in ppb>>",
+            ),
+            (
+                "airspy_calibrate",
+                &["-r", "-w", "0"],
+                BOTH,
+                "-w <calibration in ppb>",
+            ),
+            ("airspy_calibrate", &["-w", "0"], MISSING, "--force"),
+        ];
+        for (name, rest, line, named) in cases {
+            let (_, binary) = TOOLS
+                .into_iter()
+                .find(|(tool, _)| *tool == name)
+                .expect("tool");
+            let args = [&["-s", "1"], rest].concat();
+            let answer = assert_refused(name, binary, &args, &[line]);
+            let message = answer.split("Usage: ").next().expect("message");
+            assert!(message.contains(named), "{name} {args:?}: {answer}");
         }
     }
 }
