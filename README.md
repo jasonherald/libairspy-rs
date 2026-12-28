@@ -65,17 +65,25 @@ the blocking, callback, Tokio and smol examples for this checkout.
 
 ```toml
 [dependencies]
-libairspy-rs = "0.4.6"
+libairspy-rs = "0.4.7"
 ```
 
 For an existing compatible 0.4.x requirement, run
-`cargo update -p libairspy-rs --precise 0.4.6` to update the lockfile.
+`cargo update -p libairspy-rs --precise 0.4.7` to update the lockfile.
 
-**Upgrading to 0.4.6** — Existing code compiles unchanged. If you match
-on the error of `Device::open_verified`, add arms for the new
+**Upgrading to 0.4.7** — Existing code compiles unchanged. A
+[flash request](crates/libairspy/README.md#spi-flash) now waits up to
+five seconds for an answer, where it waited 500 ms, so a write has
+time to wait for the erase before it. Check the
+[0.4.7 release notes](CHANGELOG.md#047---2026-12-27) if your scripts
+read the exit status of `airspy_rx`, redirect `-r -` into a file or
+record straight to a block device.
+
+**Upgrading from 0.4.5** — 0.4.6 added API and removed none. If you
+match on the error of `Device::open_verified`, add arms for the new
 `SelectionError` variants: its failures no longer arrive as
 `SelectionError::Device` or `SelectionError::Unidentified`. New for
-applications are
+applications since then are
 [error kinds and plain messages](crates/libairspy/README.md#showing-errors-to-a-user),
 the [tuning range and gain limits](crates/libairspy/README.md#tuning-and-gain-limits)
 as constants and a

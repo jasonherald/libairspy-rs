@@ -19,20 +19,27 @@ for USB access.
 
 ```toml
 [dependencies]
-libairspy-rs = "0.4.6"
+libairspy-rs = "0.4.7"
 ```
 
 For an existing compatible 0.4.x requirement, run
-`cargo update -p libairspy-rs --precise 0.4.6` to update the lockfile.
+`cargo update -p libairspy-rs --precise 0.4.7` to update the lockfile.
 
 ### Updating from an earlier 0.4.x release
 
-0.4.6 adds API and removes none, so existing code compiles unchanged.
-One behaviour changes: `Device::open_verified` reports its failures
-through [new `SelectionError` variants](#when-a-verified-open-fails)
-that name the stage and the radio. A `match` arm for
-`SelectionError::Device` or `SelectionError::Unidentified` no longer
-receives them. Also new are
+0.4.7 leaves the API as it is, so existing code compiles unchanged.
+One behaviour changes: a [flash request](#spi-flash) waits up to five
+seconds for an answer, where it waited 500 ms. The firmware answers
+the request that follows an erase only when the erase has finished,
+so a write could time out behind it. A radio that stops answering
+during a flash request is now reported after five seconds.
+
+0.4.6 added API and removed none. One behaviour changed:
+`Device::open_verified` reports its failures through
+[new `SelectionError` variants](#when-a-verified-open-fails) that name
+the stage and the radio. A `match` arm for `SelectionError::Device` or
+`SelectionError::Unidentified` no longer receives them. Also new in
+0.4.6 are
 [`Error::kind()` and `Error::message()`](#showing-errors-to-a-user),
 the [tuning range and gain limits](#tuning-and-gain-limits) as constants
 and a [simulated radio](#testing-without-a-radio) for your tests.
@@ -439,7 +446,7 @@ for the tests of code that uses a `Device`. Enable it for your tests only:
 
 ```toml
 [dev-dependencies]
-libairspy-rs = { version = "0.4.6", features = ["test-util"] }
+libairspy-rs = { version = "0.4.7", features = ["test-util"] }
 ```
 
 `SimulatedRadio::open()` returns a real `Device`. Your code runs against
@@ -537,7 +544,7 @@ flash request when the erase has finished, which can take up to two
 seconds. The driver therefore allows each flash request five seconds.
 A request that gets no answer returns `Error::Transfer`, and its
 `kind()` is `ErrorKind::TimedOut`.
-See [range validation and a chunked read example](https://docs.rs/libairspy-rs/0.4.6/libairspy_rs/spiflash/index.html).
+See [range validation and a chunked read example](https://docs.rs/libairspy-rs/0.4.7/libairspy_rs/spiflash/index.html).
 
 ## Differences from the C API
 
