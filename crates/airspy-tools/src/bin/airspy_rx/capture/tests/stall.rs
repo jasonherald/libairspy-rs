@@ -1,6 +1,7 @@
 //! Exercise a blocked write with an independent observer of the callback.
 
 use std::io::{self, Write};
+use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::{Arc, Mutex};
@@ -8,8 +9,10 @@ use std::time::{Duration, Instant};
 
 use super::super::prepare_output;
 use super::{
-    FIXTURE_RATE_HZ, FakeRadio, SETTLED_IQ, Script, Step, block, capture_config, finalize, record,
+    FIXTURE_RATE_HZ, FakeRadio, SETTLED_IQ, Script, Step, block, capture_config, finalize,
+    finalize_within, record,
 };
+use crate::writer::OUTPUT_TIMEOUT;
 use crate::{
     DeferredFile, Destination, Durable, SampleType, finalize_output, lock_shared, on_transfer,
 };
@@ -19,6 +22,11 @@ use crate::{
 mod pipes;
 
 const WATCHDOG: Duration = Duration::from_secs(5);
+
+/// How far past the limit of a stream the slow files of these tests
+/// go. The tool has given a stream up by then, with time to spare for
+/// a thread that wakes up late.
+const PAST_THE_LIMIT: Duration = Duration::from_millis(250);
 
 struct Paused {
     entered: SyncSender<Vec<u8>>,
@@ -256,6 +264,47 @@ fn a_wav_file_that_is_slow_to_close_still_succeeds() {
 #[test]
 fn a_regular_file_on_stdout_that_is_slow_to_close_still_succeeds() {
     close_after_the_notice(&["-n", "0"], Destination::storage);
+}
+
+/// The capture tests finalize their recordings through `finalize`,
+/// and most of those are real files. On a busy disk a sync takes longer
+/// than a stream may take to close, which fails no capture (#277).
+#[test]
+fn the_capture_tests_wait_for_a_slow_file_as_the_tool_does() {
+    let (closed, done) = mpsc::sync_channel(1);
+    let file = SlowClose::new(move || {
+        std::thread::sleep(OUTPUT_TIMEOUT + PAST_THE_LIMIT);
+        let _ = closed.send(());
+    });
+    let config = capture_config(&["-n", "0"]);
+    let state = prepare_output(&config, Destination::file(file), FIXTURE_RATE_HZ).expect("setup");
+    assert!(finalize(&config, &Mutex::new(state), FIXTURE_RATE_HZ));
+    done.recv_timeout(WATCHDOG).expect("worker closed the file");
+}
+
+/// Nobody else sets the stop flag of those tests, so a worker that
+/// never finishes a file would hold them for good. They fail instead.
+#[test]
+fn a_file_that_never_closes_fails_a_capture_test_instead_of_holding_it() {
+    let (close, resume, done) = blocked_close();
+    let file = Destination::file(SlowClose::new(close));
+    let config = capture_config(&["-n", "0"]);
+    let state = Mutex::new(prepare_output(&config, file, FIXTURE_RATE_HZ).expect("setup"));
+    // Overdue at once. The watchdog then asks a second before the tool
+    // announces the wait and clears the stop flag, where a single
+    // request would be lost.
+    let limit = Duration::ZERO;
+    let held = std::panic::catch_unwind(AssertUnwindSafe(|| {
+        finalize_within(limit, &config, &state, FIXTURE_RATE_HZ)
+    }));
+    let failure = held.expect_err("the test went on");
+    assert_eq!(
+        failure.downcast_ref::<&str>(),
+        Some(&"the output worker never finished the file")
+    );
+    // The close is still blocked, so the test was not held until it ended.
+    resume.send(()).expect("release pending close");
+    done.recv_timeout(WATCHDOG).expect("worker closed the file");
 }
 
 #[test]
