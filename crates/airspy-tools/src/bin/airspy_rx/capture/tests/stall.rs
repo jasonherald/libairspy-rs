@@ -407,8 +407,17 @@ impl DeferredFile for SlowStart {
     }
 }
 
-#[test]
-fn a_slow_file_start_costs_the_recording_no_samples() {
+/// What a test holds of a file that is slow to start.
+pub(super) struct SlowFile {
+    pub(super) file: Destination,
+    /// Receives once the worker has begun to start the file.
+    pub(super) starting: Receiver<()>,
+    /// Send to let the start finish.
+    pub(super) release: SyncSender<()>,
+    pub(super) recorded: Arc<Mutex<Vec<u8>>>,
+}
+
+pub(super) fn slow_file() -> SlowFile {
     let (entered, starting) = mpsc::sync_channel(1);
     let (release, resume) = mpsc::sync_channel(1);
     let recorded = Arc::new(Mutex::new(Vec::new()));
@@ -418,6 +427,22 @@ fn a_slow_file_start_costs_the_recording_no_samples() {
         recorded: Arc::clone(&recorded),
         started: false,
     });
+    SlowFile {
+        file,
+        starting,
+        release,
+        recorded,
+    }
+}
+
+#[test]
+fn a_slow_file_start_costs_the_recording_no_samples() {
+    let SlowFile {
+        file,
+        starting,
+        release,
+        recorded,
+    } = slow_file();
     let config = capture_config(&["-n", "1"]);
     let mut state = prepare_output(&config, file, FIXTURE_RATE_HZ).expect("setup");
     // Each one-frame block then spans the whole settling interval.
@@ -460,16 +485,13 @@ fn a_slow_file_start_costs_the_recording_no_samples() {
 
 #[test]
 fn a_stop_request_during_a_slow_file_start_ends_with_an_empty_recording() {
-    let (entered, starting) = mpsc::sync_channel(1);
-    let (release, resume) = mpsc::sync_channel(1);
+    let SlowFile {
+        file,
+        starting,
+        release,
+        recorded,
+    } = slow_file();
     let (told, waited) = mpsc::sync_channel(1);
-    let recorded = Arc::new(Mutex::new(Vec::new()));
-    let file = Destination::file(SlowStart {
-        entered,
-        resume,
-        recorded: Arc::clone(&recorded),
-        started: false,
-    });
     let script = Script::default();
     let stop = Arc::clone(&script.interrupted);
     let mut radio = FakeRadio::new(&script);

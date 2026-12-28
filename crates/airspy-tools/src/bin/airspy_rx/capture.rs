@@ -4,6 +4,7 @@
 use std::ops::Deref;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::thread::Thread;
 use std::time::{Duration, Instant};
 
 use airspy_tools::rx_diagnostic;
@@ -31,6 +32,8 @@ const SETTLING_INTERVALS_PER_SECOND: u32 = 100;
 const BIAS_DRAIN_BLOCKS: usize = MAX_RX_BACKLOG_BLOCKS + 1;
 
 pub(super) trait Radio {
+    /// A radio drops `callback` once it will not call it again, as
+    /// `Device::start_rx` does. [`DeliveryEnd`] depends on that.
     fn start(
         &mut self,
         callback: impl FnMut(Transfer<'_>) -> bool + Send + 'static,
@@ -86,10 +89,41 @@ pub(super) trait StopFlag: Deref<Target = AtomicBool> + Clone + Send + 'static {
 
 impl<T: Deref<Target = AtomicBool> + Clone + Send + 'static> StopFlag for T {}
 
+/// Tells the capture's owner that the callback has run for the last
+/// time. The callback says so when it returns `false`. Dropping says so
+/// too: the driver lets go of the callback when its consumer thread
+/// ends, whatever ended RX.
+///
+/// Unlike `airspy_rx.c`, whose main loop looks at the stream once a
+/// second and learns nothing in between. There a capture that has
+/// reached its sample count goes on for the rest of that second: the
+/// tool exits later and `Total time` counts the wait. This tool would
+/// also keep bias power on for it (#240).
+struct DeliveryEnd {
+    ended: Arc<AtomicBool>,
+    owner: Thread,
+}
+
+impl DeliveryEnd {
+    fn signal(&self) {
+        // The flag first: the woken owner reads it.
+        self.ended.store(true, Ordering::SeqCst);
+        self.owner.unpark();
+    }
+}
+
+impl Drop for DeliveryEnd {
+    fn drop(&mut self) {
+        self.signal();
+    }
+}
+
 struct Session<R: Radio> {
     radio: R,
     accepting: Arc<AtomicBool>,
     bias_pending: bool,
+    /// Set by [`DeliveryEnd`].
+    ended: Arc<AtomicBool>,
 }
 
 enum SetupError {
@@ -114,32 +148,7 @@ impl<R: Radio> Session<R> {
         if interrupted.load(Ordering::SeqCst) {
             return Ok(());
         }
-
-        let (sample_type, packing) = (config.stream_sample_type(), config.packing);
-        let accepting = Arc::clone(&self.accepting);
-        let stopping = interrupted.clone();
-        let mut backlog = if config.biast { BIAS_DRAIN_BLOCKS } else { 0 };
-        let mut started = false;
-        self.radio
-            .start(move |transfer| {
-                if !accepting.load(Ordering::Acquire) {
-                    return true;
-                }
-                // Even the last sample acquired before bias ON must clear
-                // the pipeline before any frames count toward settling.
-                if backlog > 0 {
-                    backlog -= 1;
-                    return true;
-                }
-                // After a stop request the owner closes the gate only
-                // once it wakes. A block in flight until then must not
-                // start the output.
-                if !started && stopping.load(Ordering::SeqCst) {
-                    return true;
-                }
-                started = true;
-                on_transfer(&shared, elapsed(), sample_type, packing, &transfer)
-            })
+        self.start_rx(config, shared, elapsed, interrupted)
             .map_err(|err| SetupError::Command("airspy_start_rx()", err))?;
 
         if interrupted.load(Ordering::SeqCst) {
@@ -161,27 +170,80 @@ impl<R: Radio> Session<R> {
         Ok(())
     }
 
-    fn stream_loop(&mut self, shared: &Mutex<RxShared>, interrupted: &AtomicBool, unit: &str) {
-        while !interrupted.load(Ordering::SeqCst) && self.radio.streaming() {
+    /// Start RX with the capture's callback. It passes blocks on once
+    /// the session accepts them, and tells the owner when it has run for
+    /// the last time. The owner is the thread that calls this, which
+    /// also runs `stream_loop`.
+    fn start_rx(
+        &mut self,
+        config: &Config,
+        shared: Arc<Mutex<RxShared>>,
+        elapsed: impl Fn() -> Duration + Send + 'static,
+        interrupted: &impl StopFlag,
+    ) -> Result<(), Error> {
+        let (sample_type, packing) = (config.stream_sample_type(), config.packing);
+        let end = DeliveryEnd {
+            ended: Arc::clone(&self.ended),
+            owner: std::thread::current(),
+        };
+        let accepting = Arc::clone(&self.accepting);
+        let stopping = interrupted.clone();
+        let mut backlog = if config.biast { BIAS_DRAIN_BLOCKS } else { 0 };
+        let mut started = false;
+        self.radio.start(move |transfer| {
+            if !accepting.load(Ordering::Acquire) {
+                return true;
+            }
+            // Even the last sample acquired before bias ON must clear
+            // the pipeline before any frames count toward settling.
+            if backlog > 0 {
+                backlog -= 1;
+                return true;
+            }
+            // After a stop request the owner closes the gate only
+            // once it wakes. A block in flight until then must not
+            // start the output.
+            if !started && stopping.load(Ordering::SeqCst) {
+                return true;
+            }
+            started = true;
+            let more = on_transfer(&shared, elapsed(), sample_type, packing, &transfer);
+            if !more {
+                end.signal();
+            }
+            more
+        })
+    }
+
+    fn stream_loop(
+        &mut self,
+        shared: &Mutex<RxShared>,
+        interrupted: &AtomicBool,
+        unit: &str,
+        mut pause: impl FnMut(),
+    ) {
+        while !self.over(interrupted) && self.radio.streaming() {
             // Never print while we may own power.
             if !self.bias_pending
-                && let Ok(state) = shared.try_lock()
+                && let Some(line) = progress(shared, unit)
             {
-                let rate = state.tracker.average_rate * RATE_TO_MSPS;
-                let dropped = state.dropped_frames;
-                drop(state);
-                if dropped == 0 {
-                    rx_diagnostic!("Streaming at {rate:>5.3} MSPS");
-                } else {
-                    rx_diagnostic!("Streaming at {rate:>5.3} MSPS, dropped {dropped} {unit}");
-                }
+                rx_diagnostic!("{line}");
             }
-            // The signal handler can wake the owner between rate updates.
-            // The flag is authoritative even if a wake was consumed by I/O.
-            if !interrupted.load(Ordering::SeqCst) {
-                std::thread::park_timeout(LOOP_SLEEP);
+            // The signal handler and the end of delivery wake the owner
+            // before the second is over. Their flags are authoritative
+            // even if a wake was consumed by I/O.
+            if !self.over(interrupted) {
+                pause();
             }
         }
+    }
+
+    /// Whether the owner has been told that the capture is over: by a
+    /// stop request, or by the end of delivery. The driver can report a
+    /// stream for a moment after its last callback, so the callback's
+    /// own word counts beside `streaming`.
+    fn over(&self, interrupted: &AtomicBool) -> bool {
+        interrupted.load(Ordering::SeqCst) || self.ended.load(Ordering::SeqCst)
     }
 
     fn shutdown(mut self) -> (Option<RxStopReason>, bool) {
@@ -220,6 +282,31 @@ impl<R: Radio> Drop for Session<R> {
             rx_diagnostic!("Bias power may still be enabled: {err}");
         }
     }
+}
+
+/// The progress line of this look at the stream, if the callback is not
+/// at work on the shared state. The lock is released before the line is
+/// printed.
+fn progress(shared: &Mutex<RxShared>, unit: &str) -> Option<String> {
+    let state = shared.try_lock().ok()?;
+    progress_line(&state, unit)
+}
+
+/// `Streaming at %5s MSPS` in the C main loop, with the driver's loss
+/// total once there is one.
+///
+/// Unlike `airspy_rx.c`, there is no line until a rate has been
+/// measured. C starts `average_rate` at the nominal rate and prints it
+/// from the first second on, so its first line can show a number that
+/// nothing measured. This port also printed that number before the
+/// first sample, and for as long as a file took to be truncated or
+/// created (#240).
+fn progress_line(state: &RxShared, unit: &str) -> Option<String> {
+    let rate = state.tracker.measured_rate()? * RATE_TO_MSPS;
+    Some(match state.dropped_frames {
+        0 => format!("Streaming at {rate:>5.3} MSPS"),
+        dropped => format!("Streaming at {rate:>5.3} MSPS, dropped {dropped} {unit}"),
+    })
 }
 
 #[allow(clippy::cast_precision_loss)]
@@ -292,9 +379,16 @@ pub(super) fn record(
         return 1;
     };
     let started = Instant::now();
-    record_prepared(radio, config, rate, &shared, interrupted, move || {
-        started.elapsed()
-    })
+    record_prepared(
+        radio,
+        config,
+        rate,
+        &shared,
+        interrupted,
+        move || started.elapsed(),
+        // `sleep(1)` in the C main loop, which a wake cuts short.
+        || std::thread::park_timeout(LOOP_SLEEP),
+    )
 }
 
 fn record_prepared(
@@ -304,11 +398,13 @@ fn record_prepared(
     shared: &Arc<Mutex<RxShared>>,
     interrupted: &impl StopFlag,
     elapsed: impl Fn() -> Duration + Clone + Send + 'static,
+    pause: impl FnMut(),
 ) -> i32 {
     let mut session = Session {
         radio,
         accepting: Arc::default(),
         bias_pending: false,
+        ended: Arc::default(),
     };
     let setup = if interrupted.load(Ordering::SeqCst) {
         Ok(())
@@ -316,7 +412,7 @@ fn record_prepared(
         session.start(config, Arc::clone(shared), elapsed.clone(), interrupted)
     };
     if setup.is_ok() && !interrupted.load(Ordering::SeqCst) {
-        session.stream_loop(shared, interrupted, frame_unit(config));
+        session.stream_loop(shared, interrupted, frame_unit(config), pause);
     }
 
     // Freeze both the signal and elapsed time before shutdown. A late

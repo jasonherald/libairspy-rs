@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use super::super::{prepare_output, record_prepared, setup_capture};
 use super::Step::{Handler, Off, On, Ready, Start, Stop, Stream, Tune, Worker};
 use super::{
-    FIXTURE_RATE_HZ, FakeRadio, SETTLED_IQ, Script, block, capture_config, finalize, record,
+    FIXTURE_RATE_HZ, FakeRadio, SETTLED_IQ, Script, block, capture_config, finalize, record, tick,
 };
 use crate::{SampleType, on_transfer};
 
@@ -45,6 +45,7 @@ fn capture_checked(
         &shared,
         &script.interrupted,
         move || started.elapsed(),
+        tick,
     )
 }
 

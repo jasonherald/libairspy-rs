@@ -154,6 +154,13 @@ impl RateTracker {
         }
     }
 
+    /// `average_rate`, once a window has measured a rate. Until then
+    /// the field holds only the nominal rate that it started from.
+    #[must_use]
+    pub fn measured_rate(&self) -> Option<f32> {
+        (self.rate_samples > 0).then_some(self.average_rate)
+    }
+
     /// One delivered buffer of `samples` samples at time `now`
     /// (seconds; any epoch — only differences are used).
     #[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
@@ -397,6 +404,24 @@ mod tests {
         assert_eq!(tracker.rate_samples, 1);
         assert!((tracker.average_rate - 10_000.0).abs() < 1.0);
         assert!((tracker.global_average_rate - 10_000.0).abs() < 1.0);
+    }
+
+    #[test]
+    fn a_rate_is_measured_once_a_window_is_complete() {
+        // The tracker starts from the nominal rate, which nothing has
+        // measured (#240).
+        let mut tracker = RateTracker::new(6_000_000.0);
+        assert_eq!(tracker.measured_rate(), None);
+        tracker.on_block(1000, 0.0);
+        for i in 1..=49 {
+            tracker.on_block(1000, f64::from(i) * 0.02);
+        }
+        assert_eq!(tracker.measured_rate(), None);
+        tracker.on_block(1000, 1.0);
+        // 50_000 per second over the window: 6_000_000 moves a fifth of
+        // the way there.
+        let rate = tracker.measured_rate().expect("one window");
+        assert!((rate - 4_810_000.0).abs() < 1.0, "{rate}");
     }
 
     #[test]

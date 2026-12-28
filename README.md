@@ -286,6 +286,34 @@ succeeds. The driver’s first recorded stop reason takes precedence
 when a disconnect, the last block and a signal coincide. Only a
 successful capture ends with `done`.
 
+### Progress lines and the end of a capture
+
+While it records, `airspy_rx` prints `Streaming at … MSPS` on stderr
+once a second, as the C tool does. It differs from the C tool in two
+ways.
+
+The line appears only once a rate has been measured. Both tools
+average the rate over 50 blocks at a time, which is a third of a
+second of samples at 10 MSPS and 1.3 seconds at 2.5 MSPS. The C tool
+starts that average at the nominal rate and prints it from the first
+second on, so its first line can show a number that nothing measured.
+Through 0.4.7 the Rust tool also printed it before the first sample,
+and for as long as a file took to be truncated or created. The first
+line now comes a second or two into the recording, and a shorter
+capture prints none. The `Average speed` line of the summary is
+unchanged
+([#240](https://github.com/jasonherald/libairspy-rs/issues/240)).
+
+A capture that ends by itself finishes at once. The tool is woken when
+it reaches the `-n` count or the WAV size limit, when a write fails
+and when the stream fails, for example because the radio is unplugged.
+The C tool looks at the stream once a second and learns nothing in
+between, and so did the Rust tool through 0.4.7. Such a capture ran up
+to a second longer and counted that wait in `Total time`. With `-b 1`
+the Rust tool also left bias power on for it. `Total time` now ends
+with the capture
+([#240](https://github.com/jasonherald/libairspy-rs/issues/240)).
+
 ### Signals that stop a capture
 
 On Unix, Ctrl-C (SIGINT), `kill` (SIGTERM) and a terminal hangup
