@@ -2,9 +2,10 @@
 //!
 //! The C enum's two success values (`AIRSPY_SUCCESS`, `AIRSPY_TRUE`)
 //! have no counterpart here — success is `Ok` in Rust. Every error
-//! variant keeps its C integer code ([`Error::code`]) and its
-//! `airspy_error_name()` string ([`Error::name`]) so tool output stays
-//! diffable against the C tools.
+//! variant keeps its C integer code ([`Error::code`]) and the name of
+//! its C constant ([`Error::name`]) so tool output stays diffable
+//! against the C tools. `airspy_error_name()` returns the same names,
+//! except for one constant that its switch leaves out.
 //!
 //! `Display` prints both in front of the description, as in
 //! `AIRSPY_ERROR_NOT_FOUND (-5): device not found`. An application that
@@ -21,6 +22,28 @@ pub type Result<T> = core::result::Result<T, Error>;
 /// Errors reported by the driver, mirroring `enum airspy_error`.
 ///
 /// `Display` prints the C constant, the C code and [`Error::message`].
+///
+/// # The error chain
+///
+/// [`Error::Usb`] and [`Error::Transfer`] print the `nusb` error as
+/// their message. So `source()` does not return that error: a report
+/// that walks the error chain, such as anyhow's `{:#}`, would print it
+/// twice. No variant has a source. Match the variant to reach the
+/// `nusb` error itself:
+///
+/// ```
+/// use std::error::Error as _;
+///
+/// use libairspy_rs::{Error, TransferError};
+///
+/// let error = Error::from(TransferError::Stall);
+/// assert_eq!(
+///     error.to_string(),
+///     "AIRSPY_ERROR_LIBUSB (-1000): endpoint stalled"
+/// );
+/// assert!(error.source().is_none());
+/// assert!(matches!(error, Error::Transfer(TransferError::Stall)));
+/// ```
 #[derive(Debug, Clone, thiserror::Error)]
 #[non_exhaustive]
 pub enum Error {
@@ -37,17 +60,25 @@ pub enum Error {
     /// `AIRSPY_ERROR_BUSY` (-6)
     Busy,
     /// `AIRSPY_ERROR_NO_MEM` (-11)
+    ///
+    /// The driver does not return this error. The variant exists for its
+    /// C code and is to be removed in 0.5.0.
     NoMem,
     /// `AIRSPY_ERROR_UNSUPPORTED` (-12)
+    ///
+    /// The driver does not return this error outside its own unit tests.
+    /// Where `nusb` reports an operation as unsupported, the error is
+    /// [`Error::Usb`] and its [kind](Error::kind) is
+    /// [`ErrorKind::Unsupported`].
     Unsupported,
     /// `AIRSPY_ERROR_LIBUSB` (-1000), carrying an underlying `nusb`
     /// device or enumeration error, including a failed bulk endpoint open.
-    Usb(#[from] nusb::Error),
+    Usb(nusb::Error),
     /// `AIRSPY_ERROR_LIBUSB` (-1000), carrying an underlying `nusb`
     /// control transfer error or a bulk transfer error observed during
     /// [`crate::Device::start_rx`] setup. Once startup succeeds the reader
     /// handles subsequent bulk failures through its retry and stop policy.
-    Transfer(#[from] TransferError),
+    Transfer(TransferError),
     /// A control transfer moved a different byte count than the
     /// request required — usually short, but C's `result != 0` check
     /// on empty requests also lands here with `actual > expected`.
@@ -77,9 +108,32 @@ pub enum Error {
     /// `AIRSPY_ERROR_STREAMING_THREAD_ERR` (-1002)
     StreamingThread,
     /// `AIRSPY_ERROR_STREAMING_STOPPED` (-1003)
+    ///
+    /// The driver does not return this error. The variant exists for its
+    /// C code and is to be removed in 0.5.0.
     StreamingStopped,
     /// `AIRSPY_ERROR_OTHER` (-9999)
+    ///
+    /// The driver does not return this error. The variant exists for its
+    /// C code and is to be removed in 0.5.0.
     Other,
+}
+
+// The two conversions are written out, because the `#[from]` of
+// thiserror also makes the field the `source()`. The message of both
+// variants is the text of the nusb error, so as a source it would be
+// printed a second time by a report that walks the error chain (#243).
+
+impl From<nusb::Error> for Error {
+    fn from(error: nusb::Error) -> Self {
+        Self::Usb(error)
+    }
+}
+
+impl From<TransferError> for Error {
+    fn from(error: TransferError) -> Self {
+        Self::Transfer(error)
+    }
 }
 
 impl Error {
@@ -104,7 +158,13 @@ impl Error {
         }
     }
 
-    /// The constant name, exactly as `airspy_error_name()` returns it.
+    /// The name of the C constant for this error.
+    ///
+    /// `airspy_error_name()` returns the same string, with one exception.
+    /// Its switch has no case for `AIRSPY_ERROR_UNSUPPORTED`, so the C
+    /// function returns `airspy unknown error` for that code. That is a
+    /// mistake in the C library, and this method returns
+    /// `AIRSPY_ERROR_UNSUPPORTED`.
     #[must_use]
     pub const fn name(&self) -> &'static str {
         match self {
@@ -112,10 +172,11 @@ impl Error {
             Self::NotFound => "AIRSPY_ERROR_NOT_FOUND",
             Self::Busy => "AIRSPY_ERROR_BUSY",
             Self::NoMem => "AIRSPY_ERROR_NO_MEM",
-            // AIRSPY_ERROR_UNSUPPORTED is missing from the C switch in
-            // airspy_error_name(), so C returns its default string; we
-            // replicate that for output parity with the C tools.
-            Self::Unsupported => "airspy unknown error",
+            // A deviation from C. The switch in airspy_error_name() has
+            // no case for this constant, so C returns its default string,
+            // "airspy unknown error". C is wrong there: every other
+            // constant gets its name (#243).
+            Self::Unsupported => "AIRSPY_ERROR_UNSUPPORTED",
             Self::Usb(_)
             | Self::Transfer(_)
             | Self::TransferLengthMismatch { .. }
@@ -125,16 +186,6 @@ impl Error {
             Self::StreamingThread => "AIRSPY_ERROR_STREAMING_THREAD_ERR",
             Self::StreamingStopped => "AIRSPY_ERROR_STREAMING_STOPPED",
             Self::Other => "AIRSPY_ERROR_OTHER",
-        }
-    }
-
-    /// The constant that `Display` prints. It is [`Error::name`], except
-    /// that `airspy_error_name()` has no string for
-    /// `AIRSPY_ERROR_UNSUPPORTED`.
-    const fn constant(&self) -> &'static str {
-        match self {
-            Self::Unsupported => "AIRSPY_ERROR_UNSUPPORTED",
-            other => other.name(),
         }
     }
 
@@ -207,7 +258,7 @@ impl Error {
 
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let (constant, code) = (self.constant(), self.code());
+        let (constant, code) = (self.name(), self.code());
         write!(f, "{constant} ({code}): {}", self.message())
     }
 }
@@ -352,17 +403,18 @@ mod tests {
     }
 
     #[test]
-    fn error_names_match_c_airspy_error_name() {
-        // Same strings airspy_error_name() returns in airspy.c, so tool
-        // output stays diffable against the C tools.
+    fn error_names_are_the_c_constants() {
+        // The strings that airspy_error_name() returns in airspy.c, so
+        // tool output stays diffable against the C tools. One differs.
         assert_eq!(Error::InvalidParam.name(), "AIRSPY_ERROR_INVALID_PARAM");
         assert_eq!(Error::NotFound.name(), "AIRSPY_ERROR_NOT_FOUND");
         assert_eq!(Error::Busy.name(), "AIRSPY_ERROR_BUSY");
         assert_eq!(Error::NoMem.name(), "AIRSPY_ERROR_NO_MEM");
-        // AIRSPY_ERROR_UNSUPPORTED has no case in C's airspy_error_name()
-        // switch — it falls through to the default branch. C-exact means
-        // replicating that quirk.
-        assert_eq!(Error::Unsupported.name(), "airspy unknown error");
+        // AIRSPY_ERROR_UNSUPPORTED has no case in the switch of C's
+        // airspy_error_name() and gets the default string, "airspy
+        // unknown error". That is a mistake in C, which the driver does
+        // not copy (#243).
+        assert_eq!(Error::Unsupported.name(), "AIRSPY_ERROR_UNSUPPORTED");
         assert_eq!(
             Error::Transfer(nusb::transfer::TransferError::Fault).name(),
             "AIRSPY_ERROR_LIBUSB"

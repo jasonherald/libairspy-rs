@@ -31,6 +31,29 @@ by crates.io publishes of `libairspy-rs`.
   R2 this order makes a stop about 0.3 ms slower
   ([#246](https://github.com/jasonherald/libairspy-rs/issues/246)).
 
+### Error names and the error chain
+
+- `Error::Usb` and `Error::Transfer` no longer return the `nusb` error
+  that they carry from `source()`. Its text is their message, so a
+  report that walks the error chain, such as anyhow's `{:#}`, printed
+  it twice: `AIRSPY_ERROR_LIBUSB (-1000): endpoint stalled: endpoint
+  stalled`. No variant of `Error` has a source now. Code that took the
+  `nusb` error from `source()` has to match the variant instead, which
+  holds it
+  ([#243](https://github.com/jasonherald/libairspy-rs/issues/243)).
+- `Error::name()` now returns `AIRSPY_ERROR_UNSUPPORTED` for
+  `Error::Unsupported`. It returned `airspy unknown error`, as
+  `airspy_error_name()` does in the C library, whose switch has no
+  case for that constant. That is a mistake in C, and the driver no
+  longer copies it. `Display` already printed the constant. No tool
+  output changes, because the driver returns this error only in its
+  own unit tests
+  ([#243](https://github.com/jasonherald/libairspy-rs/issues/243)).
+- The documentation of `Error::NoMem`, `Error::StreamingStopped` and
+  `Error::Other` now says that the driver does not return them. They
+  exist for their C codes and are to be removed in 0.5.0
+  ([#245](https://github.com/jasonherald/libairspy-rs/issues/245)).
+
 ### Capture progress and the end of a capture
 
 - `airspy_rx` now prints `Streaming at … MSPS` only once it has

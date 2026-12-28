@@ -426,6 +426,11 @@ Print it with `{}` or call `to_string()`. For `Error::Usb` and
 `Error::Transfer` it is the text of the USB error, which can contain an
 error number of the operating system.
 
+Because that text is already their message, the two variants do not
+return the `nusb` error that they carry from `source()`. A report that
+walks the error chain, such as anyhow's `{:#}`, prints it once. Match
+the variant when you need the `nusb` error itself.
+
 `error.kind()` returns an `ErrorKind`, so that you can choose your own
 wording by cause. A radio that another program holds, a missing
 permission and an unplugged radio all arrive as `Error::Usb`. Their
@@ -646,6 +651,11 @@ See [range validation and a chunked read example](https://docs.rs/libairspy-rs/0
   500 ms. `stop_rx` wakes the reader once receiver OFF is sent, where
   the C library cancels its transfers, so neither stop waits on the
   radio.
+- `Error::name()` returns `AIRSPY_ERROR_UNSUPPORTED` for
+  `Error::Unsupported`. The switch in `airspy_error_name()` has no case
+  for that constant, so the C function returns `airspy unknown error`,
+  which is a mistake. Every other name is the string that the C
+  function returns.
 
 ## License
 
