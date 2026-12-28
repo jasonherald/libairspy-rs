@@ -34,6 +34,7 @@ jobs:
         run: |
           yq -r '@json' .github/workflows/audit.yml > "$RUNNER_TEMP/workflow.json"
           python3 -B scripts/test_audit.py
+          bash scripts/test_audit_scan.sh
       - name: Verify RustSec release and audit Cargo.lock
         id: scan
         shell: bash
@@ -43,7 +44,11 @@ jobs:
           archive="cargo-audit-x86_64-unknown-linux-gnu-v$version"
           base="https://github.com/rustsec/rustsec/releases/download"
           digest=b77993532b253fcbf550996d7716465ec3d734d4e74e7f87bfb65a19add0fb59
-          curl -fsSL --proto '=https' --retry 3 -o "$dir/audit.tgz" \
+          # A stalled download or scan must end well inside the job's
+          # limit. GitHub cancels a job at its limit without saying what
+          # stalled (#291).
+          curl -fsSL --proto '=https' --connect-timeout 15 --max-time 60 \
+            --retry 3 --retry-max-time 120 -o "$dir/audit.tgz" \
             "$base/cargo-audit/v$version/$archive.tgz"
           echo "$digest  $dir/audit.tgz" | sha256sum --check -
           tar -xOzf "$dir/audit.tgz" "$archive/cargo-audit" > "$dir/cargo-audit"
@@ -52,9 +57,7 @@ jobs:
           test ! -L "$dir/cargo-audit"
           test -x "$dir/cargo-audit"
           "$dir/cargo-audit" audit --version
-          status=0
-          "$dir/cargo-audit" audit --json --file Cargo.lock > "$dir/result.json" || status=$?
-          python3 -I scripts/audit.py "$status" < "$dir/result.json"
+          bash scripts/audit_scan.sh "$dir/cargo-audit"
 
   report:
     name: Weekly advisory issues

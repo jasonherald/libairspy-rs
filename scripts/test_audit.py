@@ -3,6 +3,7 @@
 import io
 import json
 import os
+import re
 import runpy
 import tempfile
 import unittest
@@ -91,14 +92,41 @@ class AuditTests(unittest.TestCase):
 
     def test_scan_errors_cannot_pass_as_weekly_findings(self):
         for response in (
-            (2, result([finding()])[1]),
-            (1, io.StringIO("")),
             (1, result()[1]),
             (0, result([finding()])[1]),
         ):
             with self.subTest(response=response), self.assertRaises(ValueError):
                 audit.scan(*response)
         self.assertFalse(self.output.exists())
+
+    def test_a_scan_that_did_not_finish_asks_for_another_run(self):
+        # cargo-audit ends with status 1 and no report if it cannot fetch
+        # the advisory database, and with the same status for a finding.
+        # timeout(1) ends a stalled scan with 124, or 137 after a kill,
+        # whatever the scan has written by then.
+        clean = result()[1].getvalue()
+        found = result([finding()])[1].getvalue()
+        for status, report in (
+            (124, clean),
+            (137, clean[:20]),
+            (2, found),
+            (101, ""),
+            (1, ""),
+            (0, ""),
+            (1, "error: couldn't fetch advisory database"),
+            (1, found[:-1]),
+        ):
+            for event in ("schedule", "push", "pull_request"):
+                os.environ["GITHUB_EVENT_NAME"] = event
+                with self.subTest(status=status, report=report, event=event):
+                    with self.assertRaises(SystemExit) as error:
+                        audit.scan(status, io.StringIO(report))
+                    self.assertEqual(error.exception.code, audit.UNFINISHED)
+        self.assertNotIn(audit.UNFINISHED, (0, 1))
+        self.assertFalse(self.output.exists())
+        log = self.log.getvalue()
+        self.assertIn("cargo-audit ended with exit status 124 and no report", log)
+        self.assertNotIn("::", log)
 
     def test_yanked_packages_warn_without_an_issue(self):
         yanked = {"package": {"name": "example", "version": "1.0.0"}}
@@ -293,7 +321,61 @@ class WorkflowTests(unittest.TestCase):
         self.assertLess(
             script.index("tar -x"), script.index('"$dir/cargo-audit" audit')
         )
-        self.assertIn('"$dir/cargo-audit" audit --json --file Cargo.lock', script)
+        # Only scripts/audit_scan.sh runs the scan, under its time limit.
+        self.assertTrue(
+            script.rstrip().endswith('bash scripts/audit_scan.sh "$dir/cargo-audit"')
+        )
+        self.assertNotIn("--json", script)
+
+    def test_no_stalled_download_or_scan_can_use_up_the_job(self):
+        # GitHub cancels a job at its limit, and a cancelled job says
+        # nothing about what stalled (#291).
+        job = WORKFLOW["jobs"]["audit"]
+        (scan,) = (step for step in job["steps"] if step.get("id") == "scan")
+        (download,) = re.findall(r"^curl (?:.*\\\n)*.*$", scan["run"], re.MULTILINE)
+        self.assertIn("--connect-timeout ", download)
+        one = int(re.search(r"--max-time (\d+)", download)[1])
+        start = int(re.search(r"--retry-max-time (\d+)", download)[1])
+
+        script = Path("scripts/audit_scan.sh").read_text(encoding="utf-8")
+        attempts = int(re.search(r"^attempts=(\d+)$", script, re.MULTILINE)[1])
+        limit = int(
+            re.search(r"^limit=\$\{AUDIT_SCAN_LIMIT:-(\d+)\}$", script, re.M)[1]
+        )
+        pause = int(
+            re.search(r"^pause=\$\{AUDIT_SCAN_PAUSE:-(\d+)\}$", script, re.M)[1]
+        )
+        kill = int(re.search(r"timeout --kill-after=(\d+) ", script)[1])
+        self.assertIn(
+            f'timeout --kill-after={kill} "$limit" "$scanner" '
+            "audit --json --file Cargo.lock",
+            script,
+        )
+        self.assertGreaterEqual(attempts, 2)
+        # A pause comes between two runs, and none after the last.
+        self.assertEqual(script.count("sleep"), 1)
+        self.assertIn(
+            "    if ((attempt < attempts)); then\n"
+            "        sleep $((pause * attempt))\n",
+            script,
+        )
+        pauses = sum(pause * attempt for attempt in range(1, attempts))
+        worst = start + one + attempts * (limit + kill) + pauses
+        # A minute is left for the checkout, the tests and the report.
+        self.assertLessEqual(worst + 60, job["timeout-minutes"] * 60)
+        # The job runs the script with the limits that it states.
+        self.assertNotIn("AUDIT_SCAN_", json.dumps(WORKFLOW))
+
+    def test_the_scan_script_runs_again_only_for_an_unfinished_scan(self):
+        script = Path("scripts/audit_scan.sh").read_text(encoding="utf-8")
+        self.assertIn(f"((outcome != {audit.UNFINISHED}))", script)
+        (test,) = (
+            step
+            for step in WORKFLOW["jobs"]["audit"]["steps"]
+            if step.get("name") == "Test audit policy and weekly reporting"
+        )
+        # The script's own test runs it on stand-ins for cargo-audit.
+        self.assertIn("bash scripts/test_audit_scan.sh", test["run"])
 
 
 if __name__ == "__main__":
