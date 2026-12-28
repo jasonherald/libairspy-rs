@@ -2,13 +2,14 @@
 
 use super::{MockTransport, Pause};
 use crate::error::{Error, Result};
-use crate::stream::{ReaderStartup, StreamShared, TRANSFER_COUNT};
+use crate::stream::{ReaderStartup, ReaderWait, StreamShared, TRANSFER_COUNT};
 use crate::transport::{BulkEndpoint, run_bulk_pool};
 use nusb::transfer::{Buffer, Completion, TransferError};
 use std::collections::VecDeque;
 use std::rc::{Rc, Weak};
 use std::sync::atomic::Ordering;
 use std::sync::mpsc;
+use std::task::Poll;
 use std::time::Duration;
 
 /// One recorded (simulated) bulk transfer's parameters.
@@ -40,7 +41,8 @@ pub(crate) enum BulkRead {
     FailAfterDelivery(TransferError),
     /// One full wait interval elapsed with the transfer still pending.
     Timeout,
-    /// Hold the pending transfer until the test explicitly stops RX.
+    /// Hold the pending transfer until RX stops. No completion arrives
+    /// and the wait has no time limit, so only the driver's wake ends it.
     WaitForStop,
     /// Simulate unwinding inside the endpoint wait.
     Unwind,
@@ -181,12 +183,6 @@ impl<'a> ScriptedEndpoint<'a> {
         std::thread::sleep(offset.saturating_sub(start.elapsed()));
     }
 
-    fn wait_for_stop(&self, timeout: Duration) {
-        while !timeout.is_zero() && self.shared.running() {
-            std::thread::sleep(Duration::from_millis(5));
-        }
-    }
-
     fn record_completion(&mut self, slot: BufferSlot, completion: &Rc<Completion>) {
         if self.drain.is_some() {
             self.transport.drained.fetch_add(1, Ordering::SeqCst);
@@ -259,12 +255,59 @@ impl BulkEndpoint for ScriptedEndpoint<'_> {
     }
 
     fn wait(&mut self, timeout: Duration) -> Option<Self::Completed> {
-        let next = self.next_outcome(timeout)?;
+        self.complete(timeout, None)
+    }
+
+    fn wait_running(
+        &mut self,
+        reader: &ReaderWait<'_>,
+        timeout: Duration,
+    ) -> Option<Self::Completed> {
+        self.complete(timeout, Some(reader))
+    }
+
+    fn resubmit(&mut self, completion: Self::Completed) {
+        assert!(self.drain.is_none(), "resubmission after cancellation");
+        let (slot, original) = self
+            .completed
+            .take()
+            .expect("resubmission without completion");
+        assert!(
+            Weak::ptr_eq(&original, &Rc::downgrade(&completion)),
+            "replaced completion in slot {}",
+            slot.index
+        );
+        assert_eq!(completion.buffer.requested_len(), slot.requested_len);
+        self.transport.resubmissions.fetch_add(1, Ordering::SeqCst);
+        self.buffers.push_back((slot, completion));
+    }
+}
+
+impl ScriptedEndpoint<'_> {
+    /// Deliver the next scripted outcome. `reader` is set for the wait of
+    /// a running stream, which a stop can end.
+    fn complete(
+        &mut self,
+        timeout: Duration,
+        reader: Option<&ReaderWait<'_>>,
+    ) -> Option<Rc<Completion>> {
+        match self.next_outcome(timeout)? {
+            // These two leave the transfer in flight.
+            BulkRead::Timeout => None,
+            BulkRead::WaitForStop => {
+                reader.and_then(|wait| wait.until(Duration::MAX, |_| Poll::Pending))
+            }
+            outcome => Some(self.finish_oldest(outcome)),
+        }
+    }
+
+    /// Complete the oldest transfer with this outcome.
+    fn finish_oldest(&mut self, outcome: BulkRead) -> Rc<Completion> {
         let (slot, mut completion) = self.buffers.pop_front().expect("pending transfer");
         let data = Rc::get_mut(&mut completion).expect("endpoint owns the transfer");
         let buffer = &mut data.buffer;
         buffer.clear();
-        data.status = match next {
+        data.status = match outcome {
             BulkRead::Fill(byte) => {
                 buffer.extend_fill(buffer.requested_len(), byte);
                 Ok(())
@@ -293,35 +336,13 @@ impl BulkEndpoint for ScriptedEndpoint<'_> {
                 self.shared.queue.wait_for_delivery();
                 Err(err)
             }
-            BulkRead::Timeout => {
-                self.buffers.push_front((slot, completion));
-                return None;
-            }
-            BulkRead::WaitForStop => {
-                self.buffers.push_front((slot, completion));
-                self.wait_for_stop(timeout);
-                return None;
+            BulkRead::Timeout | BulkRead::WaitForStop => {
+                unreachable!("the transfer stays in flight")
             }
         };
         data.actual_len = buffer.len();
         self.record_completion(slot, &completion);
-        Some(completion)
-    }
-
-    fn resubmit(&mut self, completion: Self::Completed) {
-        assert!(self.drain.is_none(), "resubmission after cancellation");
-        let (slot, original) = self
-            .completed
-            .take()
-            .expect("resubmission without completion");
-        assert!(
-            Weak::ptr_eq(&original, &Rc::downgrade(&completion)),
-            "replaced completion in slot {}",
-            slot.index
-        );
-        assert_eq!(completion.buffer.requested_len(), slot.requested_len);
-        self.transport.resubmissions.fetch_add(1, Ordering::SeqCst);
-        self.buffers.push_back((slot, completion));
+        completion
     }
 }
 

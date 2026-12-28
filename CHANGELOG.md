@@ -9,6 +9,28 @@ by crates.io publishes of `libairspy-rs`.
 
 ## [Unreleased]
 
+### Stopping without help from the radio
+
+- A stop now wakes the reader thread itself. The reader waits up to
+  500 ms at a time for a USB transfer to complete, and nothing in the
+  driver ended that wait when RX stopped. An Airspy R2 hid this,
+  because its firmware fails the pending transfers about 1 ms after
+  receiver OFF and `stop_rx` returns in 1 to 2 ms. A radio or
+  firmware that leaves them pending would have held `stop_rx`, a
+  dropped iterator or stream and a restart for up to 500 ms each.
+  `stop_rx` now wakes the reader once receiver OFF is sent, and the
+  reader cancels its transfers. The C library cancels them at the same
+  point. A callback that returns `false` wakes the reader too, so
+  receiver OFF follows at once. The C library notices such a stop at
+  its next USB event
+  ([#246](https://github.com/jasonherald/libairspy-rs/issues/246)).
+- A stop from the owner (`stop_rx`, or a dropped iterator or stream)
+  now always sends receiver OFF before the reader cancels its
+  transfers, as the C library does. Before, a transfer that completed
+  between the stop request and OFF let the reader cancel first. On an
+  R2 this order makes a stop about 0.3 ms slower
+  ([#246](https://github.com/jasonherald/libairspy-rs/issues/246)).
+
 ### Settings during a pull stream
 
 - The blocking iterator and the three async streams now have a

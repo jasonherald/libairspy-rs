@@ -63,6 +63,8 @@ pub(crate) use asynchronous::PendingRx;
 mod termination;
 pub(crate) use termination::RxStatus;
 pub use termination::{RxRetryCause, RxStopReason, RxTermination};
+mod wake;
+pub(crate) use wake::ReaderWait;
 
 /// `RAW_BUFFER_COUNT` in airspy.c — slots in the received-samples ring.
 pub(crate) const RAW_BUFFER_COUNT: usize = 8;
@@ -353,7 +355,8 @@ impl SampleQueue {
 /// State shared between the reader thread, the consumer thread, and
 /// the owning [`Device`] — the streaming fields of `airspy_device_t`.
 pub(crate) struct StreamShared {
-    /// `device->streaming`.
+    /// `device->streaming`. The reader keeps its transfers in flight
+    /// until this is clear.
     pub(crate) streaming: AtomicBool,
     /// The owner has taken responsibility for switching the receiver off.
     owner_handles_off: AtomicBool,
@@ -362,6 +365,8 @@ pub(crate) struct StreamShared {
     receiver_off: Mutex<bool>,
     pub(crate) status: Arc<RxStatus>,
     pub(crate) queue: SampleQueue,
+    /// Ends the reader's wait for a USB completion when the stream stops.
+    reader_waker: wake::ReaderWaker,
     /// Optional observation point after the last stop check, before the send.
     #[cfg(test)]
     pub(crate) callback_started: std::sync::OnceLock<Sender<()>>,
@@ -377,20 +382,48 @@ impl StreamShared {
             receiver_off: Mutex::new(false),
             status: Arc::default(),
             queue,
+            reader_waker: wake::ReaderWaker::default(),
             #[cfg(test)]
             callback_started: std::sync::OnceLock::new(),
         }
     }
 
     fn request_stop(&self) {
-        // Claim OFF before publishing the reason that lets the reader exit.
+        // Claim OFF before publishing the reason that ends the reader's
+        // loop. The reader then holds its transfers until `shutdown`.
         self.owner_handles_off.store(true, Ordering::SeqCst);
         self.status.record(RxStopReason::Requested);
     }
 
     fn shutdown(&self) {
-        self.streaming.store(false, Ordering::SeqCst);
+        self.stop_streaming();
         self.queue.shutdown();
+    }
+
+    /// Clear the live flag, then wake the reader out of its wait (#246).
+    /// This releases it to cancel its transfers. C's `kill_io_threads`
+    /// clears `streaming` and cancels the transfers here, which ends its
+    /// transfer thread's wait.
+    /// The reader owns the endpoint in this driver and cancels them
+    /// itself, so it must not depend on a completion to learn of the stop.
+    fn stop_streaming(&self) {
+        self.streaming.store(false, Ordering::SeqCst);
+        self.reader_waker.wake();
+    }
+
+    /// The consumer has left its loop. If it ended the stream itself, wake
+    /// the reader, which cancels its transfers and switches the receiver
+    /// off. C clears `streaming` here and its transfer thread notices at
+    /// its next USB event, or after 500 ms on a silent endpoint. Waking
+    /// the reader sends receiver OFF without that wait (#246).
+    ///
+    /// After a stop that the owner requested, leave the live flag and the
+    /// wake to the owner. It sends receiver OFF first, and C never cancels
+    /// before OFF.
+    fn consumer_exited(&self) {
+        if !self.owner_handles_off.load(Ordering::SeqCst) {
+            self.stop_streaming();
+        }
     }
 
     /// Close delivery at the point of failure, before logging, cancelling
@@ -446,7 +479,7 @@ pub(crate) fn run_consumer(
             if std::thread::panicking() {
                 self.0.status.record_panic(RxStopReason::ConsumerPanicked);
             }
-            self.0.streaming.store(false, Ordering::SeqCst);
+            self.0.consumer_exited();
         }
     }
     let _exit = ConsumerExit(shared);

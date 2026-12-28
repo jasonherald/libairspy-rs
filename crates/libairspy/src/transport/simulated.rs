@@ -15,13 +15,14 @@ use nusb::transfer::{Buffer, Completion, ControlIn, ControlOut, TransferError};
 use super::{BulkEndpoint, UsbTransport, run_bulk_pool};
 use crate::commands::Command;
 use crate::error::{Error, Result};
-use crate::stream::{ReaderStartup, SampleQueue, StreamShared};
+use crate::stream::{ReaderStartup, ReaderWait, SampleQueue, StreamShared};
 use crate::test_util::VendorRequest;
 
-/// How often a waiting transfer looks at the stream again. The driver
-/// ends a stream by clearing a flag and its consumer frees room in the
-/// queue without a signal, so neither wakes the reader here. A real
-/// radio fails its transfers about as quickly after receiver OFF.
+/// How often a waiting transfer looks at the stream again. This wait is
+/// on the script's condition variable. The driver's wake for a stop
+/// unparks the reader's thread and the consumer frees room in the queue
+/// without a signal, so neither ends it. A real radio fails its transfers
+/// about as quickly after receiver OFF.
 const POLL: Duration = Duration::from_millis(2);
 
 /// Every vendor request, indexed by its code (`airspy_vendor_request`
@@ -408,6 +409,11 @@ impl BulkEndpoint for SimulatedEndpoint<'_> {
             Scripted::Block { fill, .. } => self.complete(Ok(()), Some(fill)),
             Scripted::Fault(error) => self.complete(Err(error), None),
         }
+    }
+
+    fn wait_running(&mut self, _reader: &ReaderWait<'_>, timeout: Duration) -> Option<Completion> {
+        // The wait above already looks at the stream every `POLL`.
+        self.wait(timeout)
     }
 
     fn resubmit(&mut self, completion: Completion) {

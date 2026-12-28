@@ -13,7 +13,8 @@
 //! know what is attached to the antenna port, and 4.5 V on the wrong
 //! hardware is destructive.
 
-use std::time::Instant;
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
 
 use libairspy_rs::commands::{BoardId, SampleType};
 use libairspy_rs::reader::SampleBlock;
@@ -44,6 +45,22 @@ const RETUNE_STEP_HZ: u32 = 1_000_000;
 
 /// Blocks to pull after each retune, so the stream has to go on.
 const BLOCKS_PER_CHANNEL: usize = 2;
+
+/// Stops timed at each sample rate, for each way of stopping.
+const TIMED_STOPS: usize = 20;
+
+/// Long enough for the slowest rate to fill an iterator's channel of
+/// eight blocks: 2.5 MSPS delivers a block every 26 ms.
+const BACKLOG_TIME: Duration = Duration::from_millis(300);
+
+/// The longest that one stop may take. An R2 takes 1 to 2 ms. The
+/// reader waits up to 500 ms for a USB completion, and a stop must not
+/// sit that out (#246).
+const STOP_LIMIT: Duration = Duration::from_millis(100);
+
+/// The longest that the first block of a new stream may take. The
+/// slowest rate delivers a block every 26 ms.
+const FIRST_BLOCK_LIMIT: Duration = Duration::from_secs(2);
 
 /// `airspy_set_lna_gain`'s clamp bound (`value > 14` in
 /// `airspyone_host` `libairspy/src/airspy.c`).
@@ -85,6 +102,38 @@ fn capture_blocks(
         assert!(!device.is_streaming(), "stream still live after drop");
         blocks
     })
+}
+
+/// One way of stopping RX, returning how long the stop took.
+type TimedStop = fn(&mut Device) -> Duration;
+
+/// Pull one block, let the stream back up behind the iterator and return
+/// how long dropping it takes. The consumer is then blocked on a full
+/// channel, and its exit is what wakes the reader.
+fn timed_iterator_stop(device: &mut Device) -> Duration {
+    let mut blocks = device.rx_blocks().expect("rx_blocks");
+    blocks.next().expect("first block");
+    std::thread::sleep(BACKLOG_TIME);
+    let started = Instant::now();
+    drop(blocks);
+    started.elapsed()
+}
+
+/// Start RX, wait for the first block and return how long the stop takes.
+fn timed_stop(device: &mut Device) -> Duration {
+    let (tx, first_block) = mpsc::sync_channel(1);
+    device
+        .start_rx(move |_| {
+            let _ = tx.try_send(());
+            true
+        })
+        .expect("start");
+    first_block
+        .recv_timeout(FIRST_BLOCK_LIMIT)
+        .expect("first block");
+    let started = Instant::now();
+    device.stop_rx().expect("stop");
+    started.elapsed()
 }
 
 /// Fraction of 16-bit words in a RAW block whose top nibble is used.
@@ -461,6 +510,43 @@ mod tests {
         let report = device.rx_termination().expect("report");
         assert_eq!(report.reason, RxStopReason::Requested);
         assert_eq!(report.dropped_samples, Some(0));
+    }
+
+    #[test]
+    #[ignore = "requires Airspy hardware"]
+    fn stop_rx_does_not_sit_out_the_readers_wait() {
+        let mut device = Device::open().expect("open");
+        device
+            .set_sample_type(SampleType::Int16Iq)
+            .expect("int16 iq");
+        device.set_freq(TEST_FREQ_HZ).expect("freq");
+        let rates = device.samplerates();
+        assert!(!rates.is_empty(), "no sample rates");
+
+        let (device, timed) = with_stall_guard(device, move |device| {
+            let ways: [(&str, TimedStop); 2] = [
+                ("stop_rx", timed_stop),
+                ("iterator drop", timed_iterator_stop),
+            ];
+            let mut timed = Vec::new();
+            for rate in rates {
+                device.select_samplerate(rate).expect("rate");
+                for (way, stop) in ways {
+                    let mut stops: Vec<_> = (0..TIMED_STOPS).map(|_| stop(device)).collect();
+                    stops.sort_unstable();
+                    timed.push((rate, way, stops));
+                }
+            }
+            timed
+        });
+        for (rate, way, stops) in timed {
+            let (fastest, median, slowest) =
+                (stops[0], stops[TIMED_STOPS / 2], stops[TIMED_STOPS - 1]);
+            println!("{rate} Hz, {way}: {fastest:?} to {slowest:?}, median {median:?}");
+            assert!(slowest < STOP_LIMIT, "{way} at {rate} Hz took {slowest:?}");
+        }
+        let report = device.rx_termination().expect("report");
+        assert_eq!(report.reason, RxStopReason::Requested);
     }
 
     #[test]
