@@ -212,21 +212,47 @@ mod tests {
         assert!(polls >= 2, "polled {polls} times");
     }
 
-    /// Start a stream whose first block arrives and whose transfers then
-    /// stay pending. The callback returns `keep_going` once the reader
-    /// waits on them.
-    fn stream_with_pending_transfers(
-        usb: &MockTransport,
-        device: &mut crate::Device,
-        keep_going: bool,
-    ) {
+    /// Long enough for a reader that was woken by mistake to cancel its
+    /// transfers. The check that follows can only pass too easily.
+    const SETTLE: Duration = Duration::from_millis(50);
+
+    /// Reports that the consumer thread has finished with the callback.
+    struct ConsumerGone(mpsc::Sender<()>);
+
+    impl Drop for ConsumerGone {
+        fn drop(&mut self) {
+            let _ = self.0.send(());
+        }
+    }
+
+    /// A stream whose first block is held in its callback while the
+    /// reader waits on transfers that stay pending.
+    struct Parked {
+        release: mpsc::Sender<()>,
+        consumer_gone: mpsc::Receiver<()>,
+    }
+
+    impl Parked {
+        /// Let the callback return.
+        fn resume(&self) {
+            self.release.send(()).expect("callback waiting");
+        }
+    }
+
+    /// The callback returns `keep_going` once the test lets it.
+    fn park_stream(usb: &MockTransport, device: &mut crate::Device, keep_going: bool) -> Parked {
         usb.script_bulk(vec![BulkRead::Fill(1), BulkRead::WaitForStop]);
         let (entered, first_block) = mpsc::channel();
         let (release, resume) = mpsc::channel::<()>();
+        let (gone, consumer_gone) = mpsc::channel();
+        let gone = ConsumerGone(gone);
         device
             .start_rx(move |_| {
+                let _dropped_with_the_callback = &gone;
                 entered.send(()).expect("test waiting");
-                resume.recv_timeout(WAIT).expect("reader waiting");
+                resume
+                    .recv_timeout(WAIT)
+                    .expect("test resumes the callback");
                 keep_going
             })
             .expect("start");
@@ -240,7 +266,10 @@ mod tests {
             usb.bulk_calls.lock().expect("mock lock")[1].timeout,
             EVENT_TIMEOUT
         );
-        release.send(()).expect("callback waiting");
+        Parked {
+            release,
+            consumer_gone,
+        }
     }
 
     /// Receiver OFF requests since RX was last switched on.
@@ -262,7 +291,7 @@ mod tests {
     fn stop_ends_a_wait_that_no_transfer_completes() {
         bounded(|| {
             let (usb, mut device) = mock_device();
-            stream_with_pending_transfers(&usb, &mut device, true);
+            park_stream(&usb, &mut device, true).resume();
             device.stop_rx().expect("stop");
             let end = device.rx_termination().expect("report");
             assert_eq!(end.reason, RxStopReason::Requested);
@@ -280,13 +309,14 @@ mod tests {
     fn stop_records_its_reason_and_sends_off_before_the_reader_cancels() {
         bounded(|| {
             let (usb, mut device) = mock_device();
-            stream_with_pending_transfers(&usb, &mut device, true);
+            park_stream(&usb, &mut device, true).resume();
             let status = Arc::clone(&device.stream_workers().expect("workers").shared.status);
             let (off, resume) = usb.pause_next_control();
             std::thread::scope(|scope| {
                 let stop = scope.spawn(|| device.stop_rx());
                 off.recv_timeout(WAIT).expect("receiver OFF in flight");
                 assert!(status.stopped());
+                std::thread::sleep(SETTLE);
                 assert_eq!(usb.cancelled.load(Ordering::SeqCst), 0);
                 resume.send(()).expect("finish OFF");
                 stop.join().expect("owner").expect("stop");
@@ -297,13 +327,38 @@ mod tests {
         });
     }
 
+    /// A consumer that sees the owner's stop while receiver OFF is still
+    /// in flight must not wake the reader. C never cancels before OFF.
+    #[test]
+    fn a_consumer_that_sees_the_owners_stop_leaves_the_wake_to_the_owner() {
+        bounded(|| {
+            let (usb, mut device) = mock_device();
+            let parked = park_stream(&usb, &mut device, true);
+            let (off, resume) = usb.pause_next_control();
+            std::thread::scope(|scope| {
+                let stop = scope.spawn(|| device.stop_rx());
+                off.recv_timeout(WAIT).expect("receiver OFF in flight");
+                parked.resume();
+                parked
+                    .consumer_gone
+                    .recv_timeout(WAIT)
+                    .expect("consumer exit");
+                std::thread::sleep(SETTLE);
+                assert_eq!(usb.cancelled.load(Ordering::SeqCst), 0);
+                resume.send(()).expect("finish OFF");
+                stop.join().expect("owner").expect("stop");
+            });
+            assert_eq!(usb.cancelled.load(Ordering::SeqCst), TRANSFER_COUNT);
+        });
+    }
+
     /// A callback that stops the stream leaves OFF to the reader, which
     /// must not wait for a completion first.
     #[test]
     fn a_callback_stop_ends_a_wait_that_no_transfer_completes() {
         bounded(|| {
             let (usb, mut device) = mock_device();
-            stream_with_pending_transfers(&usb, &mut device, false);
+            park_stream(&usb, &mut device, false).resume();
             wait_for_reader_exit(&device);
             assert_eq!(receiver_off_requests(&usb), 1);
             device.stop_rx().expect("join");

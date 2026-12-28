@@ -408,6 +408,22 @@ impl StreamShared {
         self.reader_waker.wake();
     }
 
+    /// The consumer has left its loop. If it ended the stream itself, wake
+    /// the reader, which cancels its transfers and switches the receiver
+    /// off. C clears `streaming` here and its transfer thread notices at
+    /// its next USB event, or after 500 ms on a silent endpoint. Waking
+    /// the reader sends receiver OFF without that wait (#246).
+    ///
+    /// After a stop that the owner requested, leave the wake to the owner.
+    /// It sends receiver OFF first, and C never cancels before OFF.
+    fn consumer_exited(&self) {
+        if self.owner_handles_off.load(Ordering::SeqCst) {
+            self.streaming.store(false, Ordering::SeqCst);
+        } else {
+            self.stop_streaming();
+        }
+    }
+
     /// Close delivery at the point of failure, before logging, cancelling
     /// outstanding transfers or waiting for the endpoint to drain.
     pub(crate) fn reader_failed(&self, reason: RxStopReason) {
@@ -461,10 +477,7 @@ pub(crate) fn run_consumer(
             if std::thread::panicking() {
                 self.0.status.record_panic(RxStopReason::ConsumerPanicked);
             }
-            // C clears `streaming` here and its transfer thread notices at
-            // its next USB event, or after 500 ms on a silent endpoint.
-            // Waking the reader sends receiver OFF without that wait (#246).
-            self.0.stop_streaming();
+            self.0.consumer_exited();
         }
     }
     let _exit = ConsumerExit(shared);
