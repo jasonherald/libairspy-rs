@@ -148,6 +148,10 @@ impl ReaderWait<'_> {
     /// The reader cancels its own, so it waits here for the owner to
     /// finish OFF. A consumer that ended the stream and a reader that
     /// failed clear the flag at once.
+    ///
+    /// An R2 fails its transfers when it acts on OFF, before the owner's
+    /// OFF call has returned. Waiting for the owner then costs a thread
+    /// hand-off, about 0.3 ms for each stop.
     pub(crate) fn until_released(&self) {
         while self.shared.streaming.load(Ordering::SeqCst) {
             #[cfg(test)]
