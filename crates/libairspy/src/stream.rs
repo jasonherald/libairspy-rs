@@ -355,7 +355,8 @@ impl SampleQueue {
 /// State shared between the reader thread, the consumer thread, and
 /// the owning [`Device`] — the streaming fields of `airspy_device_t`.
 pub(crate) struct StreamShared {
-    /// `device->streaming`.
+    /// `device->streaming`. The reader keeps its transfers in flight
+    /// until this is clear.
     pub(crate) streaming: AtomicBool,
     /// The owner has taken responsibility for switching the receiver off.
     owner_handles_off: AtomicBool,
@@ -388,7 +389,8 @@ impl StreamShared {
     }
 
     fn request_stop(&self) {
-        // Claim OFF before publishing the reason that lets the reader exit.
+        // Claim OFF before publishing the reason that ends the reader's
+        // loop. The reader then holds its transfers until `shutdown`.
         self.owner_handles_off.store(true, Ordering::SeqCst);
         self.status.record(RxStopReason::Requested);
     }
@@ -398,9 +400,10 @@ impl StreamShared {
         self.queue.shutdown();
     }
 
-    /// Clear the live flag, then wake the reader out of its wait for a
-    /// completion (#246). C's `kill_io_threads` clears `streaming` and
-    /// cancels the transfers here, which ends its transfer thread's wait.
+    /// Clear the live flag, then wake the reader out of its wait (#246).
+    /// This releases it to cancel its transfers. C's `kill_io_threads`
+    /// clears `streaming` and cancels the transfers here, which ends its
+    /// transfer thread's wait.
     /// The reader owns the endpoint in this driver and cancels them
     /// itself, so it must not depend on a completion to learn of the stop.
     fn stop_streaming(&self) {
@@ -414,12 +417,11 @@ impl StreamShared {
     /// its next USB event, or after 500 ms on a silent endpoint. Waking
     /// the reader sends receiver OFF without that wait (#246).
     ///
-    /// After a stop that the owner requested, leave the wake to the owner.
-    /// It sends receiver OFF first, and C never cancels before OFF.
+    /// After a stop that the owner requested, leave the live flag and the
+    /// wake to the owner. It sends receiver OFF first, and C never cancels
+    /// before OFF.
     fn consumer_exited(&self) {
-        if self.owner_handles_off.load(Ordering::SeqCst) {
-            self.streaming.store(false, Ordering::SeqCst);
-        } else {
+        if !self.owner_handles_off.load(Ordering::SeqCst) {
             self.stop_streaming();
         }
     }

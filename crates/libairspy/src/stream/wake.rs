@@ -11,10 +11,16 @@
 //! for a stop. C reaches the same end by cancelling its transfers from
 //! the stopping thread (`kill_io_threads`). Here the reader owns the
 //! endpoint, so the stop wakes it to cancel them itself.
+//!
+//! C cancels after receiver OFF, and so does the reader. A stop reason on
+//! record ends its loop, as `stop_requested` ends the loop of C's
+//! transfer thread. It then keeps its transfers in flight until the
+//! owner has finished OFF and clears the live flag.
 
 use core::marker::PhantomData;
 use core::task::{Context, Poll, Waker};
 use core::time::Duration;
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::task::Wake;
 use std::thread::Thread;
@@ -47,6 +53,10 @@ pub(super) struct ReaderWaker {
     /// for the reader to act on it.
     #[cfg(test)]
     requests: std::sync::atomic::AtomicUsize,
+    /// Tells a test that the reader has left its loop and holds its
+    /// transfers in flight for the release.
+    #[cfg(test)]
+    holding: std::sync::OnceLock<std::sync::mpsc::Sender<()>>,
 }
 
 impl ReaderWaker {
@@ -60,8 +70,7 @@ impl ReaderWaker {
     /// at once, so a wake is never lost.
     pub(super) fn wake(&self) {
         #[cfg(test)]
-        self.requests
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.requests.fetch_add(1, Ordering::SeqCst);
         if let Some(waker) = self.lock().as_ref() {
             waker.wake_by_ref();
         }
@@ -93,6 +102,17 @@ impl StreamShared {
     }
 }
 
+#[cfg(test)]
+impl StreamShared {
+    /// Report each time the reader parks to hold its transfers.
+    pub(crate) fn observe_reader_hold(&self) -> std::sync::mpsc::Receiver<()> {
+        let (holding, held) = std::sync::mpsc::channel();
+        let observer = &self.reader_waker.holding;
+        observer.set(holding).expect("one observer");
+        held
+    }
+}
+
 impl ReaderWait<'_> {
     /// Park until `poll` yields a completion, the stream stops or `timeout`
     /// passes. `poll` must have its context's waker woken when it can
@@ -119,6 +139,24 @@ impl ReaderWait<'_> {
             std::thread::park_timeout(timeout.checked_sub(start.elapsed())?);
         }
     }
+
+    /// Park until the stream is released: its live flag is clear.
+    ///
+    /// A recorded stop reason ends the reader's loop, as `stop_requested`
+    /// ends the loop of C's transfer thread. C's transfers then stay in
+    /// flight until `kill_io_threads` cancels them, after receiver OFF.
+    /// The reader cancels its own, so it waits here for the owner to
+    /// finish OFF. A consumer that ended the stream and a reader that
+    /// failed clear the flag at once.
+    pub(crate) fn until_released(&self) {
+        while self.shared.streaming.load(Ordering::SeqCst) {
+            #[cfg(test)]
+            if let Some(holding) = self.shared.reader_waker.holding.get() {
+                let _ = holding.send(());
+            }
+            std::thread::park();
+        }
+    }
 }
 
 #[cfg(test)]
@@ -136,6 +174,10 @@ mod tests {
     fn wait_for_stop(reader: &ReaderWait<'_>) -> Option<()> {
         reader.until(Duration::MAX, |_| Poll::Pending)
     }
+
+    /// Long enough to see that a wait went on past a wake, and short
+    /// enough to sit out in a test.
+    const SHORT_WAIT: Duration = Duration::from_millis(20);
 
     fn live_stream() -> Arc<StreamShared> {
         let shared = StreamShared::new(SampleQueue::for_streaming(false));
@@ -214,15 +256,14 @@ mod tests {
         let reader = shared.reader_wait();
         // The first park returns at once for this wake.
         shared.reader_waker.wake();
-        let timeout = Duration::from_millis(20);
         let mut polls = 0;
         let started = Instant::now();
-        let completed = reader.until(timeout, |_| {
+        let completed = reader.until(SHORT_WAIT, |_| {
             polls += 1;
             Poll::<()>::Pending
         });
         assert_eq!(completed, None);
-        assert!(started.elapsed() >= timeout);
+        assert!(started.elapsed() >= SHORT_WAIT);
         assert!(polls >= 2, "polled {polls} times");
     }
 
@@ -256,7 +297,18 @@ mod tests {
 
     /// The callback returns `keep_going` once the test lets it.
     fn park_stream(usb: &MockTransport, device: &mut crate::Device, keep_going: bool) -> Parked {
-        usb.script_bulk(vec![BulkRead::Fill(1), BulkRead::WaitForStop]);
+        let reads = vec![BulkRead::Fill(1), BulkRead::WaitForStop];
+        park_stream_on(usb, device, keep_going, reads)
+    }
+
+    /// As [`park_stream`], with the reader waiting on the second of `reads`.
+    fn park_stream_on(
+        usb: &MockTransport,
+        device: &mut crate::Device,
+        keep_going: bool,
+        reads: Vec<BulkRead>,
+    ) -> Parked {
+        usb.script_bulk(reads);
         let (entered, first_block) = mpsc::channel();
         let (release, resume) = mpsc::channel::<()>();
         let (gone, consumer_gone) = mpsc::channel();
@@ -365,6 +417,86 @@ mod tests {
             });
             assert!(wake_requests(&shared) > 0);
             assert_eq!(usb.cancelled.load(Ordering::SeqCst), TRANSFER_COUNT);
+        });
+    }
+
+    /// How many transfers the reader has cancelled by the time it holds
+    /// the rest for the owner, or by the time it has cancelled any.
+    fn cancelled_before_the_hold(usb: &MockTransport, holding: &mpsc::Receiver<()>) -> usize {
+        let deadline = Instant::now() + WAIT;
+        loop {
+            let cancelled = usb.cancelled.load(Ordering::SeqCst);
+            if cancelled > 0 || holding.try_recv().is_ok() {
+                return cancelled;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "reader neither held nor cancelled"
+            );
+            std::thread::yield_now();
+        }
+    }
+
+    /// Stop from the owner with receiver OFF held in flight, and `stir` the
+    /// reader out of its wait. Returns how many transfers it cancelled
+    /// before OFF was done.
+    fn cancelled_during_off(
+        usb: &MockTransport,
+        device: &mut crate::Device,
+        stir: impl FnOnce(&StreamShared),
+    ) -> usize {
+        let shared = Arc::clone(&device.stream_workers().expect("workers").shared);
+        let held = shared.observe_reader_hold();
+        let (off, resume) = usb.pause_next_control();
+        std::thread::scope(|scope| {
+            let stop = scope.spawn(|| device.stop_rx());
+            off.recv_timeout(WAIT).expect("receiver OFF in flight");
+            stir(&shared);
+            let early = cancelled_before_the_hold(usb, &held);
+            resume.send(()).expect("finish OFF");
+            stop.join().expect("owner").expect("stop");
+            early
+        })
+    }
+
+    /// The stop reason is on record before receiver OFF, and a reader
+    /// whose thread is unparked for any reason then leaves its wait. It
+    /// must keep its transfers in flight until OFF is done, as C cancels
+    /// after OFF. The consumer has already gone here, and that must not
+    /// release the reader either.
+    #[test]
+    fn a_reader_that_sees_the_stop_before_off_holds_its_transfers() {
+        bounded(|| {
+            let (usb, mut device) = mock_device();
+            let parked = park_stream(&usb, &mut device, true);
+            let early = cancelled_during_off(&usb, &mut device, |shared| {
+                parked.resume();
+                parked
+                    .consumer_gone
+                    .recv_timeout(WAIT)
+                    .expect("consumer exit");
+                shared.reader_waker.wake();
+            });
+            assert_eq!(early, 0, "cancelled with receiver OFF in flight");
+            assert_eq!(usb.cancelled.load(Ordering::SeqCst), TRANSFER_COUNT);
+        });
+    }
+
+    /// A transfer that completes while receiver OFF is in flight takes the
+    /// reader out of its loop. It cancels the others only after OFF.
+    #[test]
+    fn a_transfer_that_completes_during_off_does_not_cancel_the_rest_early() {
+        bounded(|| {
+            let (usb, mut device) = mock_device();
+            let (gate, gated) = mpsc::channel();
+            let reads = vec![BulkRead::Fill(1), BulkRead::GatedFill(2, gate)];
+            park_stream_on(&usb, &mut device, true, reads).resume();
+            let early = cancelled_during_off(&usb, &mut device, |_| {
+                let complete = gated.recv_timeout(WAIT).expect("transfer in flight");
+                complete.send(()).expect("reader waiting");
+            });
+            assert_eq!(early, 0, "cancelled with receiver OFF in flight");
+            assert_eq!(usb.cancelled.load(Ordering::SeqCst), TRANSFER_COUNT - 1);
         });
     }
 

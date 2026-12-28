@@ -24,6 +24,11 @@ by crates.io publishes of `libairspy-rs`.
   receiver OFF follows at once. The C library notices such a stop at
   its next USB event
   ([#246](https://github.com/jasonherald/libairspy-rs/issues/246)).
+- A stop from the owner (`stop_rx`, or a dropped iterator or stream)
+  now always sends receiver OFF before the reader cancels its
+  transfers, as the C library does. Before, a transfer that completed
+  between the stop request and OFF let the reader cancel first
+  ([#246](https://github.com/jasonherald/libairspy-rs/issues/246)).
 
 ### Settings during a pull stream
 

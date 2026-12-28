@@ -58,6 +58,10 @@ const BACKLOG_TIME: Duration = Duration::from_millis(300);
 /// sit that out (#246).
 const STOP_LIMIT: Duration = Duration::from_millis(100);
 
+/// The longest that the first block of a new stream may take. The
+/// slowest rate delivers a block every 26 ms.
+const FIRST_BLOCK_LIMIT: Duration = Duration::from_secs(2);
+
 /// `airspy_set_lna_gain`'s clamp bound (`value > 14` in
 /// `airspyone_host` `libairspy/src/airspy.c`).
 const LNA_GAIN_MAX: u8 = 14;
@@ -125,7 +129,7 @@ fn timed_stop(device: &mut Device) -> Duration {
         })
         .expect("start");
     first_block
-        .recv_timeout(Duration::from_secs(2))
+        .recv_timeout(FIRST_BLOCK_LIMIT)
         .expect("first block");
     let started = Instant::now();
     device.stop_rx().expect("stop");

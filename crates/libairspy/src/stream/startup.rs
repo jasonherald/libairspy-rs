@@ -239,9 +239,17 @@ fn stop_before_delivery_discards_early_samples_and_drains_the_pool() {
         shared.streaming.store(true, Ordering::SeqCst);
         // Model a stop winning the race between readiness and first delivery.
         shared.request_stop();
+        let held = shared.observe_reader_hold();
         transport.script_initial(vec![BulkRead::Fill(1)]);
         let (ready, startup) = ReaderStartup::channel();
-        run_reader(&transport, &shared, BUFFER_SIZE, ready);
+        std::thread::scope(|scope| {
+            scope.spawn(|| run_reader(&transport, &shared, BUFFER_SIZE, ready));
+            // The reader keeps its transfers in flight until the owner has
+            // sent receiver OFF, which `shutdown` stands for here.
+            held.recv_timeout(WAIT).expect("reader holds its transfers");
+            assert_eq!(transport.cancelled.load(Ordering::SeqCst), 0);
+            shared.shutdown();
+        });
         startup.try_recv().expect("startup").expect("ready");
         assert!(shared.queue.state.lock().expect("queue").filled.is_empty());
         assert_eq!(transport.bulk_calls.lock().expect("mock lock").len(), 0);

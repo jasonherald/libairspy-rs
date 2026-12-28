@@ -17,6 +17,10 @@
 //! only. While the stream runs, the reader polls the endpoint through
 //! `stream::wake` instead, so that a stop ends its wait as well (#246).
 //!
+//! A stop reason on record ends the reader's loop. The reader then keeps
+//! its transfers in flight until the stream's live flag is clear, so
+//! that it cancels them after the owner's receiver OFF, as C does.
+//!
 //! [`nusb::Endpoint`]: https://docs.rs/nusb/0.2.10/nusb/struct.Endpoint.html
 
 use core::borrow::Borrow;
@@ -62,8 +66,9 @@ pub(crate) trait UsbTransport: Send + Sync + std::fmt::Debug {
 
     /// Run the whole bulk-streaming loop until `!shared.running()`,
     /// keeping [`TRANSFER_COUNT`] transfers in flight and pushing each
-    /// completed `buffer_size`-byte buffer into `shared.queue`. Return an
-    /// error only before reporting readiness. The caller handles rollback.
+    /// completed `buffer_size`-byte buffer into `shared.queue`. After the
+    /// loop, cancel the transfers once `shared.streaming` is clear. Return
+    /// an error only before reporting readiness. The caller handles rollback.
     fn run_bulk_stream(
         &self,
         endpoint: u8,
@@ -371,12 +376,28 @@ fn run_bulk_pool(
     }
 }
 
-/// Process the primed pool until a stop request or a terminal failure.
+/// Process the primed pool until a stop request or a terminal failure,
+/// then keep the other transfers in flight until the stream is released.
 fn read_transfers(
     ep: &mut impl BulkEndpoint,
     shared: &StreamShared,
     buffer_size: usize,
     early: Vec<Completion>,
+) {
+    let reader = shared.reader_wait();
+    take_completions(ep, shared, buffer_size, early, &reader);
+    // The caller cancels the transfers next. After a stop that the owner
+    // requested, that must follow receiver OFF, as it does in C.
+    reader.until_released();
+}
+
+/// Queue each full transfer and put it back in flight while the stream runs.
+fn take_completions(
+    ep: &mut impl BulkEndpoint,
+    shared: &StreamShared,
+    buffer_size: usize,
+    early: Vec<Completion>,
+    reader: &ReaderWait<'_>,
 ) {
     let mut run = ErrorRun::default();
     // The USB buffers for these snapshots are already back in flight.
@@ -385,9 +406,8 @@ fn read_transfers(
             return;
         }
     }
-    let reader = shared.reader_wait();
     while shared.running() {
-        let completion = ep.wait_running(&reader, EVENT_TIMEOUT);
+        let completion = ep.wait_running(reader, EVENT_TIMEOUT);
         let data = completion.as_ref().map(Borrow::borrow);
         if !shared.running() || !run.handle(data, shared, buffer_size) {
             break;
