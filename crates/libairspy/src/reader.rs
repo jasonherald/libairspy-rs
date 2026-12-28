@@ -100,12 +100,20 @@ impl BlockIter<'_> {
     /// (#236). What takes `&mut Device` stays out of reach: starting
     /// and stopping RX, the sample type and packing.
     ///
+    /// The reference lends all that takes `&self`, not the setters
+    /// alone: the register and GPIO calls and flash reads as well.
+    /// Flash writes and erases stay refused until RX is confirmed off.
+    /// Code that should receive samples and nothing more gets the
+    /// iterator as `impl Iterator<Item = OwnedTransfer>`, which has no
+    /// `device()`. The rule for bias power holds here too: dropping the
+    /// iterator stops RX and leaves the bias tee as it was set.
+    ///
     /// A `for` loop over the iterator keeps it borrowed until the loop
     /// ends. Reach the device between two loops, as below, or call
     /// `next()` in a `while let` loop.
     ///
     /// ```no_run
-    /// use libairspy_rs::{Device, Result};
+    /// use libairspy_rs::Device;
     ///
     /// /// Measure `dwell` blocks on each channel in turn, after `settle`
     /// /// blocks that may still hold samples of the channel before.
@@ -114,17 +122,29 @@ impl BlockIter<'_> {
     ///     channels: &[u32],
     ///     settle: usize,
     ///     dwell: usize,
-    /// ) -> Result<()> {
+    /// ) -> Result<(), Box<dyn std::error::Error>> {
     ///     let mut blocks = device.rx_blocks()?;
     ///     for &freq_hz in channels {
     ///         blocks.device().set_freq(freq_hz)?;
+    ///         let mut measured = 0;
     ///         for block in blocks.by_ref().skip(settle).take(dwell) {
     ///             // Measure `block.samples` here.
+    ///             measured += 1;
+    ///         }
+    ///         if measured < dwell {
+    ///             // RX ended early. Report why, and not a complete scan.
+    ///             let end = blocks.rx_termination();
+    ///             return Err(format!("RX ended at {freq_hz} Hz: {end:?}").into());
     ///         }
     ///     }
     ///     Ok(())
     /// }
     /// ```
+    ///
+    /// The count matters. `take` yields fewer blocks when RX ends, and a
+    /// loop that does not count them reports a complete scan. A scan
+    /// that is complete can still have lost samples. Check
+    /// [`Device::rx_termination`] once the iterator is dropped.
     ///
     /// A setter returns when the radio has answered its requests. Blocks
     /// that were already on their way hold samples from before the

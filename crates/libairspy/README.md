@@ -157,7 +157,7 @@ setters and `select_samplerate` take `&self`, so a scanner can stay with
 the pull API.
 
 ```rust
-use libairspy_rs::{Device, Result};
+use libairspy_rs::Device;
 
 /// Measure `dwell` blocks on each channel in turn, after `settle`
 /// blocks that may still hold samples of the channel before.
@@ -166,17 +166,29 @@ fn scan(
     channels: &[u32],
     settle: usize,
     dwell: usize,
-) -> Result<()> {
+) -> Result<(), Box<dyn std::error::Error>> {
     let mut blocks = device.rx_blocks()?;
     for &freq_hz in channels {
         blocks.device().set_freq(freq_hz)?;
+        let mut measured = 0;
         for block in blocks.by_ref().skip(settle).take(dwell) {
             // Measure `block.samples` here.
+            measured += 1;
+        }
+        if measured < dwell {
+            // RX ended early. Report why, and not a complete scan.
+            let end = blocks.rx_termination();
+            return Err(format!("RX ended at {freq_hz} Hz: {end:?}").into());
         }
     }
     Ok(())
 }
 ```
+
+Count the blocks, as the example does. `take` yields fewer when RX ends,
+and a loop that does not count them reports a complete scan. A complete
+scan can still have lost samples, so check [`rx_termination`][termination]
+once the adapter is gone.
 
 A `for` loop over the iterator keeps it borrowed until the loop ends.
 Reach the device between two loops, as above, or call `next()` in a
@@ -191,7 +203,15 @@ change. Nothing marks them, so the example discards `settle` blocks after
 each retune. See [`BlockIter::device`][lend] for the upper bound.
 
 Starting and stopping RX, the sample type and packing take `&mut Device`
-and stay out of reach while the adapter lives.
+and stay out of reach while the adapter lives. Everything that takes
+`&self` is in reach, not the setters alone: the register and GPIO calls
+and flash reads as well. Flash writes and erases stay refused until RX
+is confirmed off. To give other code the samples and nothing more, pass
+the adapter as `impl Iterator<Item = OwnedTransfer>` or as
+`impl Stream<Item = OwnedTransfer>`, which have no `device()`.
+
+Bias power stays your duty here too. Dropping the adapter stops RX and
+leaves the bias tee as it was set.
 
 The C library has no pull API. Its callback leaves the handle free for
 these calls, and `device()` gives the pull adapters the same.

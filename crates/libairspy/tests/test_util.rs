@@ -11,8 +11,8 @@ use std::time::{Duration, Instant};
 
 use libairspy_rs::commands::{Command, SampleType};
 use libairspy_rs::reader::{OwnedTransfer, SampleBlock};
-use libairspy_rs::test_util::SimulatedRadio;
-use libairspy_rs::{Error, ErrorKind, RxRetryCause, RxStopReason, TransferError};
+use libairspy_rs::test_util::{SimulatedRadio, VendorRequest};
+use libairspy_rs::{Device, Error, ErrorKind, RxRetryCause, RxStopReason, TransferError};
 
 /// A scripted block arrives at once. This only bounds a broken test.
 const WAIT: Duration = Duration::from_secs(5);
@@ -70,8 +70,40 @@ fn raw_bytes(transfer: OwnedTransfer) -> Vec<u8> {
     }
 }
 
+/// The channels, the discarded blocks and the measured blocks of the
+/// scan tests.
+const CHANNELS: [u32; 2] = [100_000_000, 101_000_000];
+const SETTLE: usize = 1;
+const DWELL: usize = 2;
+
+/// The scan loop of the example on `BlockIter::device`, copied so that
+/// the tests run what the documentation shows.
+fn scan(
+    device: &mut Device,
+    channels: &[u32],
+    settle: usize,
+    dwell: usize,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut blocks = device.rx_blocks()?;
+    for &freq_hz in channels {
+        blocks.device().set_freq(freq_hz)?;
+        let mut measured = 0;
+        for block in blocks.by_ref().skip(settle).take(dwell) {
+            // The example measures `block.samples` here.
+            drop(block);
+            measured += 1;
+        }
+        if measured < dwell {
+            // RX ended early. Report why, and not a complete scan.
+            let end = blocks.rx_termination();
+            return Err(format!("RX ended at {freq_hz} Hz: {end:?}").into());
+        }
+    }
+    Ok(())
+}
+
 /// Wait until the stream has ended by itself.
-fn wait_for_the_end(device: &libairspy_rs::Device) {
+fn wait_for_the_end(device: &Device) {
     let started = Instant::now();
     while device.is_streaming() {
         assert!(started.elapsed() < WAIT, "the stream did not end");
@@ -218,39 +250,58 @@ mod tests {
     }
 
     #[test]
-    fn a_scan_retunes_through_the_iterator_between_blocks() {
+    fn the_documented_scan_retunes_while_the_stream_runs() {
         bounded(|| {
-            // The loop of the example on `BlockIter::device`.
-            const SETTLE: usize = 1;
-            const DWELL: usize = 2;
-            let channels = [100_000_000_u32, 101_000_000];
             let radio = SimulatedRadio::r2();
             let mut device = radio.open();
-            radio.queue_blocks((SETTLE + DWELL) * channels.len());
-            let mut blocks = device.rx_blocks().expect("blocks");
+            radio.queue_blocks((SETTLE + DWELL) * CHANNELS.len());
             radio.take_requests();
-            for freq_hz in channels {
-                blocks.device().set_freq(freq_hz).expect("retune");
-                let measured = blocks.by_ref().skip(SETTLE).take(DWELL).count();
-                assert_eq!(measured, DWELL);
-            }
+            scan(&mut device, &CHANNELS, SETTLE, DWELL).expect("complete scan");
             assert_eq!(radio.queued_blocks(), 0);
-            assert!(blocks.device().is_streaming());
-            // The stream is still running, so its workers have sent
-            // nothing: the log holds the two retunes and no more.
-            let sent: Vec<_> = radio
-                .take_requests()
-                .into_iter()
-                .map(|request| (request.command, request.data))
+
+            let log = radio.take_requests();
+            let position = |wanted: &dyn Fn(&VendorRequest) -> bool| {
+                log.iter().position(wanted).expect("request in the log")
+            };
+            let receiver_on =
+                position(&|r| r.command == Command::ReceiverMode && r.value != RECEIVER_OFF);
+            let first_retune = position(&|r| r.command == Command::SetFreq);
+            assert!(receiver_on < first_retune, "{log:?}");
+            let last = log.last().expect("requests");
+            assert_eq!(
+                (last.command, last.value),
+                (Command::ReceiverMode, RECEIVER_OFF)
+            );
+            let tuned: Vec<_> = log
+                .iter()
+                .filter(|r| r.command == Command::SetFreq)
+                .map(|r| r.data.clone())
                 .collect();
             assert_eq!(
-                sent,
-                channels.map(|freq_hz| (Command::SetFreq, freq_hz.to_le_bytes().to_vec()))
+                tuned,
+                CHANNELS.map(|freq_hz| freq_hz.to_le_bytes().to_vec())
             );
-            drop(blocks);
+
             let report = device.rx_termination().expect("report");
             assert_eq!(report.reason, RxStopReason::Requested);
             assert_eq!(report.dropped_samples, Some(0));
+        });
+    }
+
+    #[test]
+    fn the_documented_scan_reports_a_stream_that_ends_early() {
+        bounded(|| {
+            let radio = SimulatedRadio::r2();
+            let mut device = radio.open();
+            // The first channel gets all its blocks. The stream fails
+            // behind the block that the second channel discards.
+            radio.queue_blocks(SETTLE + DWELL + SETTLE);
+            radio.fail_stream(TransferError::Disconnected);
+            let error = scan(&mut device, &CHANNELS, SETTLE, DWELL)
+                .expect_err("a scan without its blocks")
+                .to_string();
+            assert!(error.contains("101000000 Hz"), "{error}");
+            assert!(error.contains("Disconnected"), "{error}");
         });
     }
 

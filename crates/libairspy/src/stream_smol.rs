@@ -43,8 +43,10 @@ impl SmolTransferStream<'_> {
     /// The device that this stream reads from, for retuning and for the
     /// gain, AGC, bias and sample rate setters between two polls. See
     /// [`BlockIter::device`](crate::reader::BlockIter::device) for what
-    /// stays out of reach and for the blocks that were already on their
-    /// way (#236).
+    /// else the reference lends, what stays out of reach and the blocks
+    /// that were already on their way (#236). Pass the stream as
+    /// `impl Stream<Item = OwnedTransfer>` to code that should receive
+    /// samples and nothing more.
     ///
     /// These setters are blocking calls. Each one holds its thread until
     /// the radio has answered its USB control requests: one for most of

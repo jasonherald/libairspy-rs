@@ -356,6 +356,72 @@ mod streams {
         });
     }
 
+    /// The loop of the example on `AsyncTransferStream::device`, copied
+    /// so that the test runs what the documentation shows.
+    async fn hop(
+        device: &mut Device,
+        channels: &[u32],
+        settle: usize,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let mut stream = device.rx_stream_async().await?;
+        for &freq_hz in channels {
+            stream.device().set_freq(freq_hz)?;
+            for nth in 0..=settle {
+                let Some(block) = poll_fn(|cx| Pin::new(&mut stream).poll_next(cx)).await else {
+                    // RX ended early. Report why, and not a complete scan.
+                    let end = stream.rx_termination();
+                    let cleanup = stream.shutdown().await;
+                    return Err(format!("RX ended at {freq_hz} Hz: {end:?}, {cleanup:?}").into());
+                };
+                // The example measures the block for which `nth == settle`.
+                drop(block);
+                let _ = nth;
+            }
+        }
+        stream.shutdown().await?;
+        Ok(())
+    }
+
+    #[test]
+    fn documented_async_scan_reports_a_stream_that_ends_early() {
+        bounded(|| {
+            let (usb, mut device) = mock_device();
+            device.set_sample_type(SampleType::Raw).expect("RAW");
+            // A discarded and a measured block for the first channel, a
+            // discarded block for the second, and then the end.
+            usb.script_bulk(vec![
+                BulkRead::Fill(1),
+                BulkRead::Fill(2),
+                BulkRead::Fill(3),
+                BulkRead::FailAfterDelivery(TransferError::Disconnected),
+            ]);
+            let error = run(hop(&mut device, &[100_000_000, RETUNE_HZ], 1))
+                .expect_err("a scan without its blocks")
+                .to_string();
+            assert!(error.contains("101000000 Hz"), "{error}");
+            assert!(error.contains("Disconnected"), "{error}");
+            assert!(error.ends_with("Ok(())"), "{error}");
+            check_cleanup(&device, DISCONNECT);
+        });
+    }
+
+    #[test]
+    fn documented_async_scan_completes_and_shuts_down() {
+        bounded(|| {
+            let (usb, mut device) = mock_device();
+            device.set_sample_type(SampleType::Raw).expect("RAW");
+            usb.script_bulk(vec![
+                BulkRead::Fill(1),
+                BulkRead::Fill(2),
+                BulkRead::Fill(3),
+                BulkRead::Fill(4),
+                BulkRead::WaitForStop,
+            ]);
+            run(hop(&mut device, &[100_000_000, RETUNE_HZ], 1)).expect("complete scan");
+            check_cleanup(&device, RxStopReason::Requested);
+        });
+    }
+
     #[cfg(feature = "tokio")]
     #[test]
     fn tokio_lends_the_device_for_a_retune_between_blocks() {
