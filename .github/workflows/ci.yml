@@ -112,7 +112,14 @@ jobs:
       # The test runs above skip the one test that writes to a block
       # device, because opening one takes root. Run it on a loop device.
       - name: Test a capture to a block device
-        run: bash scripts/test_block_device.sh
+        run: |
+          bash scripts/test_block_device.sh
+          # Cargo passes when no test has the name. The script must not.
+          echo "Expecting the script to fail for a test that does not exist"
+          if bash scripts/test_block_device.sh capture::tests::named::no_such_test; then
+            echo "::error::The block-device script passed without a capture"
+            exit 1
+          fi
 
   feature-matrix:
     name: Feature combinations
