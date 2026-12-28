@@ -868,15 +868,36 @@ the legacy `argument error` line. Check the exit status before using a dump.
 Both GPIO tools check every `-w` or `--write` value before opening the
 radio. Use 0 for low and 1 for high with `airspy_gpio`. With
 `airspy_gpiodir`, 0 selects input and 1 selects output. Direction
-writes also require `--force`. Any other value is an argument error
-(exit status 2), even if an earlier write has a valid value.
+writes also require `--force`. Any other value ends the command with a
+line that quotes it, for example `error: -w "2" is not 0 or 1`, then
+usage and status 1, even if an earlier write has a valid value.
 
 A port or pin outside its range ends the command with the C tools'
 message, for example `Error parameter -p shall be between 0 and 7`,
 then usage and status 1. A negative number after `-p`, `-n` or `-w`
-is a value, as it is for `getopt` in the C tools. `-p -1` and `-n -1`
-get that message, and `-w -1` is refused like `-w 2`. Through 0.4.7
-the option parser answered `unexpected argument '-1' found` instead
+is a value, as it is for `getopt` in the C tools, so `-p -1`, `-n -1`
+and `-w -1` get these lines too. Through 0.4.7 the option parser
+answered `unexpected argument '-1' found` instead
+([#282](https://github.com/jasonherald/libairspy-rs/issues/282)).
+
+The C tools answer these mistakes differently, and the Rust tools
+differ from them on purpose. For a port or pin outside its range the
+C tools print the same message and their usage, and return status 0.
+For a `-w` value they send any number from 0 to 255 to the radio,
+print their usage alone for anything else, and return status 0 as
+well. A script cannot tell such a run from one that worked. The Rust
+tools send nothing but 0 or 1, say what is wrong with the value, and
+return status 1
+([#131](https://github.com/jasonherald/libairspy-rs/issues/131)).
+
+Through 0.4.7 the option parser refused a wrong `-w` value itself,
+with a message of its own on stderr, no usage and status 2. No other
+wrong port, pin, register or value in the GPIO and register tools was
+answered that way. That check was older than the validation of the
+whole command and had no other reason, so it is gone. The option
+parser still answers, with status 2, what it cannot read as a command
+at all: an unknown option, a missing value, or a serial number that is
+no number
 ([#282](https://github.com/jasonherald/libairspy-rs/issues/282)).
 
 Since 0.4.2, `Device::gpio_write` and `Device::gpiodir_write` return

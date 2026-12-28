@@ -64,10 +64,22 @@ by crates.io publishes of `libairspy-rs`.
   `-p`, `-n` and `-w` as the value, as `getopt` does in the C tools.
   `-p -1` and `-n -1` get the C tools' range message, such as
   `Error parameter -p shall be between 0 and 7`, then usage and
-  status 1. `-w -1` is refused like any other value that is not 0 or
-  1. The option parser used to answer `unexpected argument '-1' found`
-  for all three
+  status 1. The option parser used to answer `unexpected argument
+  '-1' found`
   ([#282](https://github.com/jasonherald/libairspy-rs/issues/282)).
+- A `-w` value other than 0 or 1 now ends both tools with a line that
+  quotes it, such as `error: -w "2" is not 0 or 1`, then usage and
+  status 1. That is how they answer a port or pin outside its range,
+  and how the register tools answer a wrong register or value. The
+  option parser used to refuse the value with a message of its own,
+  no usage and status 2. That check was older than the validation of
+  the whole command and had no other reason. The C tools send any
+  value from 0 to 255 to the radio, print their usage alone for
+  anything else, and return status 0 either way, as they do after
+  their range message. The README now says so, and why the Rust
+  tools differ
+  ([#131](https://github.com/jasonherald/libairspy-rs/issues/131),
+  [#282](https://github.com/jasonherald/libairspy-rs/issues/282)).
 
 ### Settings during a pull stream
 

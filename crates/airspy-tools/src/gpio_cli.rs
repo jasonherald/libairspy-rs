@@ -100,17 +100,21 @@ pub fn parse_u8(s: &str) -> Option<u8> {
     u8::try_from(value).ok()
 }
 
-// Both C tools document 0 and 1 in usage(). Keep the full byte
-// parser for register writes and port/pin selection.
-fn parse_gpio_value(raw: &str) -> Result<u8, &'static str> {
-    match parse_u8(raw) {
-        Some(value @ (0 | 1)) => Ok(value),
-        _ => Err("-w requires 0 or 1"),
-    }
+// Both C tools document 0 and 1 in usage(). They still send any byte
+// to the radio, and for text that is no byte they show usage alone
+// and return 0. Unlike them, refuse everything but 0 and 1: sending
+// such a value is wrong, and so is reporting success for a write
+// that was not made (#131).
+//
+// Keep the full byte parser for register writes and port/pin
+// selection.
+fn parse_gpio_value(raw: &str) -> Option<u8> {
+    parse_u8(raw).filter(|value| *value <= 1)
 }
 
 /// One option in command-line order. Retain the original decimal
-/// strings for replay, including writes already checked by clap.
+/// strings for replay. [`replay_ops`] judges them, so that every wrong
+/// number gets the tool's own line.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GpioOp {
     /// `-p <port>` — latch the port for later operations.
@@ -163,6 +167,12 @@ pub enum ReplayOutcome {
 
 impl ReplayOutcome {
     /// Preserve the C tools' usage rules and return status 1 on errors.
+    ///
+    /// Unlike `airspy_gpio.c`, `airspy_gpiodir.c`, `airspy_r820t.c` and
+    /// `airspy_si5351c.c`. Once the radio is open, they return 0 after
+    /// an error message and their usage, and only a failed close gives
+    /// `EXIT_FAILURE`. A script cannot tell a refused or failed command
+    /// from one that ran.
     pub fn finish(
         self,
         usage: impl FnOnce() -> io::Result<()>,
@@ -242,7 +252,11 @@ fn plan_gpio(ops: &[GpioOp], mode: GpioMode) -> Result<Vec<GpioAction>, String> 
                 (Some(port), Some(pin)) => ReadScope::PortPin(port, pin),
             })),
             GpioOp::Write(raw) => {
-                let value = parse_gpio_value(raw).map_err(|message| format!("error: {message}"))?;
+                // The C tools have no line for this, only their usage.
+                // Name the value, quoted as `airspy_si5351c` quotes its
+                // numbers: the quotes show what an eye would miss.
+                let value = parse_gpio_value(raw)
+                    .ok_or_else(|| format!("error: -w {raw:?} is not 0 or 1"))?;
                 let (Some(port), Some(pin)) = (port, pin) else {
                     return Err("error: -w requires -p and -n".into());
                 };
@@ -326,6 +340,13 @@ pub fn open_from_matches<D>(
 /// judge the number. Without this the parser would take `-1` for an
 /// option and answer with its own error, before the check that names
 /// the number (#282).
+///
+/// None of the three has a value parser. [`replay_ops`] judges every
+/// number before USB opens, so a wrong one gets the tool's own line,
+/// usage and status 1, whichever option it follows. Through 0.4.7 a
+/// value parser refused a wrong `-w` value with clap's message and
+/// status 2. It was older than the check of the whole command, and
+/// left `-w` with an answer unlike those of `-p` and `-n`.
 pub fn gpio_command(name: &'static str, about: &'static str) -> clap::Command {
     clap::Command::new(name)
         .about(about)
@@ -372,9 +393,6 @@ pub fn gpio_command(name: &'static str, about: &'static str) -> clap::Command {
                 .value_name("v")
                 .allow_negative_numbers(true)
                 .action(clap::ArgAction::Append)
-                // Check every write before opening USB. replay_ops also
-                // accepts operations constructed directly by callers.
-                .value_parser(|raw: &str| parse_gpio_value(raw).map(|_| raw.to_owned()))
                 .help("write the selection set by the last -p/-n with value<v>[0,1]"),
         )
         .arg(crate::serial_arg())
@@ -504,29 +522,31 @@ mod tests {
         // getopt hands "-1" to -p, -n and -w as their argument, and the
         // C tools then judge the number. A parser that took it for an
         // option would answer with its own error instead (#282).
-        for (flag, message) in [
-            ("-p", "Error parameter -p shall be between 0 and 7"),
-            ("-n", "Error parameter -n shall be between 0 and 31"),
+        for (args, message) in [
+            (
+                &["-p", "-1", "-r"][..],
+                "Error parameter -p shall be between 0 and 7",
+            ),
+            (
+                &["-n", "-1", "-r"][..],
+                "Error parameter -n shall be between 0 and 31",
+            ),
+            (
+                &["-p", "0", "-n", "1", "-w", "-1"][..],
+                r#"error: -w "-1" is not 0 or 1"#,
+            ),
+            (
+                &["-p", "0", "-n", "1", "--write", "-1"][..],
+                r#"error: -w "-1" is not 0 or 1"#,
+            ),
         ] {
             let matches = gpio_command("t", "t")
-                .try_get_matches_from(["t", flag, "-1", "-r"])
+                .try_get_matches_from(["t"].iter().chain(args))
                 .expect("parse");
-            let ops = ops_from_matches(&matches);
-            assert_eq!(ops.len(), 2, "{ops:?}");
-            let (outcome, log, out) = run(&ops);
-            assert_eq!(outcome, ReplayOutcome::Invalid);
-            assert_eq!(log, Vec::<String>::new());
+            let (outcome, log, out) = run(&ops_from_matches(&matches));
+            assert_eq!(outcome, ReplayOutcome::Invalid, "{args:?}");
+            assert_eq!(log, Vec::<String>::new(), "{args:?}");
             assert_eq!(out, [message]);
-        }
-        // -w has its check in the parser, which answers as it does for 2.
-        for write in ["-w", "--write"] {
-            let error = gpio_command("t", "t")
-                .try_get_matches_from(["t", "-p", "0", "-n", "1", write, "-1"])
-                .expect_err("a level below 0");
-            assert_eq!(error.kind(), clap::error::ErrorKind::ValueValidation);
-            let text = error.to_string();
-            assert!(text.contains("'-1'"), "{text}");
-            assert!(text.contains("-w requires 0 or 1"), "{text}");
         }
         // An option after one of them is still an option, and the first
         // lacks its value.
@@ -618,17 +638,31 @@ mod tests {
     }
 
     #[test]
-    fn gpio_parser_rejects_an_invalid_later_write_before_replay() {
-        for raw in ["2", "255", "256", "abc", "+2", "0x1", ""] {
-            let err = gpio_command("t", "t")
+    fn an_invalid_later_write_is_refused_before_the_earlier_one_runs() {
+        // The quotes show what an eye would miss.
+        for (raw, named) in [
+            ("2", r#""2""#),
+            ("255", r#""255""#),
+            ("256", r#""256""#),
+            ("abc", r#""abc""#),
+            ("+2", r#""+2""#),
+            ("0x1", r#""0x1""#),
+            ("1 ", r#""1 ""#),
+            ("", r#""""#),
+        ] {
+            let matches = gpio_command("t", "t")
                 .try_get_matches_from(["t", "-p", "0", "-n", "1", "-w", "1", "--write", raw])
-                .expect_err("invalid GPIO value");
-            assert!(err.to_string().contains("0 or 1"), "{raw:?}: {err}");
+                .expect("the tool judges the value, not the option parser");
+            let (outcome, log, out) = run(&ops_from_matches(&matches));
+            assert_eq!(outcome, ReplayOutcome::Invalid, "{raw:?}");
+            // Not even the valid write before it.
+            assert_eq!(log, Vec::<String>::new(), "{raw:?}");
+            assert_eq!(out, [format!("error: -w {named} is not 0 or 1")]);
         }
     }
 
     #[test]
-    fn gpio_replay_rejects_invalid_values_even_without_clap() {
+    fn gpio_replay_rejects_invalid_values_of_direct_callers() {
         for raw in ["2", "255", "256", "abc", "-1"] {
             let (outcome, log, out) = run(&[
                 GpioOp::Port("0".into()),
@@ -638,7 +672,7 @@ mod tests {
             ]);
             assert_eq!(outcome, ReplayOutcome::Invalid);
             assert_eq!(log, Vec::<String>::new());
-            assert_eq!(out, ["error: -w requires 0 or 1"]);
+            assert_eq!(out, [format!("error: -w {raw:?} is not 0 or 1")]);
         }
     }
 
