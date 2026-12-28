@@ -2,11 +2,15 @@
 //! Codacy's Lizard (which mis-lexes Rust char literals such as
 //! `.short('r')`) has nothing meaningful to swallow after it.
 
+use crate::calib_cli::CORRECTION_LIMIT_PPB;
+
 /// The `airspy_calibrate` clap command — C's `getopt(argc, argv,
 /// "rw:")`. Adds the same serial selector and confirmation gate
 /// as the firmware tool. Parse the correction strictly because
-/// C's `atoi` silently turned garbage into 0 before writing to flash.
+/// C's `atoi` silently turned garbage into 0 before writing to flash,
+/// and refuse one past [`CORRECTION_LIMIT_PPB`].
 pub fn calib_command() -> clap::Command {
+    let limit = i64::from(CORRECTION_LIMIT_PPB);
     clap::Command::new("airspy_calibrate")
         .about("Read or write the Airspy calibration record")
         .after_help(crate::flash_args::WRITE_NOTICE)
@@ -36,8 +40,10 @@ pub fn calib_command() -> clap::Command {
                 .value_name("calibration in ppb")
                 // getopt takes a negative optarg (-w -1500) natively.
                 .allow_negative_numbers(true)
-                .value_parser(clap::value_parser!(i32))
-                .help("Write and verify calibration in ppb (requires --force)"),
+                .value_parser(clap::value_parser!(i32).range(-limit..=limit))
+                .help(format!(
+                    "Write and verify calibration in ppb, from -{limit} to {limit} (requires --force)"
+                )),
         )
         .arg(
             clap::Arg::new("force")

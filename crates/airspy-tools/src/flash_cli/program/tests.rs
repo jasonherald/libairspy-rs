@@ -6,6 +6,9 @@ use crate::flash_cli::fake::{
 };
 use libairspy_rs::{Error, ErrorKind, TransferError};
 
+const FIRMWARE_ADVICE: &str = "Firmware may be incomplete. Keep the radio powered. Check the image and backup before retrying.";
+const CALIBRATION_ADVICE: &str = "Calibration may be incomplete. The previous record was printed before the erase. Read the record with -r before retrying.";
+
 fn record() -> [u8; CALIB_LEN] {
     Calib {
         header: CALIB_HEADER,
@@ -72,7 +75,7 @@ fn detects_corruption_of_header_timestamp_and_signed_correction() {
             replace(flash.open(), Target::Calibration, &record(), || Ok(())).expect_err("mismatch");
         assert!(error.contains(&format!("verification mismatch at 0x{at:06X}")));
         assert_eq!(flash.releases, 1);
-        assert!(error.contains("backup"));
+        assert!(error.ends_with(CALIBRATION_ADVICE), "{error}");
         assert_eq!(flash.erases, 1);
         assert_eq!(flash.reads, [RECORD_TRANSFER]);
     }
@@ -96,9 +99,14 @@ fn compares_after_the_final_write_and_reports_the_first_bad_byte() {
 
 #[test]
 fn erase_and_program_failures_prevent_verification() {
-    for (target, data, address) in [
-        (Target::Firmware, image(IMAGE_LEN), 0),
-        (Target::Calibration, record().to_vec(), RECORD_ADDRESS),
+    for (target, data, address, advice) in [
+        (Target::Firmware, image(IMAGE_LEN), 0, FIRMWARE_ADVICE),
+        (
+            Target::Calibration,
+            record().to_vec(),
+            RECORD_ADDRESS,
+            CALIBRATION_ADVICE,
+        ),
     ] {
         for (fault, stage, writes) in [
             (Fault::Erase, "erase", 0),
@@ -111,7 +119,7 @@ fn erase_and_program_failures_prevent_verification() {
             assert!(error.contains(&format!("{stage} failed at 0x{address:06X}")));
             assert_eq!(flash.off_attempts, 1);
             assert_eq!(flash.releases, 1);
-            assert!(error.contains("backup"));
+            assert!(error.ends_with(advice), "{error}");
             assert_eq!(flash.erases, 1);
             assert_eq!(flash.writes.len(), writes);
             assert_eq!(flash.reads, []);
@@ -123,17 +131,12 @@ fn erase_and_program_failures_prevent_verification() {
 fn a_write_that_gets_no_answer_reports_the_address_and_the_recovery_advice() {
     let timeout = Error::Transfer(TransferError::Cancelled);
     for (target, data, address, advice) in [
-        (
-            Target::Firmware,
-            image(IMAGE_LEN),
-            0,
-            "Firmware may be incomplete. Keep the radio powered. Check the image and backup before retrying.",
-        ),
+        (Target::Firmware, image(IMAGE_LEN), 0, FIRMWARE_ADVICE),
         (
             Target::Calibration,
             record().to_vec(),
             RECORD_ADDRESS,
-            "Calibration may be incomplete. Check the record against your backup before retrying.",
+            CALIBRATION_ADVICE,
         ),
     ] {
         let mut flash = FakeFlash::new();
@@ -153,9 +156,19 @@ fn a_write_that_gets_no_answer_reports_the_address_and_the_recovery_advice() {
 
 #[test]
 fn short_read_or_disconnect_is_a_verification_failure_without_retry() {
-    for (target, data, at) in [
-        (Target::Firmware, image(IMAGE_LEN), 2 * PAGE),
-        (Target::Calibration, record().to_vec(), RECORD_ADDRESS),
+    for (target, data, at, advice) in [
+        (
+            Target::Firmware,
+            image(IMAGE_LEN),
+            2 * PAGE,
+            FIRMWARE_ADVICE,
+        ),
+        (
+            Target::Calibration,
+            record().to_vec(),
+            RECORD_ADDRESS,
+            CALIBRATION_ADVICE,
+        ),
     ] {
         for (fault, detail) in [
             (Fault::ShortRead(at), "transfer length mismatch"),
@@ -168,7 +181,7 @@ fn short_read_or_disconnect_is_a_verification_failure_without_retry() {
             assert!(error.contains(detail));
             assert_eq!(flash.off_attempts, 1);
             assert_eq!(flash.releases, 1);
-            assert!(error.contains("backup"));
+            assert!(error.ends_with(advice), "{error}");
             assert_eq!(flash.erases, 1);
             assert_eq!(flash.reads, flash.writes);
         }

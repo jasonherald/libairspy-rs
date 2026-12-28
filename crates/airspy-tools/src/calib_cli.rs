@@ -16,6 +16,18 @@ pub const CALIB_LEN: usize = 12;
 /// sector 2 (calibration)" message (`airspy_calibrate.c`).
 pub const CALIB_SECTOR: u16 = 2;
 
+/// The largest correction that `airspy_calibrate -w` writes, in either
+/// direction: 1000 ppm, a thousandth of the frequency.
+///
+/// Deviation: `airspy_calibrate.c` writes any `int` that `atoi`
+/// returns. Quartz references are specified in parts per million,
+/// and the loosest of them stay near 100 ppm over tolerance,
+/// temperature and age. A correction ten times that does not come
+/// from a measurement. It is a typing error or a number in another
+/// unit, and the erase before the write cannot be undone (#247).
+/// Reading is not limited: `-r` shows whatever the record holds.
+pub const CORRECTION_LIMIT_PPB: i32 = 1_000_000;
+
 /// `airspy_calib_t` in `airspy_calibrate.c`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Calib {
@@ -155,6 +167,28 @@ mod tests {
         ] {
             assert!(calib_command().try_get_matches_from(args).is_err());
         }
+    }
+
+    #[test]
+    fn the_parser_names_the_range_of_a_correction_and_help_states_it() {
+        assert_eq!(CORRECTION_LIMIT_PPB, 1_000_000);
+        for correction in ["1000001", "-1000001", "2147483647", "-2147483648"] {
+            let error = calib_command()
+                .try_get_matches_from(["t", "-w", correction, "--force"])
+                .expect_err("implausible correction");
+            assert_eq!(error.kind(), clap::error::ErrorKind::ValueValidation);
+            let message = error.to_string();
+            assert!(message.contains(correction), "{message}");
+            assert!(message.contains("-1000000..=1000000"), "{message}");
+        }
+        for correction in [1_000_000, -1_000_000, 0] {
+            let matches = calib_command()
+                .try_get_matches_from(["t", "-w", &correction.to_string(), "--force"])
+                .expect("parse");
+            assert_eq!(matches.get_one::<i32>("write"), Some(&correction));
+        }
+        let help = calib_command().render_help().to_string();
+        assert!(help.contains("-1000000 to 1000000"), "{help}");
     }
 
     #[test]

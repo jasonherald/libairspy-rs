@@ -51,7 +51,7 @@ mod tests {
     }
 
     fn registers(pipe: &mut impl Write) -> io::Result<ExitCode> {
-        let args = reg_command("t", "test", false)
+        let args = reg_command("t", "test", "config", false)
             .try_get_matches_from(["t", "-r", "-n", "5", "-w", "1"])
             .expect("parse register command");
         run_reg_command(

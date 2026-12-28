@@ -27,24 +27,27 @@ pub struct RegToolSpec {
     pub register_max: u8,
     /// First writable register. Lower addresses remain available for reads.
     pub write_min: u8,
-    /// `airspy_r820t.c` prints range messages for `-n` and `-w`;
-    /// `airspy_si5351c.c`'s `parse_int` failures are silent (the
-    /// loop just breaks into `usage()`).
-    pub print_messages: bool,
+    /// `airspy_r820t.c` has a range message for `-n` and for `-w`,
+    /// and the tool prints them as the C tool does.
+    /// `airspy_si5351c.c` has none. Its `parse_int` shows usage alone
+    /// for text that is not a number, and a number over 255 loses its
+    /// upper bits. Deviation: without a C text the tool names the
+    /// rejected number and the range itself (#242).
+    pub c_range_messages: bool,
 }
 
 /// R820T selectors include the status registers for reads only.
 pub const R820T_SPEC: RegToolSpec = RegToolSpec {
     register_max: R820T_REGISTER_MAX,
     write_min: R820T_WRITE_MIN,
-    print_messages: true,
+    c_range_messages: true,
 };
 
 /// `airspy_si5351c.c`'s behavior.
 pub const SI5351C_SPEC: RegToolSpec = RegToolSpec {
     register_max: u8::MAX,
     write_min: 0,
-    print_messages: false,
+    c_range_messages: false,
 };
 
 /// One replayed occurrence of the C getopt loop's options, in
@@ -94,16 +97,19 @@ pub enum RegAction<R> {
     Config,
 }
 
-// The Si5351C tool shows usage alone for a bad number. Both tools
-// diagnose an attempt to write without a register.
+// Every rejection comes with the line that says why. The quotes around
+// a number that the Si5351C tool rejects show a space after it.
 fn plan_registers(
     spec: RegToolSpec,
     ops: &[RegOp],
-) -> Result<Vec<RegAction<RegReadScope>>, Option<String>> {
-    let parse = |raw: &str, flag: &str, max| {
+) -> Result<Vec<RegAction<RegReadScope>>, String> {
+    let parse = |raw: &str, flag: &str, what: &str, max| {
         parse_u8(raw).filter(|v| *v <= max).ok_or_else(|| {
-            spec.print_messages
-                .then(|| format!("Error parameter {flag} shall be between 0 and {max}"))
+            if spec.c_range_messages {
+                format!("Error parameter {flag} shall be between 0 and {max}")
+            } else {
+                format!("error: {flag} {raw:?} is not {what} between 0 and {max}")
+            }
         })
     };
     let mut register = None;
@@ -111,19 +117,19 @@ fn plan_registers(
     for op in ops {
         match op {
             RegOp::Register(raw) => {
-                register = Some(parse(raw, "-n", spec.register_max)?);
+                register = Some(parse(raw, "-n", "a register", spec.register_max)?);
             }
             RegOp::Read => actions.push(RegAction::Read(
                 register.map_or(RegReadScope::All, RegReadScope::Single),
             )),
             RegOp::Write(raw) => {
-                let value = parse(raw, "-w", u8::MAX)?;
-                let target = register.ok_or_else(|| Some("error: -w requires -n".into()))?;
+                let value = parse(raw, "-w", "a value", u8::MAX)?;
+                let target = register.ok_or("error: -w requires -n")?;
                 if target < spec.write_min {
-                    return Err(Some(format!(
+                    return Err(format!(
                         "error: -w requires a register between {} and {}",
                         spec.write_min, spec.register_max
-                    )));
+                    ));
                 }
                 actions.push(RegAction::Write(target, value));
             }
@@ -149,9 +155,7 @@ pub fn replay_reg_ops<D, W: Write>(
     let actions = match plan_registers(spec, ops) {
         Ok(actions) => actions,
         Err(message) => {
-            if let Some(message) = message {
-                writeln!(out, "{message}")?;
-            }
+            writeln!(out, "{message}")?;
             return Ok(ReplayOutcome::Invalid);
         }
     };
@@ -193,7 +197,16 @@ pub fn run_reg_command<D, W: Write>(
 /// `getopt_long(argc, argv, "cn:rw:s:", long_options, ...)` table.
 /// `serial_long` mirrors the C difference: `airspy_si5351c.c` lists
 /// a `--serial` long option, `airspy_r820t.c` has only `-s`.
-pub fn reg_command(name: &'static str, about: &'static str, serial_long: bool) -> clap::Command {
+///
+/// `config_help` says what `-c` does in this tool. One tool writes
+/// registers with it and the other only reads them, so the two cannot
+/// share a text (#242).
+pub fn reg_command(
+    name: &'static str,
+    about: &'static str,
+    config_help: &str,
+    serial_long: bool,
+) -> clap::Command {
     let mut serial = crate::serial_arg();
     if serial_long {
         serial = serial.long("serial");
@@ -207,42 +220,54 @@ pub fn reg_command(name: &'static str, about: &'static str, serial_long: bool) -
                 .action(clap::ArgAction::Help)
                 .help("Print help"),
         )
-        .arg(
-            // Zero-value append so every occurrence keeps its index.
-            clap::Arg::new("config")
-                .short('c')
-                .long("config")
-                .action(clap::ArgAction::Append)
-                .num_args(0)
-                .default_missing_value("c")
-                .help("the tool-specific configuration operation"),
-        )
-        .arg(
-            clap::Arg::new("register")
-                .short('n')
-                .long("register")
-                .value_name("n")
-                .action(clap::ArgAction::Append)
-                .help("set register number for subsequent read/write operations"),
-        )
-        .arg(
-            clap::Arg::new("read")
-                .short('r')
-                .long("read")
-                .action(clap::ArgAction::Append)
-                .num_args(0)
-                .default_missing_value("r")
-                .help("read register specified by last -n argument, or all registers"),
-        )
-        .arg(
-            clap::Arg::new("write")
-                .short('w')
-                .long("write")
-                .value_name("v")
-                .action(clap::ArgAction::Append)
-                .help("write register specified by last -n argument with value <v>"),
-        )
+        .args(operation_args(config_help))
         .arg(serial)
+}
+
+/// `-c`, `-n`, `-r` and `-w`, in the order of `--help`. Each is an
+/// append, so that every occurrence keeps its index. `-c` and `-r`
+/// take no value.
+///
+/// `-n` and `-w` accept a negative number as their value. `getopt`
+/// hands `-1` to them as their argument, and the C tools then judge
+/// the number. Without this the parser would take `-1` for an option
+/// and answer with its own error, before the range check that names
+/// the number (#242).
+///
+/// This builder stands after [`reg_command`] and returns a `Vec` for
+/// the reason that `flash_args` gives: Codacy's Lizard misreads the
+/// char literals and may count what follows them into one function.
+fn operation_args(config_help: &str) -> Vec<clap::Arg> {
+    vec![
+        clap::Arg::new("config")
+            .short('c')
+            .long("config")
+            .action(clap::ArgAction::Append)
+            .num_args(0)
+            .default_missing_value("c")
+            .help(config_help.to_owned()),
+        clap::Arg::new("register")
+            .short('n')
+            .long("register")
+            .value_name("n")
+            .allow_negative_numbers(true)
+            .action(clap::ArgAction::Append)
+            .help("set register number for subsequent read/write operations"),
+        clap::Arg::new("read")
+            .short('r')
+            .long("read")
+            .action(clap::ArgAction::Append)
+            .num_args(0)
+            .default_missing_value("r")
+            .help("read register specified by last -n argument, or all registers"),
+        clap::Arg::new("write")
+            .short('w')
+            .long("write")
+            .value_name("v")
+            .allow_negative_numbers(true)
+            .action(clap::ArgAction::Append)
+            .help("write register specified by last -n argument with value <v>"),
+    ]
 }
 
 /// Recover the C getopt loop's op sequence in command-line order
@@ -312,7 +337,7 @@ mod tests {
 
     #[test]
     fn reg_ops_recover_command_line_order() {
-        let matches = reg_command("t", "t", true)
+        let matches = reg_command("t", "t", "c", true)
             .try_get_matches_from(["t", "-n", "10", "-w", "22", "-c", "-n", "12", "-r"])
             .expect("parse");
         assert_eq!(
@@ -327,12 +352,12 @@ mod tests {
         );
         // r820t has no --serial long option; si5351c does.
         assert!(
-            reg_command("t", "t", false)
+            reg_command("t", "t", "c", false)
                 .try_get_matches_from(["t", "--serial", "0x1"])
                 .is_err()
         );
         assert!(
-            reg_command("t", "t", true)
+            reg_command("t", "t", "c", true)
                 .try_get_matches_from(["t", "--serial", "0x1"])
                 .is_ok()
         );
@@ -342,7 +367,7 @@ mod tests {
     fn repeated_flag_occurrences_keep_their_indices() {
         // -r and -c are zero-value appends so every occurrence keeps
         // its own clap index; interleavings replay in order.
-        let matches = reg_command("t", "t", true)
+        let matches = reg_command("t", "t", "c", true)
             .try_get_matches_from(["t", "-r", "-c", "-n", "5", "-r", "-c"])
             .expect("parse");
         assert_eq!(
@@ -358,12 +383,44 @@ mod tests {
     }
 
     #[test]
+    fn a_negative_number_is_a_value_and_reaches_the_range_check() {
+        // getopt hands "-1" to -n and -w as their argument, and the C
+        // tools then judge the number. A parser that took it for an
+        // option would answer with its own error instead (#242).
+        let matches = reg_command("t", "t", "c", true)
+            .try_get_matches_from(["t", "-n", "-1", "-r", "--write", "-1"])
+            .expect("parse");
+        let ops = reg_ops_from_matches(&matches);
+        assert_eq!(
+            ops,
+            [
+                RegOp::Register("-1".into()),
+                RegOp::Read,
+                RegOp::Write("-1".into()),
+            ]
+        );
+        let (outcome, log, out) = run(SI5351C_SPEC, &ops);
+        assert_eq!(outcome, ReplayOutcome::Invalid);
+        assert_eq!(log, Vec::<String>::new());
+        assert_eq!(
+            out,
+            [r#"error: -n "-1" is not a register between 0 and 255"#]
+        );
+        // An option after -n is still an option, and -n lacks its value.
+        assert!(
+            reg_command("t", "t", "c", true)
+                .try_get_matches_from(["t", "-n", "-r"])
+                .is_err()
+        );
+    }
+
+    #[test]
     fn register_specs_keep_tuner_and_clock_limits_separate() {
         assert_eq!(
             (
                 R820T_SPEC.register_max,
                 R820T_SPEC.write_min,
-                R820T_SPEC.print_messages
+                R820T_SPEC.c_range_messages
             ),
             (31, 5, true)
         );
@@ -371,7 +428,7 @@ mod tests {
             (
                 SI5351C_SPEC.register_max,
                 SI5351C_SPEC.write_min,
-                SI5351C_SPEC.print_messages
+                SI5351C_SPEC.c_range_messages
             ),
             (255, 0, false)
         );
@@ -484,21 +541,40 @@ mod tests {
     }
 
     #[test]
-    fn si5351c_parse_failures_are_silent_and_reject_truncation() {
+    fn si5351c_names_a_rejected_number_and_the_range_it_missed() {
         // airspy_si5351c.c's parse_int has no range check and casts
-        // long to uint8 (-n 300 would poke register 44); deviation:
-        // out-of-range rejects, silently like C's parse failures.
+        // long to uint8, so -n 300 would read register 44. A parse
+        // failure there prints usage alone. Deviation: both are
+        // rejected, with the number and the range named (#242).
         let (o, log, out) = run(SI5351C_SPEC, &[RegOp::Register("300".into()), RegOp::Read]);
         assert_eq!(o, ReplayOutcome::Invalid);
         assert_eq!(log, Vec::<String>::new());
-        assert_eq!(out, Vec::<String>::new());
-
-        let (o, _, out) = run(
-            SI5351C_SPEC,
-            &[RegOp::Register("10".into()), RegOp::Write("abc".into())],
+        assert_eq!(
+            out,
+            [r#"error: -n "300" is not a register between 0 and 255"#]
         );
-        assert_eq!(o, ReplayOutcome::Invalid);
-        assert_eq!(out, Vec::<String>::new());
+
+        // The quotes show what an eye would miss.
+        for (value, named) in [
+            ("abc", r#""abc""#),
+            ("256", r#""256""#),
+            ("-1", r#""-1""#),
+            ("7 ", r#""7 ""#),
+            ("", r#""""#),
+        ] {
+            let (o, log, out) = run(
+                SI5351C_SPEC,
+                &[RegOp::Register("10".into()), RegOp::Write(value.into())],
+            );
+            assert_eq!(o, ReplayOutcome::Invalid);
+            assert_eq!(log, Vec::<String>::new());
+            assert_eq!(
+                out,
+                [format!(
+                    "error: -w {named} is not a value between 0 and 255"
+                )]
+            );
+        }
 
         // Register 255 is a valid si5351c register (no C range check).
         let (o, log, _) = run(SI5351C_SPEC, &[RegOp::Register("255".into()), RegOp::Read]);

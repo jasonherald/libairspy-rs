@@ -802,6 +802,20 @@ addresses before sending a USB request. Si5351C register addresses
 and write values for both chips still span 0–255. Use decimal numbers
 for `-n` and `-w` in both register tools.
 
+A number outside its range ends the command with a line that says why.
+`airspy_r820t` prints the C tool's message, which gives the range.
+`airspy_si5351c` quotes the number and gives the range, for example
+`error: -n "300" is not a register between 0 and 255`. The C tool has
+no message there. It shows usage alone for text that is not a number,
+and for `-n 300` it reads register 44. A negative number is a value
+too, as it is for `getopt` in the C tools, so `-n -1` and `-w -1` get
+the same line.
+
+`-c` does something different in each tool, and `--help` says what. In
+`airspy_r820t` it writes the default tuner values to registers 5–31. In
+`airspy_si5351c` it reads registers and prints the clock configuration,
+and writes nothing.
+
 `airspy_si5351c -c` reports MS0 through MS7 in order, assuming an 800 MHz
 PLL. MS0 through MS5 use separate fractional register blocks. MS6 and MS7
 each read the shared integer block. If a denominator is zero, the command
@@ -845,9 +859,22 @@ before erasing. Reads by serial use the same identity checks before
 displaying a record or opening a backup file. Reads without a serial
 still use the first available board.
 
-The calibration writer prints the planned timestamp and correction
-before erasing sector 2. It reads back all 12 bytes and compares the
-header, timestamp and correction. Check the exit status for success.
+The calibration writer reads the record that sector 2 holds and prints
+it, then the planned timestamp and correction, and only then erases. The
+tool keeps no other copy of the old record. If the write fails, the
+output has the old correction, which `-w` can write again if it is in
+the range below. A sector without the record's header is printed as its
+12 bytes. If the record cannot be read, the tool stops without erasing.
+After the write it reads back all 12 bytes and compares the header,
+timestamp and correction. Check the exit status for success.
+
+`-w` takes a correction from -1000000 to 1000000 ppb, which is 1000 ppm
+either way. The C tool writes any number. Quartz references stay within
+about 100 ppm of their frequency, so the tool takes a larger correction
+for a typing error or a number in another unit. `-r` is not limited and
+shows whatever the record holds. A record with a larger correction,
+written by the C tool or by a release before this limit, is printed
+like any other, and this tool does not write that correction again.
 
 ### Interrupting a write
 
@@ -879,14 +906,21 @@ Close radio applications, connect only the intended Airspy and check its
 serial with `airspy_info`. Pass that serial to `airspy_spiflash` with `-s`
 and a `0x` prefix for hexadecimal values.
 
-`airspy_spiflash -r` requires an unused filename by default. The tool
-reads the requested range into memory, writes it to a temporary file
-beside the destination, then flushes and syncs that file before publishing
-it. If a read or save fails, the previous backup stays in place.
+`airspy_spiflash -r` requires an unused filename by default. Before it
+opens the radio, the tool checks that it can create a file in the
+destination's directory. A directory that is missing or takes no new
+file ends the command there. The tool then reads the requested range
+into memory, writes it to a temporary file beside the destination, and
+flushes and syncs that file before publishing it. If a read or save
+fails, the previous backup stays in place.
 
 Use `--overwrite` with `-r` only to replace an existing regular file.
-Replacement installs a new file, so the old file's permissions and other
-metadata may change. Use a trusted directory and avoid concurrent
+The tool does not replace a file that you may not write. Make such a
+file writable or choose another name. On Unix the system is asked
+whether the user may write the file, so group rights and ACLs count and
+root can replace any file. Elsewhere the file's read-only attribute
+decides. Replacement installs a new file, so the old file's permissions
+and other metadata may change. Use a trusted directory and avoid concurrent
 replacements. A name that was unused when the read started remains
 protected if another process creates it. The tool rejects symbolic links
 as destinations. `--force` only confirms a firmware write.
