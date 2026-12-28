@@ -843,6 +843,14 @@ radio. Use 0 for low and 1 for high with `airspy_gpio`. With
 writes also require `--force`. Any other value is an argument error
 (exit status 2), even if an earlier write has a valid value.
 
+A port or pin outside its range ends the command with the C tools'
+message, for example `Error parameter -p shall be between 0 and 7`,
+then usage and status 1. A negative number after `-p`, `-n` or `-w`
+is a value, as it is for `getopt` in the C tools. `-p -1` and `-n -1`
+get that message, and `-w -1` is refused like `-w 2`. Through 0.4.7
+the option parser answered `unexpected argument '-1' found` instead
+([#282](https://github.com/jasonherald/libairspy-rs/issues/282)).
+
 Since 0.4.2, `Device::gpio_write` and `Device::gpiodir_write` return
 `Error::InvalidParam` for values above 1 without issuing a USB request.
 

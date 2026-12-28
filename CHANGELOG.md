@@ -31,6 +31,17 @@ by crates.io publishes of `libairspy-rs`.
   R2 this order makes a stop about 0.3 ms slower
   ([#246](https://github.com/jasonherald/libairspy-rs/issues/246)).
 
+### GPIO tool messages
+
+- `airspy_gpio` and `airspy_gpiodir` now take a negative number after
+  `-p`, `-n` and `-w` as the value, as `getopt` does in the C tools.
+  `-p -1` and `-n -1` get the C tools' range message, such as
+  `Error parameter -p shall be between 0 and 7`, then usage and
+  status 1. `-w -1` is refused like any other value that is not 0 or
+  1. The option parser used to answer `unexpected argument '-1' found`
+  for all three
+  ([#282](https://github.com/jasonherald/libairspy-rs/issues/282)).
+
 ### Settings during a pull stream
 
 - The blocking iterator and the three async streams now have a
