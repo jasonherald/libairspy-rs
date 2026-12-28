@@ -9,6 +9,20 @@ by crates.io publishes of `libairspy-rs`.
 
 ## [Unreleased]
 
+## [0.4.7] - 2026-12-27
+
+This release lets a flash write wait for the erase before it, and
+makes `airspy_rx` wait for a recording's storage and report what it
+did not store. The driver's API is unchanged, so existing code
+compiles unchanged. One behaviour of the driver changes: a flash
+request waits up to five seconds for an answer, where it waited
+500 ms. The minimum Rust version remains 1.95. Only the driver is
+published to crates.io. The eight CLI tools ship in the tagged
+workspace. `airspy_spiflash` and `airspy_calibrate` get the longer
+wait. `airspy_rx` no longer fails a complete capture because a file
+on stdout or a block device was slow to close, and returns status 1
+where a recording was not stored. The other tools behave as before.
+
 ### Flash request timeout
 
 - Flash requests now wait up to five seconds for an answer. The C
