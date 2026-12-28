@@ -148,6 +148,44 @@ and drop. Device open, configuration, `prepare_rx()`, [`stop_rx()`][stop] and
 ordinary device destruction can also block. Keep those operations off
 the executor. Stop a synchronous callback session before switching APIs.
 
+### Retuning while pulling blocks
+
+The blocking iterator and the three async streams borrow the device
+mutably until they are dropped or shut down. Each has a `device()` method
+that reaches the device meanwhile. `set_freq`, the gain, AGC and bias
+setters and `select_samplerate` take `&self`, so a scanner can stay with
+the pull API.
+
+```rust
+use libairspy_rs::{Device, Result};
+
+/// Receive `dwell` blocks on each channel in turn.
+fn scan(device: &mut Device, channels: &[u32], dwell: usize) -> Result<()> {
+    let mut blocks = device.rx_blocks()?;
+    for &freq_hz in channels {
+        blocks.device().set_freq(freq_hz)?;
+        for block in blocks.by_ref().take(dwell) {
+            // Measure `block.samples` here.
+        }
+    }
+    Ok(())
+}
+```
+
+A `for` loop over the iterator keeps it borrowed until the loop ends.
+Reach the device between two loops, as above, or call `next()` in a
+`while let` loop. With a stream, call `device()` between two polls.
+
+A setter returns when the radio has answered the request, and it blocks
+its thread until then. Blocks that were already on their way hold samples
+from before the change. Nothing marks them, so discard blocks after a
+retune. See [`BlockIter::device`][lend] for the upper bound. Starting and
+stopping RX, the sample type and packing take `&mut Device` and stay out
+of reach while the adapter lives.
+
+The C library has no pull API. Its callback leaves the handle free for
+these calls, and `device()` gives the pull adapters the same.
+
 ### Counting lost samples
 
 The iterator and async streams allocate and copy a sample vector per
@@ -588,6 +626,7 @@ for upstream attribution.
 [verified]: https://docs.rs/libairspy-rs/latest/libairspy_rs/device/struct.Device.html#method.open_verified
 [rate]: https://docs.rs/libairspy-rs/latest/libairspy_rs/device/struct.Device.html#method.select_samplerate
 [blocks]: https://docs.rs/libairspy-rs/latest/libairspy_rs/device/struct.Device.html#method.rx_blocks
+[lend]: https://docs.rs/libairspy-rs/latest/libairspy_rs/reader/struct.BlockIter.html#method.device
 [callback]: https://docs.rs/libairspy-rs/latest/libairspy_rs/device/struct.Device.html#method.start_rx
 [tokio]: https://docs.rs/libairspy-rs/latest/libairspy_rs/device/struct.Device.html#method.rx_stream_tokio
 [smol]: https://docs.rs/libairspy-rs/latest/libairspy_rs/device/struct.Device.html#method.rx_stream_smol

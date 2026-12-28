@@ -87,6 +87,51 @@ impl BlockIter<'_> {
     pub fn rx_termination(&self) -> Option<crate::RxTermination> {
         self.device.rx_termination()
     }
+
+    /// The device that this iterator reads from, for the settings that
+    /// may change during a stream: [`Device::set_freq`], the gain, AGC
+    /// and bias setters and [`Device::select_samplerate`] all take
+    /// `&self`.
+    ///
+    /// The iterator borrows the device mutably, so without this the
+    /// radio could not be retuned before the iterator was dropped. The
+    /// C library has no pull API. With its callback the handle stays
+    /// free for these calls, and this gives a pull adapter the same
+    /// (#236). What takes `&mut Device` stays out of reach: starting
+    /// and stopping RX, the sample type and packing.
+    ///
+    /// A `for` loop over the iterator keeps it borrowed until the loop
+    /// ends. Reach the device between two loops, as below, or call
+    /// `next()` in a `while let` loop.
+    ///
+    /// ```no_run
+    /// use libairspy_rs::{Device, Result};
+    ///
+    /// /// Receive `dwell` blocks on each channel in turn.
+    /// fn scan(device: &mut Device, channels: &[u32], dwell: usize) -> Result<()> {
+    ///     let mut blocks = device.rx_blocks()?;
+    ///     for &freq_hz in channels {
+    ///         blocks.device().set_freq(freq_hz)?;
+    ///         for block in blocks.by_ref().take(dwell) {
+    ///             // Measure `block.samples` here.
+    ///         }
+    ///     }
+    ///     Ok(())
+    /// }
+    /// ```
+    ///
+    /// A setter returns when the radio has answered the request. Blocks
+    /// that were already on their way hold samples from before the
+    /// change, and nothing marks them, so a scanner discards blocks
+    /// after a retune. At most the driver holds
+    /// [`MAX_RX_BACKLOG_BLOCKS`](crate::stream::MAX_RX_BACKLOG_BLOCKS)
+    /// such blocks and this iterator's channel eight more. That takes
+    /// every queue as full. The queues of a loop that keeps up stay
+    /// nearly empty.
+    #[must_use]
+    pub fn device(&self) -> &Device {
+        self.device
+    }
 }
 
 impl Iterator for BlockIter<'_> {
@@ -114,7 +159,9 @@ impl Device {
     /// delivering the same data with owned buffers.
     ///
     /// The iterator borrows the device mutably for the stream's
-    /// lifetime and stops the stream when dropped.
+    /// lifetime and stops the stream when dropped. Meanwhile
+    /// [`BlockIter::device`] reaches the device to retune it or to
+    /// change its gain.
     /// Construction waits for endpoint setup and propagates
     /// [`Device::start_rx`] errors before returning an iterator.
     pub fn rx_blocks(&mut self) -> Result<BlockIter<'_>> {

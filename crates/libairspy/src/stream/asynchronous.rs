@@ -152,6 +152,8 @@ impl Owner {
 
 /// A stream borrowing its device exclusively until shutdown or drop.
 /// Created by [`Device::rx_stream_async`] with either Tokio or smol enabled.
+/// [`Self::device`] reaches the device meanwhile, to retune it or to
+/// change its gain.
 ///
 /// As with [`Device::rx_blocks`], the consumer allocates and copies one
 /// sample vector per delivered block. This lets callers retain samples
@@ -180,6 +182,37 @@ impl AsyncTransferStream<'_> {
     #[must_use]
     pub fn rx_termination(&self) -> Option<RxTermination> {
         self.device.rx_termination()
+    }
+
+    /// The device that this stream reads from, for retuning and for the
+    /// gain, AGC, bias and sample rate setters between two polls. See
+    /// [`BlockIter::device`](crate::reader::BlockIter::device) for what
+    /// stays out of reach and for the blocks that were already on their
+    /// way (#236).
+    ///
+    /// These setters are blocking calls. Each one holds its thread until
+    /// the radio has answered one USB control request.
+    ///
+    /// ```no_run
+    /// use futures_core::Stream;
+    /// use libairspy_rs::{Device, Result};
+    /// use std::{future::poll_fn, pin::Pin};
+    ///
+    /// /// Receive one block on each channel in turn.
+    /// async fn hop(device: &mut Device, channels: &[u32]) -> Result<()> {
+    ///     let mut stream = device.rx_stream_async().await?;
+    ///     for &freq_hz in channels {
+    ///         stream.device().set_freq(freq_hz)?;
+    ///         let Some(_block) = poll_fn(|cx| Pin::new(&mut stream).poll_next(cx)).await else {
+    ///             break;
+    ///         };
+    ///     }
+    ///     stream.shutdown().await
+    /// }
+    /// ```
+    #[must_use]
+    pub fn device(&self) -> &Device {
+        self.device
     }
 
     /// Stop RX and wait for receiver OFF and both worker joins. As with

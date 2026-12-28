@@ -218,6 +218,39 @@ mod tests {
     }
 
     #[test]
+    fn a_scan_retunes_through_the_iterator_between_blocks() {
+        bounded(|| {
+            const DWELL: usize = 2;
+            let channels = [100_000_000_u32, 101_000_000];
+            let radio = SimulatedRadio::r2();
+            let mut device = radio.open();
+            radio.queue_blocks(DWELL * channels.len());
+            let mut blocks = device.rx_blocks().expect("blocks");
+            radio.take_requests();
+            for freq_hz in channels {
+                blocks.device().set_freq(freq_hz).expect("retune");
+                assert_eq!(blocks.by_ref().take(DWELL).count(), DWELL);
+            }
+            assert!(blocks.device().is_streaming());
+            // The stream is still running, so its workers have sent
+            // nothing: the log holds the two retunes and no more.
+            let sent: Vec<_> = radio
+                .take_requests()
+                .into_iter()
+                .map(|request| (request.command, request.data))
+                .collect();
+            assert_eq!(
+                sent,
+                channels.map(|freq_hz| (Command::SetFreq, freq_hz.to_le_bytes().to_vec()))
+            );
+            drop(blocks);
+            let report = device.rx_termination().expect("report");
+            assert_eq!(report.reason, RxStopReason::Requested);
+            assert_eq!(report.dropped_samples, Some(0));
+        });
+    }
+
+    #[test]
     fn a_packed_stream_receives_packed_blocks() {
         bounded(|| {
             let radio = SimulatedRadio::r2();

@@ -188,6 +188,11 @@ on the device, iterator or async stream to distinguish a requested stop
 from a disconnect or exhausted retries. A successful `stop_rx()` alone
 cannot tell you why the stream ended.
 
+The iterator and the async streams borrow the device until they end.
+Their `device()` method reaches it meanwhile, so a scanner can
+[retune while pulling blocks](crates/libairspy/README.md#retuning-while-pulling-blocks)
+and need not switch to the callback API.
+
 To stop from a callback, return `false` and let the owner call
 `stop_rx()`. Calling it inside the callback requests cancellation and
 returns `Error::Busy`. See [Stopping callback streams](crates/libairspy/README.md#stopping-callback-streams).

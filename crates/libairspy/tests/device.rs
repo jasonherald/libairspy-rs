@@ -17,7 +17,7 @@ use std::time::Instant;
 
 use libairspy_rs::commands::{BoardId, SampleType};
 use libairspy_rs::reader::SampleBlock;
-use libairspy_rs::{Device, list_devices};
+use libairspy_rs::{Device, RxStopReason, list_devices};
 
 #[path = "device/samplerates.rs"]
 mod samplerates;
@@ -35,6 +35,15 @@ const TEST_FREQ_HZ: u32 = 100_000_000;
 /// Blocks to pull for the short per-type streams — enough to cross
 /// several USB transfers without dragging the suite out.
 const SHORT_STREAM_BLOCKS: usize = 5;
+
+/// Retunes during one stream, each this far above the last. Twenty
+/// steps of 1 MHz from [`TEST_FREQ_HZ`] end at 120 MHz, inside the
+/// 24 MHz to 1.75 GHz that `airspy.h` documents.
+const RETUNES: u32 = 20;
+const RETUNE_STEP_HZ: u32 = 1_000_000;
+
+/// Blocks to pull after each retune, so the stream has to go on.
+const BLOCKS_PER_CHANNEL: usize = 2;
 
 /// `airspy_set_lna_gain`'s clamp bound (`value > 14` in
 /// `airspyone_host` `libairspy/src/airspy.c`).
@@ -424,6 +433,34 @@ mod tests {
             capture.dropped
         );
         Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires Airspy hardware"]
+    fn retunes_through_the_iterator_lose_no_samples() {
+        let mut device = Device::open().expect("open");
+        device
+            .set_sample_type(SampleType::Int16Iq)
+            .expect("int16 iq");
+        device.select_samplerate(0).expect("rate at index 0");
+        device.set_freq(TEST_FREQ_HZ).expect("freq");
+
+        let (device, received) = with_stall_guard(device, |device| {
+            let mut blocks = device.rx_blocks().expect("rx_blocks");
+            let mut received = 0;
+            for step in 1..=RETUNES {
+                blocks
+                    .device()
+                    .set_freq(TEST_FREQ_HZ + step * RETUNE_STEP_HZ)
+                    .expect("retune");
+                received += blocks.by_ref().take(BLOCKS_PER_CHANNEL).count();
+            }
+            received
+        });
+        assert_eq!(received, RETUNES as usize * BLOCKS_PER_CHANNEL);
+        let report = device.rx_termination().expect("report");
+        assert_eq!(report.reason, RxStopReason::Requested);
+        assert_eq!(report.dropped_samples, Some(0));
     }
 
     #[test]
