@@ -234,6 +234,28 @@ mod tests {
     }
 
     #[test]
+    fn a_negative_number_gets_the_range_message_of_the_c_tool() {
+        // airspy_r820t.c: getopt passes "-1" on, parse_u8 refuses it and
+        // the tool prints the range.
+        for (args, diagnostic) in [
+            (
+                ["t", "-c", "-n", "-1", "-r"],
+                "Error parameter -n shall be between 0 and 31",
+            ),
+            (
+                ["t", "-n", "5", "-w", "-1"],
+                "Error parameter -w shall be between 0 and 255",
+            ),
+        ] {
+            let trace = trace_command(&args, None);
+            assert_eq!(trace.code, ExitCode::FAILURE);
+            assert!(!trace.opened);
+            assert_eq!(trace.writes, []);
+            assert!(trace.text.starts_with(&format!("{diagnostic}\nUsage:")));
+        }
+    }
+
+    #[test]
     fn help_says_that_config_writes_the_tuner_registers() {
         let help = command().render_help().to_string();
         let config = "write the default tuner values to registers 5–31";

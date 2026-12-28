@@ -807,7 +807,9 @@ A number outside its range ends the command with a line that says why.
 `airspy_si5351c` quotes the number and gives the range, for example
 `error: -n "300" is not a register between 0 and 255`. The C tool has
 no message there. It shows usage alone for text that is not a number,
-and for `-n 300` it reads register 44.
+and for `-n 300` it reads register 44. A negative number is a value
+too, as it is for `getopt` in the C tools, so `-n -1` and `-w -1` get
+the same line.
 
 `-c` does something different in each tool, and `--help` says what. In
 `airspy_r820t` it writes the default tuner values to registers 5–31. In

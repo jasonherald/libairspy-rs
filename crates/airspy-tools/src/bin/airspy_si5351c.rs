@@ -233,23 +233,35 @@ mod tests {
     }
 
     #[test]
-    fn a_rejected_register_number_is_named_before_usage_and_opens_nothing() {
-        let matches = command()
-            .try_get_matches_from(["t", "-n", "300", "-r"])
-            .expect("parse");
-        let mut output = Vec::new();
-        let code = run(
-            &matches,
-            |_| -> libairspy_rs::Result<()> { unreachable!("opened the radio") },
-            |(), _| unreachable!("read a register"),
-            |(), _, _| unreachable!("wrote a register"),
-            &mut output,
-        )
-        .expect("output");
-        assert_eq!(code, ExitCode::FAILURE);
-        let text = String::from_utf8(output).expect("text");
-        let expected = "error: -n \"300\" is not a register between 0 and 255\n\nUsage:\n";
-        assert!(text.starts_with(expected), "{text}");
+    fn a_rejected_number_is_named_before_usage_and_opens_nothing() {
+        for (args, reason) in [
+            (
+                ["t", "-n", "300", "-r", "-c"],
+                r#"error: -n "300" is not a register between 0 and 255"#,
+            ),
+            (
+                ["t", "-n", "-1", "-r", "-c"],
+                r#"error: -n "-1" is not a register between 0 and 255"#,
+            ),
+            (
+                ["t", "-n", "5", "-w", "-1"],
+                r#"error: -w "-1" is not a value between 0 and 255"#,
+            ),
+        ] {
+            let matches = command().try_get_matches_from(args).expect("parse");
+            let mut output = Vec::new();
+            let code = run(
+                &matches,
+                |_| -> libairspy_rs::Result<()> { unreachable!("opened the radio") },
+                |(), _| unreachable!("read a register"),
+                |(), _, _| unreachable!("wrote a register"),
+                &mut output,
+            )
+            .expect("output");
+            assert_eq!(code, ExitCode::FAILURE);
+            let text = String::from_utf8(output).expect("text");
+            assert!(text.starts_with(&format!("{reason}\n\nUsage:\n")), "{text}");
+        }
     }
 
     #[test]

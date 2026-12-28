@@ -220,42 +220,54 @@ pub fn reg_command(
                 .action(clap::ArgAction::Help)
                 .help("Print help"),
         )
-        .arg(
-            // Zero-value append so every occurrence keeps its index.
-            clap::Arg::new("config")
-                .short('c')
-                .long("config")
-                .action(clap::ArgAction::Append)
-                .num_args(0)
-                .default_missing_value("c")
-                .help(config_help.to_owned()),
-        )
-        .arg(
-            clap::Arg::new("register")
-                .short('n')
-                .long("register")
-                .value_name("n")
-                .action(clap::ArgAction::Append)
-                .help("set register number for subsequent read/write operations"),
-        )
-        .arg(
-            clap::Arg::new("read")
-                .short('r')
-                .long("read")
-                .action(clap::ArgAction::Append)
-                .num_args(0)
-                .default_missing_value("r")
-                .help("read register specified by last -n argument, or all registers"),
-        )
-        .arg(
-            clap::Arg::new("write")
-                .short('w')
-                .long("write")
-                .value_name("v")
-                .action(clap::ArgAction::Append)
-                .help("write register specified by last -n argument with value <v>"),
-        )
+        .args(operation_args(config_help))
         .arg(serial)
+}
+
+/// `-c`, `-n`, `-r` and `-w`, in the order of `--help`. Each is an
+/// append, so that every occurrence keeps its index. `-c` and `-r`
+/// take no value.
+///
+/// `-n` and `-w` accept a negative number as their value. `getopt`
+/// hands `-1` to them as their argument, and the C tools then judge
+/// the number. Without this the parser would take `-1` for an option
+/// and answer with its own error, before the range check that names
+/// the number (#242).
+///
+/// This builder stands after [`reg_command`] and returns a `Vec` for
+/// the reason that `flash_args` gives: Codacy's Lizard misreads the
+/// char literals and may count what follows them into one function.
+fn operation_args(config_help: &str) -> Vec<clap::Arg> {
+    vec![
+        clap::Arg::new("config")
+            .short('c')
+            .long("config")
+            .action(clap::ArgAction::Append)
+            .num_args(0)
+            .default_missing_value("c")
+            .help(config_help.to_owned()),
+        clap::Arg::new("register")
+            .short('n')
+            .long("register")
+            .value_name("n")
+            .allow_negative_numbers(true)
+            .action(clap::ArgAction::Append)
+            .help("set register number for subsequent read/write operations"),
+        clap::Arg::new("read")
+            .short('r')
+            .long("read")
+            .action(clap::ArgAction::Append)
+            .num_args(0)
+            .default_missing_value("r")
+            .help("read register specified by last -n argument, or all registers"),
+        clap::Arg::new("write")
+            .short('w')
+            .long("write")
+            .value_name("v")
+            .allow_negative_numbers(true)
+            .action(clap::ArgAction::Append)
+            .help("write register specified by last -n argument with value <v>"),
+    ]
 }
 
 /// Recover the C getopt loop's op sequence in command-line order
@@ -367,6 +379,38 @@ mod tests {
                 RegOp::Read,
                 RegOp::Config,
             ]
+        );
+    }
+
+    #[test]
+    fn a_negative_number_is_a_value_and_reaches_the_range_check() {
+        // getopt hands "-1" to -n and -w as their argument, and the C
+        // tools then judge the number. A parser that took it for an
+        // option would answer with its own error instead (#242).
+        let matches = reg_command("t", "t", "c", true)
+            .try_get_matches_from(["t", "-n", "-1", "-r", "--write", "-1"])
+            .expect("parse");
+        let ops = reg_ops_from_matches(&matches);
+        assert_eq!(
+            ops,
+            [
+                RegOp::Register("-1".into()),
+                RegOp::Read,
+                RegOp::Write("-1".into()),
+            ]
+        );
+        let (outcome, log, out) = run(SI5351C_SPEC, &ops);
+        assert_eq!(outcome, ReplayOutcome::Invalid);
+        assert_eq!(log, Vec::<String>::new());
+        assert_eq!(
+            out,
+            [r#"error: -n "-1" is not a register between 0 and 255"#]
+        );
+        // An option after -n is still an option, and -n lacks its value.
+        assert!(
+            reg_command("t", "t", "c", true)
+                .try_get_matches_from(["t", "-n", "-r"])
+                .is_err()
         );
     }
 

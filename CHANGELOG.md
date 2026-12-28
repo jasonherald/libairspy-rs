@@ -17,7 +17,10 @@ by crates.io publishes of `libairspy-rs`.
   usage text. The tool printed usage alone, so nothing said what was
   wrong. The C tool has no message to copy. It shows usage alone for
   text that is not a number, and for `-n 300` it reads register 44.
-  `airspy_r820t` keeps the C tool's range messages
+  `airspy_r820t` keeps the C tool's range messages. Both tools now
+  take a negative number after `-n` and `-w` as the value, as `getopt`
+  does in the C tools, so `-n -1` gets the range message. The option
+  parser used to answer `unexpected argument '-1' found`
   ([#242](https://github.com/jasonherald/libairspy-rs/issues/242)).
 - `--help` of both register tools now says what `-c` does. The two
   shared the text `the tool-specific configuration operation`. In
