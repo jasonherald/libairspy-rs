@@ -7,6 +7,7 @@ use airspy_tools::gpio_cli::{
     gpio_command, open_from_matches, ops_from_matches, replay_ops,
 };
 use airspy_tools::output::{self, OperationError};
+use airspy_tools::refusal;
 use libairspy_rs::Device;
 use libairspy_rs::commands::{GpioPin, GpioPort};
 use std::io::{self, Write};
@@ -79,7 +80,10 @@ struct Levels<Level, Direction, Set> {
 }
 
 fn main() -> std::process::ExitCode {
-    let matches = command().get_matches();
+    let matches = match refusal::matches_or_answer(command(), usage) {
+        Ok(matches) => matches,
+        Err(status) => return status,
+    };
     output::finish(run(
         &matches,
         airspy_tools::open_device,

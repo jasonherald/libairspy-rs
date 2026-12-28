@@ -58,6 +58,29 @@ by crates.io publishes of `libairspy-rs`.
   to it
   ([#240](https://github.com/jasonherald/libairspy-rs/issues/240)).
 
+### Command lines that a tool refuses
+
+- Every tool now answers a command line that its option parser
+  refuses as it answers a command that it refuses itself: the line
+  that names the argument, then the tool's usage, and exit status 1.
+  That holds for an unknown option, a missing value, an option given
+  twice, a value that the parser cannot read, and in `airspy_spiflash`
+  and `airspy_calibrate` for a missing `-r` or `-w`, options that
+  exclude each other and a write without `--force`. These used to
+  return status 2 with the parser's line and a one-line usage on
+  stderr. `airspy_gpio`, `airspy_gpiodir`, `airspy_r820t` and
+  `airspy_si5351c` now print the answer on stdout, where they print
+  everything else, and these four and `airspy_rx` follow it with
+  their own usage text. `airspy_info`, `airspy_spiflash` and
+  `airspy_calibrate` keep the one-line usage on stderr, now also
+  after a missing or a wrong value. The C tools `airspy_info`,
+  `airspy_rx`, `airspy_spiflash` and `airspy_calibrate` return
+  status 1 here. The C GPIO and register tools return 0, after
+  running the options before the wrong one, which hides the refusal
+  from a script. `--help` is unchanged. The README has the answers of
+  the C tools one by one, and why the Rust tools differ
+  ([#289](https://github.com/jasonherald/libairspy-rs/issues/289)).
+
 ### GPIO tool messages
 
 - `airspy_gpio` and `airspy_gpiodir` now take a negative number after

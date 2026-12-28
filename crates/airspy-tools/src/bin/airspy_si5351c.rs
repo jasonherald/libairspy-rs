@@ -5,6 +5,7 @@
 
 use airspy_tools::gpio_cli::open_from_matches;
 use airspy_tools::output::{self, OperationError};
+use airspy_tools::refusal;
 use airspy_tools::reg_cli::{
     MS_COUNT, Multisynth, RegAction, SI5351C_SPEC, ms_int_output_mhz, ms_output_mhz,
     output_divider, read_multisynth, reg_command, run_reg_command,
@@ -139,8 +140,12 @@ fn command() -> clap::Command {
 }
 
 fn main() -> std::process::ExitCode {
+    let matches = match refusal::matches_or_answer(command(), usage) {
+        Ok(matches) => matches,
+        Err(status) => return status,
+    };
     output::finish(run(
-        &command().get_matches(),
+        &matches,
         airspy_tools::open_device,
         Device::si5351c_read,
         Device::si5351c_write,

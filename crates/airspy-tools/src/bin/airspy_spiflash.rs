@@ -7,7 +7,10 @@ use airspy_tools::flash_args::flash_command;
 use airspy_tools::flash_cli::{read_backup, write_firmware};
 
 fn main() -> ExitCode {
-    let matches = flash_command().get_matches();
+    let matches = match flash_command().try_get_matches() {
+        Ok(matches) => matches,
+        Err(error) => return airspy_tools::refusal::answer(error, &mut flash_command()),
+    };
     run(
         &matches,
         read_backup,

@@ -772,6 +772,73 @@ groups before opening the radio or output. Omit `-n` to stream the
 original bytes unchanged. For other sample counts, use unpacked RAW
 (`-t 5 -p 0`) or a converted sample type.
 
+## Command lines that a tool refuses
+
+Every tool answers a command line that its option parser refuses in
+the same way, before it opens a radio: a line that names the argument
+and says what is wrong with it, then the tool's usage, and exit
+status 1. The parser refuses an unknown option, a missing value, an
+option given twice and a value that it cannot read, such as a serial
+number that is no number. In `airspy_spiflash` and `airspy_calibrate`
+it also refuses a command without `-r` or `-w`, options that exclude
+each other and a write without `--force`.
+
+```text
+$ airspy_r820t --register
+error: a value is required for '--register <n>' but none was supplied
+
+For more information, try '--help'.
+Usage:
+    -n, --register <n>: set register for subsequent operations (read 0–31, write 5–31)
+    ...
+$ echo $?
+1
+```
+
+Each tool prints this answer where it prints its other refusals.
+`airspy_gpio`, `airspy_gpiodir`, `airspy_r820t` and `airspy_si5351c`
+print it on stdout, like everything else that they print, followed by
+their usage text. `airspy_rx` prints it on stderr, followed by its
+usage text. `airspy_info`, `airspy_spiflash` and `airspy_calibrate`
+print it on stderr with a one-line usage and a pointer to `--help`.
+`--help` prints on stdout and returns status 0 in every tool.
+
+The C tools answer these command lines in four different ways, and
+the Rust tools differ from them on purpose:
+
+| C tool | Its answer, by its source | The Rust tool |
+| --- | --- | --- |
+| `airspy_rx` | A line and its usage on stderr, status 1 | The same, with the parser's line |
+| `airspy_info` | A line and its usage on stdout, status 1 | On stderr |
+| `airspy_spiflash`, `airspy_calibrate` | A line on stderr, its usage on stdout, status 1 | Both on stderr |
+| `airspy_si5351c` | Its usage on stdout, status 0 | A line first, status 1 |
+| `airspy_gpio`, `airspy_gpiodir`, `airspy_r820t` | Its usage on stdout if nothing has run yet, status 0 | A line and usage on stdout, status 1 |
+
+For an unknown option or a missing value, `getopt` prints a line of
+its own on stderr in every C tool, before the answer in the table.
+For three of the tools that line is the whole answer once an earlier
+option has run.
+
+- Status 1 is what the C tools return where they report a failure at
+  all. The four that return 0 are wrong: a script cannot tell a
+  refused command from one that ran. Those four also open the radio
+  first and run every option that comes before the wrong one, and
+  they open the first radio that they find when the value of `-s` is
+  no number. The Rust tools check the whole command before they open
+  a radio.
+- The line is the option parser's in all eight tools. It names the
+  argument and says what is wrong with it. The C tools' own lines for
+  an unknown option are `opt error: 63` and
+  `unknown argument '-? (null)'`.
+- `airspy_info` keeps this answer on stderr with its other errors, so
+  that stdout holds nothing but the inventory that a script reads.
+  `airspy_spiflash` and `airspy_calibrate` keep the line and the usage
+  together on one stream.
+
+Through 0.4.7 these command lines returned status 2 in every tool,
+with the parser's line and a one-line usage on stderr
+([#289](https://github.com/jasonherald/libairspy-rs/issues/289)).
+
 ## Checking radios with `airspy_info`
 
 `airspy_info` exits with status 0 when it opens at least one matching
@@ -896,10 +963,10 @@ Through 0.4.7 the option parser refused a wrong `-w` value itself,
 with a message of its own on stderr, no usage and status 2. No other
 wrong port, pin, register or value in the GPIO and register tools was
 answered that way. That check was older than the validation of the
-whole command and had no other reason, so it is gone. The option
-parser still answers, with status 2, what it cannot read as a command
-at all: an unknown option, a missing value, or a serial number that is
-no number
+whole command and had no other reason, so it is gone. What the
+option parser cannot read as a command at all, such as an unknown
+option or a missing value, gets
+[the same answer in every tool](#command-lines-that-a-tool-refuses)
 ([#282](https://github.com/jasonherald/libairspy-rs/issues/282)).
 
 Since 0.4.2, `Device::gpio_write` and `Device::gpiodir_write` return

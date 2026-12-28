@@ -11,6 +11,7 @@ pub mod flash_args;
 pub mod flash_cli;
 pub mod gpio_cli;
 pub mod output;
+pub mod refusal;
 pub mod reg_cli;
 pub mod rx;
 pub mod rx_cli;

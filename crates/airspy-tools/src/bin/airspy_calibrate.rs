@@ -36,8 +36,12 @@ fn read_calibration(
 }
 
 fn main() -> ExitCode {
+    let matches = match calib_command().try_get_matches() {
+        Ok(matches) => matches,
+        Err(error) => return airspy_tools::refusal::answer(error, &mut calib_command()),
+    };
     run(
-        &calib_command().get_matches(),
+        &matches,
         open_flash_reader,
         libairspy_rs::Device::spiflash_read,
         write_calibration,
