@@ -640,6 +640,12 @@ See [range validation and a chunked read example](https://docs.rs/libairspy-rs/0
 - A flash request may take five seconds. The C library allows it 500 ms,
   like every other request. The request that follows an erase has to
   wait for the erase, which can take longer than that.
+- A callback that returns `false` wakes the reader thread, which then
+  switches the receiver off at once. The C library notices such a stop
+  at its next USB event, which a silent endpoint delays by up to
+  500 ms. `stop_rx` wakes the reader once receiver OFF is sent, where
+  the C library cancels its transfers, so neither stop waits on the
+  radio.
 
 ## License
 

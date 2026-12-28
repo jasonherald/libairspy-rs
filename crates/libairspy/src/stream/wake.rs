@@ -1,0 +1,314 @@
+//! Let a stop end the reader's wait for a USB completion (#246).
+//!
+//! nusb's blocking wait returns for a completion or at its timeout, and
+//! not when the stream stops. An Airspy R2 fails its pending transfers
+//! about 1 ms after receiver OFF, which ended that wait in practice. A
+//! radio that leaves them pending kept a stop waiting for up to one
+//! [`EVENT_TIMEOUT`](super::EVENT_TIMEOUT).
+//!
+//! The reader therefore polls the endpoint with a waker of its own and
+//! parks between polls. nusb wakes it for a completion and the driver
+//! for a stop. C reaches the same end by cancelling its transfers from
+//! the stopping thread (`kill_io_threads`). Here the reader owns the
+//! endpoint, so the stop wakes it to cancel them itself.
+
+use core::marker::PhantomData;
+use core::task::{Context, Poll, Waker};
+use core::time::Duration;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::task::Wake;
+use std::thread::Thread;
+use std::time::Instant;
+
+use super::StreamShared;
+
+/// Unparks the reader's thread.
+struct Unpark(Thread);
+
+impl Wake for Unpark {
+    fn wake(self: Arc<Self>) {
+        self.0.unpark();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.0.unpark();
+    }
+}
+
+/// The waker of a stream's reader, once its thread has registered.
+///
+/// A lock orders registration against a stop. Either the stop finds the
+/// waker, or the reader registered after the stop cleared the live flag
+/// and sees that before it parks.
+#[derive(Default)]
+pub(super) struct ReaderWaker(Mutex<Option<Waker>>);
+
+impl ReaderWaker {
+    fn register(&self) -> Waker {
+        let waker = Waker::from(Arc::new(Unpark(std::thread::current())));
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = Some(waker.clone());
+        waker
+    }
+
+    /// End the reader's wait. If it is not waiting, its next park returns
+    /// at once, so a wake is never lost.
+    pub(super) fn wake(&self) {
+        let registered = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(waker) = registered.as_ref() {
+            waker.wake_by_ref();
+        }
+    }
+}
+
+/// The reader's wait for a completion, which a stop also ends.
+pub(crate) struct ReaderWait<'a> {
+    shared: &'a StreamShared,
+    waker: Waker,
+    /// The waker unparks the thread that registered. Keep the wait there.
+    thread: PhantomData<*const ()>,
+}
+
+impl StreamShared {
+    /// Make the calling thread the reader that a stop wakes.
+    pub(crate) fn reader_wait(&self) -> ReaderWait<'_> {
+        ReaderWait {
+            shared: self,
+            waker: self.reader_waker.register(),
+            thread: PhantomData,
+        }
+    }
+}
+
+impl ReaderWait<'_> {
+    /// Park until `poll` yields a completion, the stream stops or `timeout`
+    /// passes. `poll` must have its context's waker woken when it can
+    /// yield, as [`nusb::Endpoint::poll_next_complete`] does.
+    ///
+    /// This is nusb's own `wait_next_complete` loop with the stop added.
+    pub(crate) fn until<T>(
+        &self,
+        timeout: Duration,
+        mut poll: impl FnMut(&mut Context<'_>) -> Poll<T>,
+    ) -> Option<T> {
+        let mut cx = Context::from_waker(&self.waker);
+        let start = Instant::now();
+        loop {
+            if let Poll::Ready(completed) = poll(&mut cx) {
+                return Some(completed);
+            }
+            // Look after the poll and before every park. A stop clears the
+            // live flag before it unparks this thread, and an unpark that
+            // comes first makes the park return at once.
+            if !self.shared.running() {
+                return None;
+            }
+            std::thread::park_timeout(timeout.checked_sub(start.elapsed())?);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::mpsc;
+
+    use super::*;
+    use crate::control::tests::mock_device;
+    use crate::stream::test_support::{WAIT, bounded, wait_for_reader_exit};
+    use crate::stream::{EVENT_TIMEOUT, RxStopReason, SampleQueue, TRANSFER_COUNT};
+    use crate::transport::mock::{BulkRead, MockTransport, wire};
+
+    /// No completion and no time limit: only a stop's wake ends this wait.
+    fn wait_for_stop(reader: &ReaderWait<'_>) -> Option<()> {
+        reader.until(Duration::MAX, |_| Poll::Pending)
+    }
+
+    fn live_stream() -> Arc<StreamShared> {
+        let shared = StreamShared::new(SampleQueue::for_streaming(false));
+        shared.streaming.store(true, Ordering::SeqCst);
+        Arc::new(shared)
+    }
+
+    #[test]
+    fn a_completion_that_is_ready_returns_without_parking() {
+        let shared = live_stream();
+        let reader = shared.reader_wait();
+        assert_eq!(reader.until(Duration::MAX, |_| Poll::Ready(7)), Some(7));
+    }
+
+    #[test]
+    fn a_completion_wakes_the_wait() {
+        bounded(|| {
+            let shared = live_stream();
+            let reader = shared.reader_wait();
+            let done = Arc::new(AtomicBool::new(false));
+            let (subscribe, subscribed) = mpsc::channel::<Waker>();
+            let endpoint = std::thread::spawn({
+                let done = Arc::clone(&done);
+                move || {
+                    let waker = subscribed.recv_timeout(WAIT).expect("subscription");
+                    done.store(true, Ordering::SeqCst);
+                    waker.wake();
+                }
+            });
+            let completed = reader.until(Duration::MAX, |cx| {
+                if done.load(Ordering::SeqCst) {
+                    return Poll::Ready(7);
+                }
+                let _ = subscribe.send(cx.waker().clone());
+                Poll::Pending
+            });
+            assert_eq!(completed, Some(7));
+            endpoint.join().expect("endpoint");
+        });
+    }
+
+    #[test]
+    fn a_stop_ends_the_wait_without_a_completion() {
+        bounded(|| {
+            let shared = live_stream();
+            let (polled, waiting) = mpsc::channel();
+            let owner = std::thread::spawn({
+                let shared = Arc::clone(&shared);
+                move || {
+                    waiting.recv_timeout(WAIT).expect("reader polled");
+                    shared.shutdown();
+                }
+            });
+            let reader = shared.reader_wait();
+            let completed = reader.until(Duration::MAX, |_| {
+                let _ = polled.send(());
+                Poll::<()>::Pending
+            });
+            assert_eq!(completed, None);
+            owner.join().expect("owner");
+        });
+    }
+
+    #[test]
+    fn a_stop_before_the_reader_registers_is_seen_without_parking() {
+        bounded(|| {
+            let shared = live_stream();
+            shared.shutdown();
+            assert_eq!(wait_for_stop(&shared.reader_wait()), None);
+        });
+    }
+
+    #[test]
+    fn a_wake_while_the_stream_runs_waits_on_until_the_timeout() {
+        let shared = live_stream();
+        let reader = shared.reader_wait();
+        // The first park returns at once for this wake.
+        shared.reader_waker.wake();
+        let timeout = Duration::from_millis(20);
+        let mut polls = 0;
+        let started = Instant::now();
+        let completed = reader.until(timeout, |_| {
+            polls += 1;
+            Poll::<()>::Pending
+        });
+        assert_eq!(completed, None);
+        assert!(started.elapsed() >= timeout);
+        assert!(polls >= 2, "polled {polls} times");
+    }
+
+    /// Start a stream whose first block arrives and whose transfers then
+    /// stay pending. The callback returns `keep_going` once the reader
+    /// waits on them.
+    fn stream_with_pending_transfers(
+        usb: &MockTransport,
+        device: &mut crate::Device,
+        keep_going: bool,
+    ) {
+        usb.script_bulk(vec![BulkRead::Fill(1), BulkRead::WaitForStop]);
+        let (entered, first_block) = mpsc::channel();
+        let (release, resume) = mpsc::channel::<()>();
+        device
+            .start_rx(move |_| {
+                entered.send(()).expect("test waiting");
+                resume.recv_timeout(WAIT).expect("reader waiting");
+                keep_going
+            })
+            .expect("start");
+        first_block.recv_timeout(WAIT).expect("first block");
+        let deadline = Instant::now() + WAIT;
+        while usb.bulk_calls.lock().expect("mock lock").len() < 2 {
+            assert!(Instant::now() < deadline, "reader never waited");
+            std::thread::yield_now();
+        }
+        assert_eq!(
+            usb.bulk_calls.lock().expect("mock lock")[1].timeout,
+            EVENT_TIMEOUT
+        );
+        release.send(()).expect("callback waiting");
+    }
+
+    /// Receiver OFF requests since RX was last switched on.
+    fn receiver_off_requests(usb: &MockTransport) -> usize {
+        let calls = usb.take_recorded();
+        let mode =
+            |call: &&crate::transport::mock::ControlCall| call.request == wire::RECEIVER_MODE;
+        calls
+            .iter()
+            .filter(mode)
+            .rev()
+            .take_while(|call| call.value == wire::RECEIVER_MODE_OFF)
+            .count()
+    }
+
+    /// The transfers of this stream never complete and its wait has no
+    /// time limit, so the stop returns only if it wakes the reader.
+    #[test]
+    fn stop_ends_a_wait_that_no_transfer_completes() {
+        bounded(|| {
+            let (usb, mut device) = mock_device();
+            stream_with_pending_transfers(&usb, &mut device, true);
+            device.stop_rx().expect("stop");
+            let end = device.rx_termination().expect("report");
+            assert_eq!(end.reason, RxStopReason::Requested);
+            assert!(!end.drain_timed_out);
+            assert_eq!(receiver_off_requests(&usb), 1);
+            assert_eq!(usb.cancelled.load(Ordering::SeqCst), TRANSFER_COUNT);
+        });
+    }
+
+    /// A stop from the owner leaves the reader in its wait until receiver
+    /// OFF is sent, as C cancels its transfers after OFF. The stop reason
+    /// is on record before OFF, so a radio that fails its transfers at OFF
+    /// does not have them counted as retries.
+    #[test]
+    fn stop_records_its_reason_and_sends_off_before_the_reader_cancels() {
+        bounded(|| {
+            let (usb, mut device) = mock_device();
+            stream_with_pending_transfers(&usb, &mut device, true);
+            let status = Arc::clone(&device.stream_workers().expect("workers").shared.status);
+            let (off, resume) = usb.pause_next_control();
+            std::thread::scope(|scope| {
+                let stop = scope.spawn(|| device.stop_rx());
+                off.recv_timeout(WAIT).expect("receiver OFF in flight");
+                assert!(status.stopped());
+                assert_eq!(usb.cancelled.load(Ordering::SeqCst), 0);
+                resume.send(()).expect("finish OFF");
+                stop.join().expect("owner").expect("stop");
+            });
+            assert_eq!(usb.cancelled.load(Ordering::SeqCst), TRANSFER_COUNT);
+            let end = device.rx_termination().expect("report");
+            assert_eq!(end.reason, RxStopReason::Requested);
+        });
+    }
+
+    /// A callback that stops the stream leaves OFF to the reader, which
+    /// must not wait for a completion first.
+    #[test]
+    fn a_callback_stop_ends_a_wait_that_no_transfer_completes() {
+        bounded(|| {
+            let (usb, mut device) = mock_device();
+            stream_with_pending_transfers(&usb, &mut device, false);
+            wait_for_reader_exit(&device);
+            assert_eq!(receiver_off_requests(&usb), 1);
+            device.stop_rx().expect("join");
+            let end = device.rx_termination().expect("report");
+            assert_eq!(end.reason, RxStopReason::Callback);
+        });
+    }
+}
