@@ -9,6 +9,21 @@ by crates.io publishes of `libairspy-rs`.
 
 ## [Unreleased]
 
+### Settings during a pull stream
+
+- The blocking iterator and the three async streams now have a
+  `device()` method that returns `&Device` while they run. They borrow
+  the device mutably, so a program could not retune or change gain
+  before it dropped them, and a scanner had to use the callback API.
+  `set_freq`, the gain, AGC and bias setters and `select_samplerate`
+  take `&self` and are now in reach, and so is everything else that
+  takes `&self`, such as register and GPIO access. Flash writes and
+  erases stay refused until RX is confirmed off. Starting and stopping
+  RX, the sample type and packing take `&mut Device` and are out of
+  reach. The C library has no pull API, and its callback leaves the
+  handle free for these calls
+  ([#236](https://github.com/jasonherald/libairspy-rs/issues/236)).
+
 ### Register tool messages
 
 - `airspy_si5351c` now says why it rejects a number. A register or a

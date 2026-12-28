@@ -45,6 +45,23 @@ impl TokioTransferStream<'_> {
     pub fn rx_termination(&self) -> Option<crate::RxTermination> {
         self.device.rx_termination()
     }
+
+    /// The device that this stream reads from, for retuning and for the
+    /// gain, AGC, bias and sample rate setters between two polls. See
+    /// [`BlockIter::device`](crate::reader::BlockIter::device) for what
+    /// else the reference lends, what stays out of reach and the blocks
+    /// that were already on their way (#236). Pass the stream as
+    /// `impl Stream<Item = OwnedTransfer>` to code that should receive
+    /// samples and nothing more.
+    ///
+    /// These setters are blocking calls. Each one holds its thread until
+    /// the radio has answered its USB control requests: one for most of
+    /// them, five for [`Device::set_manual_gain`] and for the linearity
+    /// and sensitivity gains.
+    #[must_use]
+    pub fn device(&self) -> &Device {
+        self.device
+    }
 }
 
 impl Stream for TokioTransferStream<'_> {
@@ -71,6 +88,8 @@ impl Device {
     /// accounting. Construction synchronously checks endpoint setup
     /// and propagates [`Device::start_rx`] errors before the first poll.
     /// Use [`Device::rx_stream_async`] for asynchronous startup and shutdown.
+    /// While the stream lives, [`TokioTransferStream::device`] reaches the
+    /// device to retune it or to change its gain.
     ///
     /// Enable the `tokio` feature and add `futures-core = "0.3"` to import
     /// the `Stream` trait. This example awaits one block on a configured

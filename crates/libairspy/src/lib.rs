@@ -70,7 +70,9 @@
 //!
 //! [`Device::start_rx`] lends samples to a callback on the consumer thread.
 //! [`Device::rx_blocks`] and the optional `tokio` and `smol` streams deliver
-//! owned copies over bounded channels. A slow consumer can fill the ring.
+//! owned copies over bounded channels. Each of them borrows the device,
+//! and its `device()` method reaches it meanwhile to retune or to change
+//! gain, as in [`reader::BlockIter::device`]. A slow consumer can fill the ring.
 //! [`stream::Transfer::dropped_samples`] reports gaps before each delivery.
 //! After shutdown, [`RxTermination::dropped_samples`] includes those gaps
 //! and any final overrun with no subsequent delivery. Use that total once.

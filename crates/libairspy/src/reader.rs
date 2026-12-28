@@ -87,6 +87,77 @@ impl BlockIter<'_> {
     pub fn rx_termination(&self) -> Option<crate::RxTermination> {
         self.device.rx_termination()
     }
+
+    /// The device that this iterator reads from, for the settings that
+    /// may change during a stream: [`Device::set_freq`], the gain, AGC
+    /// and bias setters and [`Device::select_samplerate`] all take
+    /// `&self`.
+    ///
+    /// The iterator borrows the device mutably, so without this the
+    /// radio could not be retuned before the iterator was dropped. The
+    /// C library has no pull API. With its callback the handle stays
+    /// free for these calls, and this gives a pull adapter the same
+    /// (#236). What takes `&mut Device` stays out of reach: starting
+    /// and stopping RX, the sample type and packing.
+    ///
+    /// The reference lends all that takes `&self`, not the setters
+    /// alone: the register and GPIO calls and flash reads as well.
+    /// Flash writes and erases stay refused until RX is confirmed off.
+    /// Code that should receive samples and nothing more gets the
+    /// iterator as `impl Iterator<Item = OwnedTransfer>`, which has no
+    /// `device()`. The rule for bias power holds here too: dropping the
+    /// iterator stops RX and leaves the bias tee as it was set.
+    ///
+    /// A `for` loop over the iterator keeps it borrowed until the loop
+    /// ends. Reach the device between two loops, as below, or call
+    /// `next()` in a `while let` loop.
+    ///
+    /// ```no_run
+    /// use libairspy_rs::Device;
+    ///
+    /// /// Measure `dwell` blocks on each channel in turn, after `settle`
+    /// /// blocks that may still hold samples of the channel before.
+    /// fn scan(
+    ///     device: &mut Device,
+    ///     channels: &[u32],
+    ///     settle: usize,
+    ///     dwell: usize,
+    /// ) -> Result<(), Box<dyn std::error::Error>> {
+    ///     let mut blocks = device.rx_blocks()?;
+    ///     for &freq_hz in channels {
+    ///         blocks.device().set_freq(freq_hz)?;
+    ///         let mut measured = 0;
+    ///         for block in blocks.by_ref().skip(settle).take(dwell) {
+    ///             // Measure `block.samples` here.
+    ///             measured += 1;
+    ///         }
+    ///         if measured < dwell {
+    ///             // RX ended early. Report why, and not a complete scan.
+    ///             let end = blocks.rx_termination();
+    ///             return Err(format!("RX ended at {freq_hz} Hz: {end:?}").into());
+    ///         }
+    ///     }
+    ///     Ok(())
+    /// }
+    /// ```
+    ///
+    /// The count matters. `take` yields fewer blocks when RX ends, and a
+    /// loop that does not count them reports a complete scan. A scan
+    /// that is complete can still have lost samples. Check
+    /// [`Device::rx_termination`] once the iterator is dropped.
+    ///
+    /// A setter returns when the radio has answered its requests. Blocks
+    /// that were already on their way hold samples from before the
+    /// change, and nothing marks them, which is why the example discards
+    /// `settle` blocks after each retune. At most the driver holds
+    /// [`MAX_RX_BACKLOG_BLOCKS`](crate::stream::MAX_RX_BACKLOG_BLOCKS)
+    /// such blocks and this iterator's channel eight more. That takes
+    /// every queue as full. The queues of a loop that keeps up stay
+    /// nearly empty.
+    #[must_use]
+    pub fn device(&self) -> &Device {
+        self.device
+    }
 }
 
 impl Iterator for BlockIter<'_> {
@@ -114,7 +185,9 @@ impl Device {
     /// delivering the same data with owned buffers.
     ///
     /// The iterator borrows the device mutably for the stream's
-    /// lifetime and stops the stream when dropped.
+    /// lifetime and stops the stream when dropped. Meanwhile
+    /// [`BlockIter::device`] reaches the device to retune it or to
+    /// change its gain.
     /// Construction waits for endpoint setup and propagates
     /// [`Device::start_rx`] errors before returning an iterator.
     pub fn rx_blocks(&mut self) -> Result<BlockIter<'_>> {

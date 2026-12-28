@@ -148,6 +148,74 @@ and drop. Device open, configuration, `prepare_rx()`, [`stop_rx()`][stop] and
 ordinary device destruction can also block. Keep those operations off
 the executor. Stop a synchronous callback session before switching APIs.
 
+### Retuning while pulling blocks
+
+The blocking iterator and the three async streams borrow the device
+mutably until they are dropped or shut down. Each has a `device()` method
+that reaches the device meanwhile. `set_freq`, the gain, AGC and bias
+setters and `select_samplerate` take `&self`, so a scanner can stay with
+the pull API.
+
+```rust
+use libairspy_rs::Device;
+
+/// Measure `dwell` blocks on each channel in turn, after `settle`
+/// blocks that may still hold samples of the channel before.
+fn scan(
+    device: &mut Device,
+    channels: &[u32],
+    settle: usize,
+    dwell: usize,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut blocks = device.rx_blocks()?;
+    for &freq_hz in channels {
+        blocks.device().set_freq(freq_hz)?;
+        let mut measured = 0;
+        for block in blocks.by_ref().skip(settle).take(dwell) {
+            // Measure `block.samples` here.
+            measured += 1;
+        }
+        if measured < dwell {
+            // RX ended early. Report why, and not a complete scan.
+            let end = blocks.rx_termination();
+            return Err(format!("RX ended at {freq_hz} Hz: {end:?}").into());
+        }
+    }
+    Ok(())
+}
+```
+
+Count the blocks, as the example does. `take` yields fewer when RX ends,
+and a loop that does not count them reports a complete scan. A complete
+scan can still have lost samples, so check [`rx_termination`][termination]
+once the adapter is gone.
+
+A `for` loop over the iterator keeps it borrowed until the loop ends.
+Reach the device between two loops, as above, or call `next()` in a
+`while let` loop. With a stream, call `device()` between two polls.
+
+A setter returns when the radio has answered its requests, and it blocks
+its thread until then. Most setters send one request. `set_manual_gain`,
+`set_linearity_gain` and `set_sensitivity_gain` send five.
+
+Blocks that were already on their way hold samples from before the
+change. Nothing marks them, so the example discards `settle` blocks after
+each retune. See [`BlockIter::device`][lend] for the upper bound.
+
+Starting and stopping RX, the sample type and packing take `&mut Device`
+and stay out of reach while the adapter lives. Everything that takes
+`&self` is in reach, not the setters alone: the register and GPIO calls
+and flash reads as well. Flash writes and erases stay refused until RX
+is confirmed off. To give other code the samples and nothing more, pass
+the adapter as `impl Iterator<Item = OwnedTransfer>` or as
+`impl Stream<Item = OwnedTransfer>`, which have no `device()`.
+
+Bias power stays your duty here too. Dropping the adapter stops RX and
+leaves the bias tee as it was set.
+
+The C library has no pull API. Its callback leaves the handle free for
+these calls, and `device()` gives the pull adapters the same.
+
 ### Counting lost samples
 
 The iterator and async streams allocate and copy a sample vector per
@@ -588,6 +656,7 @@ for upstream attribution.
 [verified]: https://docs.rs/libairspy-rs/latest/libairspy_rs/device/struct.Device.html#method.open_verified
 [rate]: https://docs.rs/libairspy-rs/latest/libairspy_rs/device/struct.Device.html#method.select_samplerate
 [blocks]: https://docs.rs/libairspy-rs/latest/libairspy_rs/device/struct.Device.html#method.rx_blocks
+[lend]: https://docs.rs/libairspy-rs/latest/libairspy_rs/reader/struct.BlockIter.html#method.device
 [callback]: https://docs.rs/libairspy-rs/latest/libairspy_rs/device/struct.Device.html#method.start_rx
 [tokio]: https://docs.rs/libairspy-rs/latest/libairspy_rs/device/struct.Device.html#method.rx_stream_tokio
 [smol]: https://docs.rs/libairspy-rs/latest/libairspy_rs/device/struct.Device.html#method.rx_stream_smol

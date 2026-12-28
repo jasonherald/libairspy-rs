@@ -7,8 +7,8 @@ use super::test_support::{UNPACKED_ADC_SAMPLES, WAIT, bounded};
 use super::{BUFFER_SIZE, Device, RAW_BUFFER_COUNT, RxStopReason, SampleType, TRANSFER_COUNT};
 use crate::TransferError;
 use crate::control::tests::mock_device;
-use crate::reader::{OwnedTransfer, SampleBlock};
-use crate::transport::mock::{BulkRead, MockTransport};
+use crate::reader::{BlockIter, OwnedTransfer, SampleBlock};
+use crate::transport::mock::{BulkRead, MockTransport, wire};
 
 const DISCONNECT: RxStopReason = RxStopReason::Transfer(TransferError::Disconnected);
 
@@ -183,6 +183,73 @@ fn check_backpressure(open: Open) {
     });
 }
 
+/// What the retune test asks of a pull adapter.
+trait Pull {
+    fn radio(&self) -> &Device;
+    fn pull(&mut self) -> Option<OwnedTransfer>;
+}
+
+impl Pull for BlockIter<'_> {
+    fn radio(&self) -> &Device {
+        self.device()
+    }
+
+    fn pull(&mut self) -> Option<OwnedTransfer> {
+        self.next()
+    }
+}
+
+/// 101 MHz in the four little-endian bytes of `set_freq_params_t`
+/// (airspy.c): 101,000,000 is `0x0605_2340`.
+const RETUNE_HZ: u32 = 101_000_000;
+const RETUNE_PAYLOAD: [u8; 4] = [0x40, 0x23, 0x05, 0x06];
+
+/// One block, then a block that the reader holds back until the test
+/// has retuned, then a stream that stays open.
+fn script_retune(usb: &MockTransport) -> mpsc::Receiver<mpsc::Sender<()>> {
+    let (gate, waiting) = mpsc::channel();
+    usb.script_bulk(vec![
+        BulkRead::Fill(1),
+        BulkRead::GatedFill(2, gate),
+        BulkRead::WaitForStop,
+    ]);
+    waiting
+}
+
+/// Retune through the adapter while the reader waits on a transfer. The
+/// radio must get that one request, and the stream must go on.
+fn check_retune<A: Pull>(
+    usb: &MockTransport,
+    waiting: &mpsc::Receiver<mpsc::Sender<()>>,
+    mut adapter: A,
+) -> A {
+    check_block(adapter.pull().expect("block before the retune"), 1, 0);
+    let resume = waiting.recv_timeout(WAIT).expect("reader waits");
+    usb.take_recorded();
+    adapter.radio().set_freq(RETUNE_HZ).expect("retune");
+    let calls = usb.take_recorded();
+    assert_eq!(calls.len(), 1, "{calls:?}");
+    assert_eq!(calls[0].request_type, wire::VENDOR_OUT);
+    assert_eq!(calls[0].request, wire::SET_FREQ);
+    assert_eq!(calls[0].data, RETUNE_PAYLOAD);
+    assert!(adapter.radio().is_streaming());
+    resume.send(()).expect("resume the reader");
+    check_block(adapter.pull().expect("block after the retune"), 2, 0);
+    adapter
+}
+
+#[test]
+fn iterator_lends_the_device_for_a_retune_between_blocks() {
+    bounded(|| {
+        let (usb, mut device) = mock_device();
+        device.set_sample_type(SampleType::Raw).expect("RAW");
+        let waiting = script_retune(&usb);
+        let blocks = device.rx_blocks().expect("iterator");
+        drop(check_retune(&usb, &waiting, blocks));
+        check_cleanup(&device, RxStopReason::Requested);
+    });
+}
+
 #[test]
 fn iterator_drop_and_restart() {
     check_drop(|device| Box::new(device.rx_blocks().expect("iterator")));
@@ -235,6 +302,149 @@ mod streams {
             ]);
             check(&mut device, &waiting);
             check_cleanup(&device, DISCONNECT);
+        });
+    }
+
+    fn poll_block(
+        stream: &mut (impl Stream<Item = OwnedTransfer> + Unpin + Send),
+    ) -> Option<OwnedTransfer> {
+        run(poll_fn(|cx| Pin::new(&mut *stream).poll_next(cx)))
+    }
+
+    impl Pull for crate::stream::AsyncTransferStream<'_> {
+        fn radio(&self) -> &Device {
+            self.device()
+        }
+
+        fn pull(&mut self) -> Option<OwnedTransfer> {
+            poll_block(self)
+        }
+    }
+
+    #[cfg(feature = "tokio")]
+    impl Pull for crate::stream_tokio::TokioTransferStream<'_> {
+        fn radio(&self) -> &Device {
+            self.device()
+        }
+
+        fn pull(&mut self) -> Option<OwnedTransfer> {
+            poll_block(self)
+        }
+    }
+
+    #[cfg(feature = "smol")]
+    impl Pull for crate::stream_smol::SmolTransferStream<'_> {
+        fn radio(&self) -> &Device {
+            self.device()
+        }
+
+        fn pull(&mut self) -> Option<OwnedTransfer> {
+            poll_block(self)
+        }
+    }
+
+    #[test]
+    fn async_stream_lends_the_device_for_a_retune_between_blocks() {
+        bounded(|| {
+            let (usb, mut device) = mock_device();
+            device.set_sample_type(SampleType::Raw).expect("RAW");
+            let waiting = script_retune(&usb);
+            let stream = run(device.rx_stream_async()).expect("stream");
+            let stream = check_retune(&usb, &waiting, stream);
+            run(stream.shutdown()).expect("shutdown");
+            check_cleanup(&device, RxStopReason::Requested);
+        });
+    }
+
+    /// The loop of the example on `AsyncTransferStream::device`, copied
+    /// so that the test runs what the documentation shows.
+    async fn hop(
+        device: &mut Device,
+        channels: &[u32],
+        settle: usize,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let mut stream = device.rx_stream_async().await?;
+        for &freq_hz in channels {
+            stream.device().set_freq(freq_hz)?;
+            for nth in 0..=settle {
+                let Some(block) = poll_fn(|cx| Pin::new(&mut stream).poll_next(cx)).await else {
+                    // RX ended early. Report why, and not a complete scan.
+                    let end = stream.rx_termination();
+                    let cleanup = stream.shutdown().await;
+                    return Err(format!("RX ended at {freq_hz} Hz: {end:?}, {cleanup:?}").into());
+                };
+                // The example measures the block for which `nth == settle`.
+                drop(block);
+                let _ = nth;
+            }
+        }
+        stream.shutdown().await?;
+        Ok(())
+    }
+
+    #[test]
+    fn documented_async_scan_reports_a_stream_that_ends_early() {
+        bounded(|| {
+            let (usb, mut device) = mock_device();
+            device.set_sample_type(SampleType::Raw).expect("RAW");
+            // A discarded and a measured block for the first channel, a
+            // discarded block for the second, and then the end.
+            usb.script_bulk(vec![
+                BulkRead::Fill(1),
+                BulkRead::Fill(2),
+                BulkRead::Fill(3),
+                BulkRead::FailAfterDelivery(TransferError::Disconnected),
+            ]);
+            let error = run(hop(&mut device, &[100_000_000, RETUNE_HZ], 1))
+                .expect_err("a scan without its blocks")
+                .to_string();
+            assert!(error.contains("101000000 Hz"), "{error}");
+            assert!(error.contains("Disconnected"), "{error}");
+            assert!(error.ends_with("Ok(())"), "{error}");
+            check_cleanup(&device, DISCONNECT);
+        });
+    }
+
+    #[test]
+    fn documented_async_scan_completes_and_shuts_down() {
+        bounded(|| {
+            let (usb, mut device) = mock_device();
+            device.set_sample_type(SampleType::Raw).expect("RAW");
+            usb.script_bulk(vec![
+                BulkRead::Fill(1),
+                BulkRead::Fill(2),
+                BulkRead::Fill(3),
+                BulkRead::Fill(4),
+                BulkRead::WaitForStop,
+            ]);
+            run(hop(&mut device, &[100_000_000, RETUNE_HZ], 1)).expect("complete scan");
+            check_cleanup(&device, RxStopReason::Requested);
+        });
+    }
+
+    #[cfg(feature = "tokio")]
+    #[test]
+    fn tokio_lends_the_device_for_a_retune_between_blocks() {
+        bounded(|| {
+            let (usb, mut device) = mock_device();
+            device.set_sample_type(SampleType::Raw).expect("RAW");
+            let waiting = script_retune(&usb);
+            let stream = device.rx_stream_tokio().expect("tokio");
+            drop(check_retune(&usb, &waiting, stream));
+            check_cleanup(&device, RxStopReason::Requested);
+        });
+    }
+
+    #[cfg(feature = "smol")]
+    #[test]
+    fn smol_lends_the_device_for_a_retune_between_blocks() {
+        bounded(|| {
+            let (usb, mut device) = mock_device();
+            device.set_sample_type(SampleType::Raw).expect("RAW");
+            let waiting = script_retune(&usb);
+            let stream = device.rx_stream_smol().expect("smol");
+            drop(check_retune(&usb, &waiting, stream));
+            check_cleanup(&device, RxStopReason::Requested);
         });
     }
 

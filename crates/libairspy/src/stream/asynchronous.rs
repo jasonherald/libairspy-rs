@@ -152,6 +152,8 @@ impl Owner {
 
 /// A stream borrowing its device exclusively until shutdown or drop.
 /// Created by [`Device::rx_stream_async`] with either Tokio or smol enabled.
+/// [`Self::device`] reaches the device meanwhile, to retune it or to
+/// change its gain.
 ///
 /// As with [`Device::rx_blocks`], the consumer allocates and copies one
 /// sample vector per delivered block. This lets callers retain samples
@@ -180,6 +182,55 @@ impl AsyncTransferStream<'_> {
     #[must_use]
     pub fn rx_termination(&self) -> Option<RxTermination> {
         self.device.rx_termination()
+    }
+
+    /// The device that this stream reads from, for retuning and for the
+    /// gain, AGC, bias and sample rate setters between two polls. See
+    /// [`BlockIter::device`](crate::reader::BlockIter::device) for what
+    /// else the reference lends, what stays out of reach and the blocks
+    /// that were already on their way (#236). Pass the stream as
+    /// `impl Stream<Item = OwnedTransfer>` to code that should receive
+    /// samples and nothing more.
+    ///
+    /// These setters are blocking calls. Each one holds its thread until
+    /// the radio has answered its USB control requests: one for most of
+    /// them, five for [`Device::set_manual_gain`] and for the linearity
+    /// and sensitivity gains.
+    ///
+    /// ```no_run
+    /// use futures_core::Stream;
+    /// use libairspy_rs::Device;
+    /// use std::{future::poll_fn, pin::Pin};
+    ///
+    /// /// Measure one block on each channel in turn, after `settle` blocks
+    /// /// that may still hold samples of the channel before.
+    /// async fn hop(
+    ///     device: &mut Device,
+    ///     channels: &[u32],
+    ///     settle: usize,
+    /// ) -> Result<(), Box<dyn std::error::Error>> {
+    ///     let mut stream = device.rx_stream_async().await?;
+    ///     for &freq_hz in channels {
+    ///         stream.device().set_freq(freq_hz)?;
+    ///         for nth in 0..=settle {
+    ///             let Some(block) = poll_fn(|cx| Pin::new(&mut stream).poll_next(cx)).await else {
+    ///                 // RX ended early. Report why, and not a complete scan.
+    ///                 let end = stream.rx_termination();
+    ///                 let cleanup = stream.shutdown().await;
+    ///                 return Err(format!("RX ended at {freq_hz} Hz: {end:?}, {cleanup:?}").into());
+    ///             };
+    ///             if nth == settle {
+    ///                 // Measure `block.samples` here.
+    ///             }
+    ///         }
+    ///     }
+    ///     stream.shutdown().await?;
+    ///     Ok(())
+    /// }
+    /// ```
+    #[must_use]
+    pub fn device(&self) -> &Device {
+        self.device
     }
 
     /// Stop RX and wait for receiver OFF and both worker joins. As with
