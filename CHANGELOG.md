@@ -9,6 +9,29 @@ by crates.io publishes of `libairspy-rs`.
 
 ## [Unreleased]
 
+## [0.4.8] - 2026-12-28
+
+This release lets a program change settings while it pulls samples,
+ends a stop without help from the radio and gives every tool one
+answer to a command line that it refuses. The driver's API grows by
+`device()` on the blocking iterator and the three async streams.
+Nothing is removed, so existing code compiles unchanged. Two changes
+can reach existing code. `Error::Usb` and `Error::Transfer` no longer
+return the `nusb` error from `source()`, so code that took it from
+there has to match the variant. `Error::name()` returns
+`AIRSPY_ERROR_UNSUPPORTED` for `Error::Unsupported`, an error that no
+regular build of the driver returns. On an Airspy R2 a stop also
+takes about 0.3 ms longer, because receiver OFF now always goes out
+before the reader cancels its transfers. The minimum Rust version
+remains 1.95. Only the driver is published to crates.io. The eight
+CLI tools ship in the tagged workspace. Every tool now returns
+status 1 for a command line that its option parser refuses, where it
+returned 2. `airspy_rx` prints a rate only once it has measured one
+and ends a finished capture at once. `airspy_calibrate -w` shows the
+record that it replaces and takes a correction of up to 1000 ppm
+either way. `airspy_spiflash -r` checks its destination before it
+opens the radio.
+
 ### Stopping without help from the radio
 
 - A stop now wakes the reader thread itself. The reader waits up to

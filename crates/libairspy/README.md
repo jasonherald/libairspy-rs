@@ -19,20 +19,35 @@ for USB access.
 
 ```toml
 [dependencies]
-libairspy-rs = "0.4.7"
+libairspy-rs = "0.4.8"
 ```
 
 For an existing compatible 0.4.x requirement, run
-`cargo update -p libairspy-rs --precise 0.4.7` to update the lockfile.
+`cargo update -p libairspy-rs --precise 0.4.8` to update the lockfile.
 
 ### Updating from an earlier 0.4.x release
 
-0.4.7 leaves the API as it is, so existing code compiles unchanged.
-One behaviour changes: a [flash request](#spi-flash) waits up to five
-seconds for an answer, where it waited 500 ms. The firmware answers
-the request that follows an erase only when the erase has finished,
-so a write could time out behind it. A radio that stops answering
-during a flash request is now reported after five seconds.
+0.4.8 adds API and removes none, so existing code compiles unchanged.
+New is `device()` on the blocking iterator and on the three async
+streams, so that you can
+[retune or change gain while you pull blocks](#retuning-while-pulling-blocks).
+Two changes can reach existing code. `Error::Usb` and
+`Error::Transfer` no longer return the `nusb` error that they carry
+from `source()`, so a report that walks the error chain prints it
+once: [match the variant](#showing-errors-to-a-user) if you took it
+from there. `Error::name()` returns `AIRSPY_ERROR_UNSUPPORTED` for
+`Error::Unsupported`, where it returned `airspy unknown error`. A stop
+no longer relies on the radio to end the reader's wait: `stop_rx`
+wakes the reader itself. `Error::NoMem`, `Error::StreamingStopped` and
+`Error::Other`, which the driver never returns, are to be removed in
+0.5.0.
+
+0.4.7 left the API as it was. One behaviour changed: a
+[flash request](#spi-flash) waits up to five seconds for an answer,
+where it waited 500 ms. The firmware answers the request that follows
+an erase only when the erase has finished, so a write could time out
+behind it. A radio that stops answering during a flash request is
+reported after five seconds.
 
 0.4.6 added API and removed none. One behaviour changed:
 `Device::open_verified` reports its failures through
@@ -519,7 +534,7 @@ for the tests of code that uses a `Device`. Enable it for your tests only:
 
 ```toml
 [dev-dependencies]
-libairspy-rs = { version = "0.4.7", features = ["test-util"] }
+libairspy-rs = { version = "0.4.8", features = ["test-util"] }
 ```
 
 `SimulatedRadio::open()` returns a real `Device`. Your code runs against
@@ -617,7 +632,7 @@ flash request when the erase has finished, which can take up to two
 seconds. The driver therefore allows each flash request five seconds.
 A request that gets no answer returns `Error::Transfer`, and its
 `kind()` is `ErrorKind::TimedOut`.
-See [range validation and a chunked read example](https://docs.rs/libairspy-rs/0.4.7/libairspy_rs/spiflash/index.html).
+See [range validation and a chunked read example](https://docs.rs/libairspy-rs/0.4.8/libairspy_rs/spiflash/index.html).
 
 ## Differences from the C API
 

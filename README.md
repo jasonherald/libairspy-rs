@@ -65,14 +65,26 @@ the blocking, callback, Tokio and smol examples for this checkout.
 
 ```toml
 [dependencies]
-libairspy-rs = "0.4.7"
+libairspy-rs = "0.4.8"
 ```
 
 For an existing compatible 0.4.x requirement, run
-`cargo update -p libairspy-rs --precise 0.4.7` to update the lockfile.
+`cargo update -p libairspy-rs --precise 0.4.8` to update the lockfile.
 
-**Upgrading to 0.4.7** — Existing code compiles unchanged. A
-[flash request](crates/libairspy/README.md#spi-flash) now waits up to
+**Upgrading to 0.4.8** — Existing code compiles unchanged. A program
+that pulls samples can now
+[retune and change gain meanwhile](crates/libairspy/README.md#retuning-while-pulling-blocks).
+`Error::Usb` and `Error::Transfer` no longer return the `nusb` error
+from `source()`:
+[match the variant](crates/libairspy/README.md#showing-errors-to-a-user)
+if your code took it from there. Check the
+[0.4.8 release notes](CHANGELOG.md#048---2026-12-28) if your scripts
+read a tool's exit status after a command line that it refuses, read
+the `Streaming at` lines of `airspy_rx`, write a calibration or
+replace a flash backup.
+
+**Upgrading from 0.4.6** — 0.4.7 left the API as it was. A
+[flash request](crates/libairspy/README.md#spi-flash) waits up to
 five seconds for an answer, where it waited 500 ms, so a write has
 time to wait for the erase before it. Check the
 [0.4.7 release notes](CHANGELOG.md#047---2026-12-27) if your scripts
